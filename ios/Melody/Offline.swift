@@ -180,6 +180,24 @@ actor DownloadDisk {
       albums = await disk.load()
     }
   }
+  /// Albums found to have no cover in their files, not read again.
+  private var withoutCover: Set<String> = []
+  /// An album's cover: the one kept beside it, else the one embedded in its
+  /// first file -- read once, off the main thread, and kept.
+  func cover(_ album: KeptAlbum) async -> Data? {
+    if let kept = await disk.coverData(album.id) { return kept }
+    guard !withoutCover.contains(album.id),
+      let track = album.tracks.first(where: \.ready),
+      let file = await disk.existing(album.id, file: track.file)
+    else { return nil }
+    let picture = await Task.detached(priority: .utility) { try? OpusMetadata.read(file).picture }.value
+    guard let picture else {
+      withoutCover.insert(album.id)
+      return nil
+    }
+    try? await disk.cover(album.id, data: picture)
+    return picture
+  }
   func remove(_ album: KeptAlbum) async {
     do {
       try await disk.remove(album.id)

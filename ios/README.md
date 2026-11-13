@@ -154,6 +154,14 @@ rated elsewhere meanwhile, and the engine's stands until the user chooses
 track takes its engine's rating (`RatingOutboxTests`,
 `testRatingADownloadQueuesItForTheEngine`).
 
+**Covers and lyrics come from the files.** Exported files carry their
+source's cover and lyrics in the Opus metadata header. A downloaded album
+without a kept cover takes the one embedded in its first file -- read once,
+in the background, and kept -- so lists, the player and the lock screen show
+it away from the engine. On this iPhone, lyrics are read from the playing
+file: timed (LRC) lines follow the music, plain text is shown as it is
+(`OpusMetadataTests`; on real exported files, 14-48 ms each).
+
 Converted files carry their cover in the Opus metadata header, often
 several hundred kilobytes: the decoder accepts a header up to 16 MB while
 keeping audio packets to 64 KB (`testOpusWithACoverSizedMetadataHeaderDecodes`).

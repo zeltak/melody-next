@@ -6,10 +6,20 @@ public struct TrackLyrics: Codable, Equatable, Sendable {
   public struct Line: Codable, Equatable, Sendable {
     public let text: String
     public let time_ms: Int64?
+    public init(text: String, time_ms: Int64?) {
+      self.text = text
+      self.time_ms = time_ms
+    }
   }
   public let source: String
   public let synced: Bool
   public let lines: [Line]
+
+  public init(source: String, synced: Bool, lines: [Line]) {
+    self.source = source
+    self.synced = synced
+    self.lines = lines
+  }
 
   public init?(response: JSON) throws {
     guard !response["lyrics"].isNull else { return nil }

@@ -50,8 +50,19 @@ struct LyricsOverlay: View {
       lyrics = nil
       loading = false
       message = nil
-      guard !model.local else {
-        message = "Lyrics are read from the engine. Offline albums do not yet include lyrics."
+      if model.local {
+        // On this iPhone: from the playing file itself, as it was exported.
+        guard let album = model.offlineAlbum, model.offline,
+          album.tracks.indices.contains(model.offlineIndex),
+          let file = await model.downloads.disk.existing(album.id, file: album.tracks[model.offlineIndex].file)
+        else { return }
+        loading = true
+        let found = await Task.detached(priority: .userInitiated) { try? OpusMetadata.read(file).lyrics }.value
+        if requestKey == key {
+          loading = false
+          lyrics = found
+          if found == nil { message = "This track's file has no lyrics." }
+        }
         return
       }
       guard let session = model.followed, !session.state["path"].stringValue.isEmpty else { return }

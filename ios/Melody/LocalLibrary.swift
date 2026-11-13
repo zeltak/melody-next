@@ -104,7 +104,7 @@ struct LocalCover: View {
     }
     .clipShape(RoundedRectangle(cornerRadius: 6))
     .task(id: album.id) {
-      if let data = await model.downloads.disk.coverData(album.id) { image = UIImage(data: data) }
+      if let data = await model.downloads.cover(album) { image = UIImage(data: data) }
     }
   }
 }

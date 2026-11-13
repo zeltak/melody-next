@@ -551,7 +551,7 @@ import SwiftUI
     }
     guard let url = await downloads.disk.existing(album.id, file: album.tracks[index].file)
     else { throw MelodyError("The downloaded file is missing. Download the album again.") }
-    let data = await downloads.disk.coverData(album.id)
+    let data = await downloads.cover(album)
     try Task.checkCancellation()
     offlineAlbum = album
     offlineIndex = index
