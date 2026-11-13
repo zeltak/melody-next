@@ -21,6 +21,18 @@ import SwiftUI
   var showOutputs = false
   var offlineIndex = 0
   var offlineAlbum: KeptAlbum?
+  /// This iPhone's own queue: tracks of any downloaded album -- an album, a
+  /// playlist played from the downloads -- never the server's.
+  var localQueue: [LocalItem] = []
+  var localPosition = 0
+  var localQueueName = ""
+  /// The engine's dynamic playlists, kept to be played from the downloads.
+  var rules: [DynamicRule] =
+    (UserDefaults.standard.data(forKey: "localRules")).flatMap { try? JSONDecoder().decode([DynamicRule].self, from: $0) } ?? []
+  var ratingsUpdated = UserDefaults.standard.object(forKey: "ratingsUpdated") as? Date {
+    didSet { UserDefaults.standard.set(ratingsUpdated, forKey: "ratingsUpdated") }
+  }
+  var updatingRatings = false
   var phoneEnabled = UserDefaults.standard.object(forKey: "phoneEnabled") as? Bool ?? true
   var phoneName = UserDefaults.standard.string(forKey: "phoneName") ?? "Melody iPhone"
   let discovery = Discovery()
@@ -46,37 +58,48 @@ import SwiftUI
   var selected: EngineSession? { sessions.first { $0.id == selectedID } ?? sessions.first }
   var followed: EngineSession? { sessions.first { $0.id == followedID } ?? selected }
   var offline: Bool { speaker.owner == "offline" }
+  /// What the player shows and its buttons control: this iPhone's own
+  /// playback in "On this iPhone" mode -- never the server's -- or while it
+  /// plays downloads.
+  var local: Bool { browsingLocal || offline }
   var offlineTrack: CatalogueEntry? {
     guard let album = offlineAlbum, album.tracks.indices.contains(offlineIndex) else { return nil }
     return album.tracks[offlineIndex].item
   }
   var playbackEntry: String {
-    if offline {
+    if local {
       guard let album = offlineAlbum, album.tracks.indices.contains(offlineIndex) else { return "" }
       return "offline:\(album.id):\(offlineIndex)"
     }
     return followed?.state["entry"].stringValue ?? ""
   }
+  /// The downloaded track the phone holds, playing or paused; none once the
+  /// phone plays something of an engine's.
+  private var localTrack: CatalogueEntry? { offline || speaker.owner == nil ? offlineTrack : nil }
   var title: String {
-    offline
-      ? offlineTrack?.title ?? "Nothing playing"
+    local
+      ? localTrack?.title ?? "Nothing playing on this iPhone"
       : followed?.track["title"].stringValue.nonempty ?? "Nothing playing"
   }
   var artist: String {
-    offline ? offlineTrack?.artist ?? "" : followed?.track["artist"].stringValue ?? ""
+    local ? localTrack?.artist ?? "" : followed?.track["artist"].stringValue ?? ""
   }
   var cover: UIImage? {
-    if offline, let album = offlineAlbum { return artworkCache[album.id] }
+    if local {
+      guard localTrack != nil, let album = offlineAlbum else { return nil }
+      return artworkCache[album.id]
+    }
     return followed?.coverData.flatMap(UIImage.init(data:))
   }
-  var playing: Bool { offline ? speaker.isPlaying : followed?.playing ?? false }
+  var playing: Bool { local ? offline && speaker.isPlaying : followed?.playing ?? false }
   var duration: Double {
-    offline
-      ? Double(offlineTrack?.duration ?? 0) / 1000
+    local
+      ? Double(localTrack?.duration ?? 0) / 1000
       : max(0, followed?.state["duration_ms"].doubleValue ?? 0) / 1000
   }
   var position: Double {
-    if offline {
+    if local {
+      guard offline else { return 0 }
       let v = speaker.player.currentTime().seconds
       return v.isFinite ? max(0, v) : 0
     }
@@ -228,19 +251,23 @@ import SwiftUI
     }
   }
   func toggle() {
-    if offline {
-      if playing { speaker.player.pause() } else { speaker.player.play() }
-      updateLockScreen()
+    if local {
+      if offline {
+        if playing { speaker.player.pause() } else { speaker.player.play() }
+        updateLockScreen()
+      } else if localQueue.indices.contains(localPosition) {
+        // Paused or stopped here: start this iPhone's queue again. Never the server.
+        playLocal(at: localPosition)
+      }
     } else {
       followed?.toggle()
     }
   }
   func next() {
-    if offline, let album = offlineAlbum {
-      let next = offlineIndex + 1
-      if album.tracks.indices.contains(next) {
-        playOffline(album, index: next)
-      } else {
+    if local {
+      if localQueue.indices.contains(localPosition + 1) {
+        playLocal(at: localPosition + 1)
+      } else if offline {
         speaker.player.pause()
         updateLockScreen()
       }
@@ -249,14 +276,21 @@ import SwiftUI
     }
   }
   func previous() {
-    if offline, let album = offlineAlbum {
-      playOffline(album, index: max(0, offlineIndex - 1))
+    if local {
+      if offline, position > 3 {
+        seek(0)
+      } else if localQueue.indices.contains(localPosition - 1) {
+        playLocal(at: localPosition - 1)
+      } else if offline {
+        seek(0)
+      }
     } else {
       followed?.perform("playback.previous")
     }
   }
   func seek(_ position: Double) {
-    if offline {
+    if local {
+      guard offline else { return }
       speaker.player.seek(to: CMTime(seconds: max(0, position), preferredTimescale: 48000))
       updateLockScreen()
     } else {
@@ -274,7 +308,138 @@ import SwiftUI
   func playOffline(_ album: KeptAlbum, index: Int = 0) {
     run { try await self.startOffline(album, index: index) }
   }
+  /// An album from this track on: the queue is the album's downloaded tracks.
   func startOffline(_ album: KeptAlbum, index: Int = 0) async throws {
+    let items = album.tracks.indices.filter { album.tracks[$0].ready }.map { LocalItem(album: album.id, index: $0) }
+    guard let position = items.firstIndex(of: LocalItem(album: album.id, index: index)) else {
+      throw MelodyError("This track has not finished downloading.")
+    }
+    localQueue = items
+    localQueueName = album.album.title
+    localPosition = position
+    try await startLocal(album, index: index)
+  }
+  func playLocal(at position: Int) {
+    guard localQueue.indices.contains(position) else { return }
+    let item = localQueue[position]
+    guard let album = downloads.albums.first(where: { $0.id == item.album }) else {
+      problem = "That album is no longer on this iPhone."
+      return
+    }
+    localPosition = position
+    run { try await self.startLocal(album, index: item.index) }
+  }
+  /// Plays a queue of downloads: a playlist, a search result.
+  func playLocal(_ items: [LocalItem], name: String, at position: Int = 0) {
+    guard !items.isEmpty else { return }
+    localQueue = items
+    localQueueName = name
+    playLocal(at: position)
+  }
+  func removeFromLocalQueue(at offsets: IndexSet) {
+    let current = localQueue.indices.contains(localPosition) ? localQueue[localPosition] : nil
+    localQueue.remove(atOffsets: offsets)
+    localPosition = current.flatMap { localQueue.firstIndex(of: $0) } ?? min(localPosition, max(0, localQueue.count - 1))
+  }
+  func clearLocalQueue() {
+    if offline {
+      speaker.player.pause()
+      speaker.player.removeAllItems()
+      speaker.owner = nil
+    }
+    localQueue = []
+    localPosition = 0
+    localQueueName = ""
+    offlineAlbum = nil
+    updateLockScreen()
+  }
+  func track(_ item: LocalItem) -> KeptTrack? {
+    downloads.albums.first { $0.id == item.album }.flatMap {
+      $0.tracks.indices.contains(item.index) ? $0.tracks[item.index] : nil
+    }
+  }
+
+  // MARK: Dynamic playlists from the downloads
+
+  /// Every downloaded track, as a rule sees it.
+  var localItems: [(LocalItem, LocalTrackFacts)] {
+    downloads.albums.flatMap { album in
+      album.tracks.indices.compactMap { index -> (LocalItem, LocalTrackFacts)? in
+        let track = album.tracks[index]
+        guard track.ready else { return nil }
+        var facts = LocalTrackFacts(track.item.raw)
+        if facts.album.isEmpty { facts.album = album.album.title }
+        if facts.date.isEmpty { facts.date = album.album.raw["date"].stringValue }
+        return (LocalItem(album: album.id, index: index), facts)
+      }
+    }
+  }
+  func playRule(_ rule: DynamicRule) {
+    do {
+      var random = SystemRandomNumberGenerator()
+      let picked = try LocalSelection.choose(rule, from: localItems, facts: { $0.1 }, random: &random)
+      guard !picked.isEmpty else {
+        problem = "No track on this iPhone matches \(rule.name)."
+        return
+      }
+      playLocal(picked.map(\.0), name: rule.name)
+    } catch { problem = error.localizedDescription }
+  }
+  /// The engine's rules, kept for when the phone is away from it.
+  func refreshRules() async {
+    guard let session = sessions.first(where: { $0.connected }) else { return }
+    guard let answer = try? await session.control.call("dynamic.rules", [:], timeout: 20) else { return }
+    let rules = answer["rules"].arrayValue.map(DynamicRule.init)
+    guard !rules.isEmpty else { return }
+    self.rules = rules
+    UserDefaults.standard.set(try? JSONEncoder().encode(rules), forKey: "localRules")
+  }
+  /// The ratings of every downloaded track, from its engine: a sweep of the
+  /// library's ratings, kept with the downloads so playlists by rating work
+  /// away from the server and follow a track rated again.
+  func refreshRatings() async {
+    guard !updatingRatings else { return }
+    let engines = Set(downloads.albums.map(\.engineID))
+    updatingRatings = true
+    defer { updatingRatings = false }
+    for engine in engines {
+      guard let session = sessions.first(where: { $0.connected && $0.info["id"].stringValue == engine }) else { continue }
+      var ratings: [String: Int64] = [:]
+      var offset = 0
+      do {
+        while true {
+          let page = try await session.control.call(
+            "catalogue.query",
+            ["kind": .int(2), "text": "", "offset": .int(offset), "limit": .int(2000), "fields": ["rating"]],
+            timeout: 60)
+          let entries = page["entries"].arrayValue
+          for entry in entries { ratings[entry["key"].stringValue] = entry["rating"].intValue }
+          offset += entries.count
+          if !page["more"].boolValue || entries.isEmpty { break }
+        }
+      } catch {
+        problem = "Ratings could not be updated: \(error.localizedDescription)"
+        return
+      }
+      for (index, album) in downloads.albums.enumerated() where album.engineID == engine {
+        var changed = album
+        for (trackIndex, track) in album.tracks.enumerated() {
+          let rating = ratings[track.item.id] ?? 0
+          if track.item.raw["rating"].intValue != rating {
+            var raw = track.item.raw
+            raw["rating"] = .integer(rating)
+            changed.tracks[trackIndex].item = CatalogueEntry(raw)
+          }
+        }
+        if changed.tracks.map(\.item.raw) != album.tracks.map(\.item.raw) {
+          downloads.albums[index] = changed
+          try? await downloads.disk.save(changed)
+        }
+      }
+    }
+    ratingsUpdated = Date()
+  }
+  private func startLocal(_ album: KeptAlbum, index: Int) async throws {
     guard album.tracks.indices.contains(index), album.tracks[index].ready else {
       throw MelodyError("This track has not finished downloading.")
     }

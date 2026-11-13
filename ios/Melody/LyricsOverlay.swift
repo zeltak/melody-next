@@ -8,7 +8,7 @@ struct LyricsOverlay: View {
   @State private var loading = false
   @State private var message: String?
   private var key: String {
-    if model.offline { return "offline:" + (model.offlineTrack?.id ?? "") }
+    if model.local { return "offline:" + (model.offlineTrack?.id ?? "") }
     return (model.followed?.id ?? "") + ":" + (model.followed?.state["path"].stringValue ?? "")
       + ":" + String(model.followed?.catalogueRevision ?? 0)
   }
@@ -50,7 +50,7 @@ struct LyricsOverlay: View {
       lyrics = nil
       loading = false
       message = nil
-      guard !model.offline else {
+      guard !model.local else {
         message = "Lyrics are read from the engine. Offline albums do not yet include lyrics."
         return
       }

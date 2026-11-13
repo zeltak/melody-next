@@ -16,6 +16,36 @@ final class PlaybackTests: XCTestCase {
     XCTAssertFalse(PlaybackActivityPolicy.shouldKeep(remote: true, connected: true, status: "playing", entry: ""))
     XCTAssertFalse(PlaybackActivityPolicy.shouldKeep(remote: false, connected: true, status: "playing", entry: "entry"))
   }
+  /// "On this iPhone" shows and controls only this iPhone: the server's
+  /// song is not shown, and play, next and previous never reach it.
+  @MainActor func testOnThisIPhoneNothingReachesOrShowsTheServer() async throws {
+    let model = AppModel()
+    let session = try EngineSession(profile: EngineProfile(name: "Mini", address: "127.0.0.1:9"), password: "")
+    session.state = ["status": "playing", "entry": "e1", "duration_ms": 200000]
+    session.track = ["title": "Server song", "artist": "Server artist"]
+    model.sessions = [session]
+    model.choose(engine: session.id)
+    XCTAssertEqual(model.title, "Server song")
+    XCTAssertTrue(model.playing)
+
+    model.toggleSource()
+    XCTAssertTrue(model.browsingLocal)
+    XCTAssertEqual(model.title, "Nothing playing on this iPhone")
+    XCTAssertEqual(model.artist, "")
+    XCTAssertFalse(model.playing)
+    XCTAssertEqual(model.duration, 0)
+    model.toggle()
+    model.next()
+    model.previous()
+    model.seek(30)
+    try await Task.sleep(for: .milliseconds(300))
+    XCTAssertNil(session.problem, "A control in local mode was sent to the server")
+    XCTAssertNil(model.speaker.owner)
+
+    model.toggleSource()
+    XCTAssertFalse(model.browsingLocal)
+    XCTAssertEqual(model.title, "Server song")
+  }
   @MainActor func testConnectionTransitionsNotifyPlaybackCleanupOnce() throws {
     let session = try EngineSession(profile: EngineProfile(name: "Test", address: "127.0.0.1:9"), password: "")
     var changes = 0

@@ -79,6 +79,13 @@ struct QueueView: View {
   @Environment(AppModel.self) private var model
   @State private var clear = false
   var body: some View {
+    if model.browsingLocal {
+      LocalQueueView()
+    } else {
+      serverQueue
+    }
+  }
+  @ViewBuilder private var serverQueue: some View {
     List {
       if let session = model.followed {
         if !session.requests.isEmpty {
@@ -247,7 +254,7 @@ struct PlayerView: View {
         HStack {
           VStack(alignment: .leading, spacing: 3) {
             Text("NOW PLAYING").font(.caption.weight(.semibold)).tracking(2)
-            Text(model.offline ? "On this iPhone" : model.followed?.displayName ?? "Melody").font(
+            Text(model.local ? "On this iPhone" : model.followed?.displayName ?? "Melody").font(
               .caption
             ).foregroundStyle(.secondary)
           }
@@ -299,7 +306,7 @@ struct PlayerView: View {
           ) { model.toggle() }.font(.system(size: 48))
           Button("Next", systemImage: "forward.end.fill") { model.next() }
         }.labelStyle(.iconOnly).font(.title).buttonStyle(.plain).padding(.vertical, 5)
-        if !model.offline, let session = model.followed {
+        if !model.local, let session = model.followed {
           HStack {
             Button("Shuffle", systemImage: "shuffle") {
               session.perform(

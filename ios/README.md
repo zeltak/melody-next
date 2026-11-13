@@ -123,6 +123,27 @@ browsed last and **On this iPhone**; touch and hold for every engine. On
 this iPhone, Library shows the downloads by artist, album and most recently
 kept, and Search looks through them; every track plays without the server.
 
+**On this iPhone controls only this iPhone.** The mini player, Now Playing,
+play/pause/next/previous/seek and their lock-screen and Watch counterparts
+act on the phone's own player; with nothing loaded they show *Nothing
+playing on this iPhone* and never reach a server, whatever it is playing.
+*Where it plays* and the server's shuffle and repeat are not offered, and
+the Queue tab shows this iPhone's queue -- an album, a playlist -- not the
+server's (`testOnThisIPhoneNothingReachesOrShowsTheServer`).
+
+**Playlists from the downloads.** Library → Playlists lists the engine's
+dynamic playlists (`dynamic.rules`, kept for when the phone is away) and
+plays one from what is on the phone: the rule's query, limit, shuffle and
+grouping by album or artist, as the engine plays it from its library. The
+phone answers the part of tkq-1 its downloads can: ratings, title, artist,
+album, date and years, AND / OR / NOT and parentheses; an unrated track is
+matched only by `rating MISSING`, as in the engine. A rule that needs the
+server -- listening history, days since added, SORT BY, other fields -- is
+shown with why and not played (`LocalRulesTests`). Ratings are kept with
+the downloads: when connected to the engine the app reads every track's
+rating in one sweep, every six hours or on *Update ratings now*, so a track
+rated again moves between playlists.
+
 Converted files carry their cover in the Opus metadata header, often
 several hundred kilobytes: the decoder accepts a header up to 16 MB while
 keeping audio packets to 64 KB (`testOpusWithACoverSizedMetadataHeaderDecodes`).

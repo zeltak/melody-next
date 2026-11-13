@@ -147,7 +147,7 @@ struct MiniPlayer: View {
           Button { model.showPlayer = true } label: {
             VStack(spacing: 4) {
               Text(model.title).font(.headline).lineLimit(1)
-              Text(model.artist.isEmpty ? (model.offline ? "On this iPhone" : model.followed?.status ?? "Add an engine to get started") : model.artist)
+              Text(model.artist.isEmpty ? (model.local ? "On this iPhone" : model.followed?.status ?? "Add an engine to get started") : model.artist)
                 .font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
             }.multilineTextAlignment(.center).frame(maxWidth: .infinity, maxHeight: .infinity)
               .contentShape(Rectangle())
@@ -176,9 +176,15 @@ struct MiniPlayer: View {
           Button("Open Now Playing", systemImage: "chevron.up") { model.showPlayer = true }
             .font(.caption).foregroundStyle(.secondary).frame(width: 44, height: 44)
           Spacer(minLength: 0)
-          Button("Where it plays", systemImage: model.offline ? "iphone" : "hifispeaker") {
-            model.showOutputs = true
-          }.font(.title3).frame(width: 44, height: 56)
+          if model.browsingLocal {
+            // On this iPhone: it plays here, and nothing here reaches a server.
+            Image(systemName: "iphone").font(.title3).foregroundStyle(.secondary).frame(width: 44, height: 56)
+              .accessibilityLabel("Plays on this iPhone")
+          } else {
+            Button("Where it plays", systemImage: model.offline ? "iphone" : "hifispeaker") {
+              model.showOutputs = true
+            }.font(.title3).frame(width: 44, height: 56)
+          }
         }.labelStyle(.iconOnly).buttonStyle(.plain).padding(.vertical, 4)
           .frame(maxWidth: .infinity, alignment: .trailing).padding(.trailing, 4)
       }
@@ -238,10 +244,10 @@ struct LibraryHome: View {
         Text("Artists").tag(0)
         Text("Albums").tag(1)
         Text("Recent").tag(2)
-        if !model.browsingLocal { Text("Lists").tag(3) }
+        Text(model.browsingLocal ? "Playlists" : "Lists").tag(3)
       }.pickerStyle(.segmented).padding()
       if model.browsingLocal {
-        LocalLibrary(selection: selection == 3 ? 1 : selection)
+        LocalLibrary(selection: selection)
       } else if let session = model.selected {
         if selection == 3 {
           EngineListsView(session: session)

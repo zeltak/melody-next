@@ -31,6 +31,8 @@ struct LocalLibrary: View {
         ForEach(albums.sorted { (added[$0.id] ?? .distantPast) > (added[$1.id] ?? .distantPast) }) { album in
           LocalAlbumRow(album: album)
         }
+      case 3:
+        LocalPlaylists()
       default:
         ForEach(Self.sorted(albums)) { album in LocalAlbumRow(album: album) }
       }
@@ -146,6 +148,115 @@ struct LocalSearchResults: View {
     }
     if !words.isEmpty && foundAlbums.isEmpty && foundTracks.isEmpty {
       Text("Nothing on this iPhone matches “\(text)”.").foregroundStyle(.secondary)
+    }
+  }
+}
+
+/// The engine's dynamic playlists, played from what is on this iPhone.
+struct LocalPlaylists: View {
+  @Environment(AppModel.self) private var model
+  var body: some View {
+    let items = model.localItems
+    Section {
+      if model.rules.isEmpty {
+        Text("Connect to your engine once to bring its playlists here.").foregroundStyle(.secondary)
+      }
+      ForEach(model.rules) { rule in
+        let outcome = Self.outcome(rule, items: items)
+        Button {
+          model.playRule(rule)
+        } label: {
+          HStack {
+            Image(systemName: rule.shuffle ? "shuffle" : "list.bullet").foregroundStyle(.tint).frame(width: 24)
+            VStack(alignment: .leading, spacing: 2) {
+              Text(rule.name).foregroundStyle(.primary)
+              Text(outcome.detail).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+            }
+          }
+        }
+        .disabled(!outcome.playable)
+        .accessibilityIdentifier("local-playlist-" + rule.name)
+      }
+    } header: {
+      Text("Playlists from your engine")
+    } footer: {
+      VStack(alignment: .leading, spacing: 6) {
+        Text(
+          "Played from the music on this iPhone, as the engine plays them from its library. Ratings: "
+            + (model.ratingsUpdated.map { "updated " + $0.formatted(.relative(presentation: .named)) } ?? "not yet updated")
+            + ".")
+        if model.sessions.contains(where: \.connected) {
+          Button(model.updatingRatings ? "Updating ratings…" : "Update ratings now") {
+            Task {
+              await model.refreshRules()
+              await model.refreshRatings()
+            }
+          }.disabled(model.updatingRatings)
+        }
+      }
+    }
+    .task {
+      await model.refreshRules()
+      if model.ratingsUpdated.map({ $0 < Date().addingTimeInterval(-6 * 3600) }) ?? true {
+        await model.refreshRatings()
+      }
+    }
+  }
+
+  static func outcome(_ rule: DynamicRule, items: [(LocalItem, LocalTrackFacts)]) -> (playable: Bool, detail: String) {
+    do {
+      let query = try LocalQuery.parse(rule.query)
+      let count = items.filter { query.matches($0.1) }.count
+      let plays = rule.limit > 0 ? min(rule.limit, count) : count
+      if count == 0 { return (false, "No track on this iPhone matches \(rule.query)") }
+      return (true, "\(count) on this iPhone match · plays \(plays)" + (rule.shuffle ? ", shuffled" : ""))
+    } catch {
+      return (false, error.localizedDescription)
+    }
+  }
+}
+
+/// This iPhone's own queue -- never the server's.
+struct LocalQueueView: View {
+  @Environment(AppModel.self) private var model
+  @State private var clear = false
+  var body: some View {
+    List {
+      if !model.localQueue.isEmpty {
+        Section(model.localQueueName.isEmpty ? "On this iPhone" : model.localQueueName + " · on this iPhone") {
+          ForEach(Array(model.localQueue.enumerated()), id: \.offset) { position, item in
+            if let track = model.track(item) {
+              Button {
+                model.playLocal(at: position)
+              } label: {
+                TrackRow(
+                  title: track.item.title, artist: track.item.artist, number: position + 1,
+                  duration: track.item.duration, active: position == model.localPosition && model.offline)
+              }.foregroundStyle(.primary)
+            }
+          }.onDelete { model.removeFromLocalQueue(at: $0) }
+        }
+      }
+    }
+    .listStyle(.plain)
+    .overlay {
+      if model.localQueue.isEmpty {
+        ContentUnavailableView(
+          "Nothing queued on this iPhone", systemImage: "iphone",
+          description: Text("Play an album or a playlist from Library. The server's queue is not shown here."))
+      }
+    }
+    .toolbar {
+      if !model.localQueue.isEmpty {
+        ToolbarItemGroup(placement: .bottomBar) {
+          EditButton()
+          Spacer()
+          Button("Clear queue", systemImage: "trash", role: .destructive) { clear = true }
+        }
+      }
+    }
+    .confirmationDialog("Clear this iPhone's queue?", isPresented: $clear, titleVisibility: .visible) {
+      Button("Clear queue", role: .destructive) { model.clearLocalQueue() }
     }
   }
 }

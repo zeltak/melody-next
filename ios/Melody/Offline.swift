@@ -10,6 +10,11 @@ struct KeptTrack: Codable, Identifiable {
   var ready = false
   var id: String { item.id }
 }
+/// A downloaded track by where it is kept: its album and place in it.
+struct LocalItem: Codable, Hashable {
+  var album: String
+  var index: Int
+}
 struct KeptAlbum: Codable, Identifiable {
   var id: String
   var engineID: String
