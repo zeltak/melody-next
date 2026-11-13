@@ -63,6 +63,7 @@ final class WatchTests: XCTestCase {
       album: CatalogueEntry(["key": "album"]),
       tracks: [KeptTrack(item: CatalogueEntry(["key": "track"]), file: "one.opus", ready: true)], bitrate: 192)
     model.speaker.owner = "offline"
+    model.selectedID = AppModel.thisIPhone  // playing here is On this iPhone
     let original = model.watchSnapshot
     XCTAssertEqual(original.outputs, [])
     do {
@@ -126,6 +127,7 @@ final class WatchTests: XCTestCase {
     model.offlineAlbum = KeptAlbum(id: "album", engineID: "engine",
       album: CatalogueEntry(["key": "album"]), tracks: [track, track], bitrate: 192)
     model.speaker.owner = "offline"
+    model.selectedID = AppModel.thisIPhone  // playing here is On this iPhone
     let original = model.watchSnapshot.entry
     XCTAssertNotEqual(original, track.item.id)
     try await model.setPlaybackVolume(35, engine: "offline", entry: original)

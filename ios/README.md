@@ -123,6 +123,13 @@ browsed last and **On this iPhone**; touch and hold for every engine. On
 this iPhone, Library shows the downloads by artist, album and most recently
 kept, and Search looks through them; every track plays without the server.
 
+**The toggle says whose playback the player is.** The mode chosen at the
+top alone decides what the player, Now Playing, the lock screen and the
+Watch show and control. Back to an engine, this iPhone's own playback
+pauses -- its queue and place kept for coming back -- and the player shows
+the engine. Starting playback on the phone from anywhere (Downloads,
+CarPlay) switches to On this iPhone, so the two never disagree.
+
 **On this iPhone controls only this iPhone.** The mini player, Now Playing,
 play/pause/next/previous/seek and their lock-screen and Watch counterparts
 act on the phone's own player; with nothing loaded they show *Nothing

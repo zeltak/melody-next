@@ -58,10 +58,10 @@ import SwiftUI
   var selected: EngineSession? { sessions.first { $0.id == selectedID } ?? sessions.first }
   var followed: EngineSession? { sessions.first { $0.id == followedID } ?? selected }
   var offline: Bool { speaker.owner == "offline" }
-  /// What the player shows and its buttons control: this iPhone's own
-  /// playback in "On this iPhone" mode -- never the server's -- or while it
-  /// plays downloads.
-  var local: Bool { browsingLocal || offline }
+  /// What the player shows and its buttons control: the mode chosen at the
+  /// top, and only that -- this iPhone's own playback in "On this iPhone"
+  /// mode, never the server's; the engine's otherwise.
+  var local: Bool { browsingLocal }
   var offlineTrack: CatalogueEntry? {
     guard let album = offlineAlbum, album.tracks.indices.contains(offlineIndex) else { return nil }
     return album.tracks[offlineIndex].item
@@ -203,8 +203,15 @@ import SwiftUI
   }
   func choose(engine id: String) {
     selectedID = id
-    if id != AppModel.thisIPhone { lastEngineID = id }
+    if id != AppModel.thisIPhone {
+      lastEngineID = id
+      // Back to an engine: this iPhone's own playback pauses -- the player now
+      // shows and controls the engine, and nothing should play unseen. Its
+      // queue and place are kept for coming back.
+      if offline, speaker.isPlaying { speaker.player.pause() }
+    }
     persist()
+    updateLockScreen()
   }
   /// One tap: between this iPhone and the engine browsed last.
   func toggleSource() {
@@ -551,6 +558,9 @@ import SwiftUI
     }
     guard let url = await downloads.disk.existing(album.id, file: album.tracks[index].file)
     else { throw MelodyError("The downloaded file is missing. Download the album again.") }
+    // Playing here -- from Downloads, CarPlay, anywhere -- is On this iPhone:
+    // the toggle, the player and the lock screen say so.
+    if !browsingLocal { choose(engine: AppModel.thisIPhone) }
     let data = await downloads.cover(album)
     try Task.checkCancellation()
     offlineAlbum = album
@@ -705,13 +715,17 @@ import SwiftUI
   }
   func updateLockScreen() {
     watch?.publish()
-    let local = offline || (speaker.owner != nil && speaker.owner == followed?.id)
+    // As the player: the mode chosen at the top says whose playback this is.
+    let mine = self.local
+    let local = mine ? offline : (speaker.owner != nil && speaker.owner == followed?.id)
     let entry = playbackEntry
     let state = PlaybackCard.ContentState(title: title, artist: artist, playing: playing,
-      engine: offline ? "offline" : followed?.id ?? "", entry: entry,
+      engine: mine ? "offline" : followed?.id ?? "", entry: entry,
       position: position, duration: duration, updated: .now)
-    let status = offline ? (playing ? "playing" : "paused") : followed?.state["status"].stringValue ?? "stopped"
-    surfaces.update(state, artwork: offline ? offlineArtworkData : followed?.coverData, remote: !local,
+    let status = mine
+      ? (offline ? (playing ? "playing" : "paused") : "stopped")
+      : followed?.state["status"].stringValue ?? "stopped"
+    surfaces.update(state, artwork: mine ? (offline ? offlineArtworkData : nil) : followed?.coverData, remote: !local,
       status: status, connected: followed?.connected == true)
     // Remote speakers use the Live Activity. The native audio card belongs
     // only to audio actually playing on this phone.
@@ -723,7 +737,7 @@ import SwiftUI
     ownsNowPlaying = true
     var info: [String: Any] = [
       MPMediaItemPropertyTitle: title, MPMediaItemPropertyArtist: artist,
-      MPMediaItemPropertyAlbumTitle: offline ? offlineTrack?.album ?? "" : followed?.track["album"].stringValue ?? "",
+      MPMediaItemPropertyAlbumTitle: mine ? offlineTrack?.album ?? "" : followed?.track["album"].stringValue ?? "",
       MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0,
       MPMediaItemPropertyPlaybackDuration: duration,
       MPNowPlayingInfoPropertyElapsedPlaybackTime: position,

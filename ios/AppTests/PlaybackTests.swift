@@ -45,6 +45,24 @@ final class PlaybackTests: XCTestCase {
     model.toggleSource()
     XCTAssertFalse(model.browsingLocal)
     XCTAssertEqual(model.title, "Server song")
+
+    // A downloaded track still loaded on the phone does not take the player
+    // back: the mode chosen at the top says what it shows.
+    let track = KeptTrack(item: CatalogueEntry(["key": "bG9jYWw=", "kind": 2, "title": "Local song"]),
+                          file: "local.opus", ready: true)
+    model.offlineAlbum = KeptAlbum(id: "album", engineID: "mini", album: CatalogueEntry(["kind": 1, "label": "Album"]),
+                                   tracks: [track], bitrate: 128)
+    model.offlineIndex = 0
+    model.speaker.owner = "offline"
+    XCTAssertFalse(model.local)
+    XCTAssertEqual(model.title, "Server song")
+    XCTAssertTrue(model.playing)
+    model.toggleSource()
+    XCTAssertTrue(model.local)
+    XCTAssertEqual(model.title, "Local song")
+    model.toggleSource()
+    XCTAssertEqual(model.title, "Server song")
+    model.speaker.owner = nil
   }
   /// A rating set on this iPhone shows at once and waits to reach its
   /// engine, keeping the rating the phone knew before; rating it back
