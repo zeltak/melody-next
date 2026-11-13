@@ -46,6 +46,29 @@ final class PlaybackTests: XCTestCase {
     XCTAssertFalse(model.browsingLocal)
     XCTAssertEqual(model.title, "Server song")
   }
+  /// A rating set on this iPhone shows at once and waits to reach its
+  /// engine, keeping the rating the phone knew before; rating it back
+  /// leaves nothing to send.
+  @MainActor func testRatingADownloadQueuesItForTheEngine() {
+    let model = AppModel()
+    model.pendingRatings = []
+    model.ratingClashes = []
+    defer { model.pendingRatings = [] }
+    let track = KeptTrack(
+      item: CatalogueEntry(["key": "c29uZw==", "kind": 2, "title": "Song", "rating": 6]), file: "song.opus", ready: true)
+    model.downloads.albums = [
+      KeptAlbum(id: "album", engineID: "mini", album: CatalogueEntry(["kind": 1, "label": "Album"]),
+                tracks: [track], bitrate: 128)
+    ]
+    let item = LocalItem(album: "album", index: 0)
+    model.rate(item, 10)
+    XCTAssertEqual(model.track(item)?.item.raw["rating"].intValue, 10)
+    XCTAssertEqual(model.pendingRatings.map(\.rating), [10])
+    XCTAssertEqual(model.pendingRatings.map(\.base), [6])
+    XCTAssertEqual(model.pendingRatings.first?.engine, "mini")
+    model.rate(item, 6)
+    XCTAssertTrue(model.pendingRatings.isEmpty)
+  }
   @MainActor func testConnectionTransitionsNotifyPlaybackCleanupOnce() throws {
     let session = try EngineSession(profile: EngineProfile(name: "Test", address: "127.0.0.1:9"), password: "")
     var changes = 0

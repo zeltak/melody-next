@@ -153,6 +153,8 @@ import SwiftUI
     session.changed = { [weak self, weak session] in
       guard let self, let session else { return }
       if session.connected && session.playing && !self.offline { self.followedID = session.id }
+      // Ratings set on this iPhone go to the engine as soon as it is reached.
+      if session.connected && !self.pendingRatings.isEmpty { Task { await self.syncRatings() } }
       self.updateLockScreen()
     }
     session.start()
@@ -394,40 +396,144 @@ import SwiftUI
     self.rules = rules
     UserDefaults.standard.set(try? JSONEncoder().encode(rules), forKey: "localRules")
   }
-  /// The ratings of every downloaded track, from its engine: a sweep of the
-  /// library's ratings, kept with the downloads so playlists by rating work
-  /// away from the server and follow a track rated again.
-  func refreshRatings() async {
+  /// Ratings set on this iPhone, waiting to reach their engine.
+  var pendingRatings: [PendingRating] = load("pendingRatings") ?? [] {
+    didSet { save(pendingRatings, "pendingRatings") }
+  }
+  /// Ratings changed on the phone and elsewhere since: the engine's stands
+  /// until the user chooses.
+  var ratingClashes: [RatingClash] = load("ratingClashes") ?? [] {
+    didSet { save(ratingClashes, "ratingClashes") }
+  }
+  struct RatingClash: Codable, Hashable, Identifiable {
+    var change: PendingRating
+    var server: Int
+    var id: String { change.id }
+  }
+  private static func load<T: Decodable>(_ key: String) -> T? {
+    UserDefaults.standard.data(forKey: key).flatMap { try? JSONDecoder().decode(T.self, from: $0) }
+  }
+  private func save<T: Encodable>(_ value: T, _ key: String) {
+    UserDefaults.standard.set(try? JSONEncoder().encode(value), forKey: key)
+  }
+
+  /// Rates a downloaded track on this iPhone: at once here -- playlists
+  /// follow it -- and on its engine at the next sync.
+  func rate(_ item: LocalItem, _ rating: Int) {
+    guard let albumIndex = downloads.albums.firstIndex(where: { $0.id == item.album }),
+      downloads.albums[albumIndex].tracks.indices.contains(item.index)
+    else { return }
+    var album = downloads.albums[albumIndex]
+    let track = album.tracks[item.index]
+    let before = Int(track.item.raw["rating"].intValue)
+    var raw = track.item.raw
+    raw["rating"] = .int(rating)
+    album.tracks[item.index].item = CatalogueEntry(raw)
+    downloads.albums[albumIndex] = album
+    Task { try? await downloads.disk.save(album) }
+    pendingRatings = RatingOutbox.record(
+      PendingRating(engine: album.engineID, key: track.item.id, title: track.item.title, rating: rating, base: before),
+      into: pendingRatings)
+    ratingClashes.removeAll { $0.change.key == track.item.id }
+    Task { await syncRatings() }
+  }
+  func resolveClash(_ clash: RatingClash, keepMine: Bool) {
+    ratingClashes.removeAll { $0.id == clash.id }
+    guard keepMine else { return }
+    var change = clash.change
+    change.base = clash.server
+    change.at = Date()
+    pendingRatings = RatingOutbox.record(change, into: pendingRatings)
+    if let item = localItem(engine: change.engine, key: change.key) { setLocalRating(item, change.rating) }
+    Task { await syncRatings() }
+  }
+  private func localItem(engine: String, key: String) -> LocalItem? {
+    for album in downloads.albums where album.engineID == engine {
+      if let index = album.tracks.firstIndex(where: { $0.item.id == key }) { return LocalItem(album: album.id, index: index) }
+    }
+    return nil
+  }
+  private func setLocalRating(_ item: LocalItem, _ rating: Int) {
+    guard let albumIndex = downloads.albums.firstIndex(where: { $0.id == item.album }) else { return }
+    var album = downloads.albums[albumIndex]
+    var raw = album.tracks[item.index].item.raw
+    raw["rating"] = .int(rating)
+    album.tracks[item.index].item = CatalogueEntry(raw)
+    downloads.albums[albumIndex] = album
+    Task { try? await downloads.disk.save(album) }
+  }
+
+  /// Ratings both ways with each engine the downloads came from: what was
+  /// rated here is sent first (a clash, rated elsewhere meanwhile, is kept
+  /// for the user), then every downloaded track takes its engine's rating --
+  /// the truth -- so a track rated on the Mac moves between playlists here.
+  func syncRatings(force: Bool = false) async {
     guard !updatingRatings else { return }
-    let engines = Set(downloads.albums.map(\.engineID))
+    let stale = ratingsUpdated.map { $0 < Date().addingTimeInterval(-6 * 3600) } ?? true
+    guard force || stale || !pendingRatings.isEmpty else { return }
+    let engines = Set(downloads.albums.map(\.engineID)).union(pendingRatings.map(\.engine))
     updatingRatings = true
     defer { updatingRatings = false }
+    var reached = false
     for engine in engines {
       guard let session = sessions.first(where: { $0.connected && $0.info["id"].stringValue == engine }) else { continue }
-      var ratings: [String: Int64] = [:]
+      var server: [String: (rating: Int, hash: String)] = [:]
       var offset = 0
       do {
         while true {
           let page = try await session.control.call(
             "catalogue.query",
-            ["kind": .int(2), "text": "", "offset": .int(offset), "limit": .int(2000), "fields": ["rating"]],
+            ["kind": .int(2), "text": "", "offset": .int(offset), "limit": .int(2000),
+             "fields": ["rating", "rating_hash"]],
             timeout: 60)
           let entries = page["entries"].arrayValue
-          for entry in entries { ratings[entry["key"].stringValue] = entry["rating"].intValue }
+          for entry in entries {
+            server[entry["key"].stringValue] = (max(0, Int(entry["rating"].intValue)), entry["rating_hash"].stringValue)
+          }
           offset += entries.count
           if !page["more"].boolValue || entries.isEmpty { break }
         }
       } catch {
-        problem = "Ratings could not be updated: \(error.localizedDescription)"
-        return
+        problem = "Ratings could not be synced: \(error.localizedDescription)"
+        continue
       }
+      reached = true
+      // Send what was rated here.
+      var unsent: Set<String> = []
+      for change in pendingRatings where change.engine == engine {
+        guard let current = server[change.key] else {
+          pendingRatings.removeAll { $0.id == change.id }  // no longer in the library
+          continue
+        }
+        switch RatingOutbox.resolve(change, server: current.rating) {
+        case .done:
+          pendingRatings.removeAll { $0.id == change.id }
+        case .send:
+          do {
+            _ = try await session.control.call(
+              "catalogue.set_rating",
+              ["hash": .string(current.hash), "album": .bool(false), "rating": .int(change.rating)], timeout: 20)
+            server[change.key] = (change.rating, current.hash)
+            pendingRatings.removeAll { $0.id == change.id }
+          } catch {
+            unsent.insert(change.key)
+            problem = "A rating could not be sent: \(error.localizedDescription)"
+          }
+        case .clash(let rating):
+          ratingClashes.removeAll { $0.id == change.id }
+          ratingClashes.append(RatingClash(change: change, server: rating))
+          pendingRatings.removeAll { $0.id == change.id }
+        }
+      }
+      // Then the engine's ratings everywhere, but for what is still to send.
       for (index, album) in downloads.albums.enumerated() where album.engineID == engine {
         var changed = album
-        for (trackIndex, track) in album.tracks.enumerated() {
-          let rating = ratings[track.item.id] ?? 0
-          if track.item.raw["rating"].intValue != rating {
+        for (trackIndex, track) in album.tracks.enumerated() where !unsent.contains(track.item.id) {
+          guard let current = server[track.item.id] else { continue }
+          if track.item.raw["rating"].intValue != current.rating || track.item.raw["rating_hash"].stringValue != current.hash {
             var raw = track.item.raw
-            raw["rating"] = .integer(rating)
+            raw["rating"] = .int(current.rating)
+            raw["rating_hash"] = .string(current.hash)
             changed.tracks[trackIndex].item = CatalogueEntry(raw)
           }
         }
@@ -437,7 +543,7 @@ import SwiftUI
         }
       }
     }
-    ratingsUpdated = Date()
+    if reached { ratingsUpdated = Date() }
   }
   private func startLocal(_ album: KeptAlbum, index: Int) async throws {
     guard album.tracks.indices.contains(index), album.tracks[index].ready else {

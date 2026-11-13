@@ -32,6 +32,7 @@ struct LocalLibrary: View {
           LocalAlbumRow(album: album)
         }
       case 3:
+        RatingClashes()
         LocalPlaylists()
       default:
         ForEach(Self.sorted(albums)) { album in LocalAlbumRow(album: album) }
@@ -143,6 +144,7 @@ struct LocalSearchResults: View {
             TrackRow(title: track.item.title, artist: track.item.artist, duration: track.item.duration)
               .foregroundStyle(.primary)
           }
+          .contextMenu { LocalRatingMenu(item: LocalItem(album: album.id, index: index)) }
         }
       }
     }
@@ -183,13 +185,13 @@ struct LocalPlaylists: View {
       VStack(alignment: .leading, spacing: 6) {
         Text(
           "Played from the music on this iPhone, as the engine plays them from its library. Ratings: "
-            + (model.ratingsUpdated.map { "updated " + $0.formatted(.relative(presentation: .named)) } ?? "not yet updated")
-            + ".")
+            + (model.ratingsUpdated.map { "synced " + $0.formatted(.relative(presentation: .named)) } ?? "not yet synced")
+            + (model.pendingRatings.isEmpty ? "." : "; \(model.pendingRatings.count) set here, waiting to reach your engine."))
         if model.sessions.contains(where: \.connected) {
-          Button(model.updatingRatings ? "Updating ratings…" : "Update ratings now") {
+          Button(model.updatingRatings ? "Syncing ratings…" : "Sync ratings now") {
             Task {
               await model.refreshRules()
-              await model.refreshRatings()
+              await model.syncRatings(force: true)
             }
           }.disabled(model.updatingRatings)
         }
@@ -197,9 +199,7 @@ struct LocalPlaylists: View {
     }
     .task {
       await model.refreshRules()
-      if model.ratingsUpdated.map({ $0 < Date().addingTimeInterval(-6 * 3600) }) ?? true {
-        await model.refreshRatings()
-      }
+      await model.syncRatings()
     }
   }
 
@@ -214,6 +214,56 @@ struct LocalPlaylists: View {
       return (false, error.localizedDescription)
     }
   }
+}
+
+/// Rating a downloaded track: here at once, on its engine at the next sync.
+struct LocalRatingMenu: View {
+  @Environment(AppModel.self) private var model
+  let item: LocalItem
+  var body: some View {
+    let current = Int(model.track(item)?.item.raw["rating"].intValue ?? 0)
+    Menu {
+      ForEach(0...10, id: \.self) { rating in
+        Button {
+          model.rate(item, rating)
+        } label: {
+          if rating == current {
+            Label(rating == 0 ? "No rating" : "\(Double(rating) / 2, specifier: "%.1f") stars", systemImage: "checkmark")
+          } else {
+            Text(rating == 0 ? "Clear rating" : "\(Double(rating) / 2, specifier: "%.1f") stars")
+          }
+        }
+      }
+    } label: {
+      Label(current == 0 ? "Rate" : "\(Double(current) / 2, specifier: "%.1f") stars", systemImage: current == 0 ? "star" : "star.fill")
+    }
+  }
+}
+
+/// Ratings set here and elsewhere since: the engine's stands until chosen.
+struct RatingClashes: View {
+  @Environment(AppModel.self) private var model
+  var body: some View {
+    if !model.ratingClashes.isEmpty {
+      Section {
+        ForEach(model.ratingClashes) { clash in
+          VStack(alignment: .leading, spacing: 6) {
+            Text(clash.change.title)
+            Text("Rated \(stars(clash.change.rating)) here, \(stars(clash.server)) on your engine since")
+              .font(.caption).foregroundStyle(.secondary)
+            HStack {
+              Button("Keep mine") { model.resolveClash(clash, keepMine: true) }
+              Spacer()
+              Button("Keep the engine's") { model.resolveClash(clash, keepMine: false) }
+            }.buttonStyle(.borderless).font(.callout)
+          }
+        }
+      } header: {
+        Text("Rated in two places")
+      }
+    }
+  }
+  func stars(_ rating: Int) -> String { rating == 0 ? "no stars" : String(format: "%.1f stars", Double(rating) / 2) }
 }
 
 /// This iPhone's own queue -- never the server's.
@@ -233,6 +283,7 @@ struct LocalQueueView: View {
                   title: track.item.title, artist: track.item.artist, number: position + 1,
                   duration: track.item.duration, active: position == model.localPosition && model.offline)
               }.foregroundStyle(.primary)
+              .contextMenu { LocalRatingMenu(item: item) }
             }
           }.onDelete { model.removeFromLocalQueue(at: $0) }
         }

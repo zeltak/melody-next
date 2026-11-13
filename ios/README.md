@@ -144,6 +144,16 @@ the downloads: when connected to the engine the app reads every track's
 rating in one sweep, every six hours or on *Update ratings now*, so a track
 rated again moves between playlists.
 
+**Ratings go back to the engine.** A downloaded track is rated from its row
+(touch and hold) or Now Playing, away from the server too: the phone has it
+at once, and keeps the change -- with the rating it knew before -- until it
+reaches the engine, sent as soon as the app connects to it. The engine is
+the truth: if it no longer has the rating the phone knew, the track was
+rated elsewhere meanwhile, and the engine's stands until the user chooses
+(*Rated in two places*, in Library → Playlists). Then every downloaded
+track takes its engine's rating (`RatingOutboxTests`,
+`testRatingADownloadQueuesItForTheEngine`).
+
 Converted files carry their cover in the Opus metadata header, often
 several hundred kilobytes: the decoder accepts a header up to 16 MB while
 keeping audio packets to 64 KB (`testOpusWithACoverSizedMetadataHeaderDecodes`).

@@ -236,6 +236,9 @@ struct OfflineAlbumView: View {
             }
           }.foregroundStyle(.primary)
         }.disabled(!track.ready)
+        .contextMenu {
+          if track.ready { LocalRatingMenu(item: LocalItem(album: album.id, index: index)) }
+        }
       }
     }.navigationTitle(album.album.title)
   }
@@ -306,6 +309,9 @@ struct PlayerView: View {
           ) { model.toggle() }.font(.system(size: 48))
           Button("Next", systemImage: "forward.end.fill") { model.next() }
         }.labelStyle(.iconOnly).font(.title).buttonStyle(.plain).padding(.vertical, 5)
+        if model.local, model.offline, model.localQueue.indices.contains(model.localPosition) {
+          LocalRatingMenu(item: model.localQueue[model.localPosition]).buttonStyle(.bordered)
+        }
         if !model.local, let session = model.followed {
           HStack {
             Button("Shuffle", systemImage: "shuffle") {
