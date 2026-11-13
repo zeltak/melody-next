@@ -124,6 +124,11 @@ import SwiftUI
     speaker.transportChanged = { [weak self] in self?.updateLockScreen() }
     speaker.routeLost = { [weak self] in
       guard let self else { return }
+      if self.browsingLocal {
+        self.speaker.player.pause()
+        self.updateLockScreen()
+        return
+      }
       if let owner = self.speaker.owner,
         let session = self.sessions.first(where: { $0.id == owner })
       {
@@ -150,6 +155,7 @@ import SwiftUI
   }
   func activateWatch() { watch?.start() }
   private func attach(_ session: EngineSession) {
+    session.playbackAllowed = { [weak self] in !(self?.browsingLocal ?? false) }
     session.changed = { [weak self, weak session] in
       guard let self, let session else { return }
       if session.connected && session.playing && !self.offline { self.followedID = session.id }
@@ -599,14 +605,14 @@ import SwiftUI
   }
   var watchSnapshot: WatchSnapshot {
     let volume: Int?
-    if offline { volume = Int((speaker.player.volume * 100).rounded()) }
+    if local { volume = offline ? Int((speaker.player.volume * 100).rounded()) : nil }
     else if let session = followed, session.connected, !session.state["volume_percent"].isNull {
       volume = min(100, max(0, Int(session.state["volume_percent"].intValue)))
     } else { volume = nil }
     return WatchSnapshot(title: String(title.prefix(200)), artist: String(artist.prefix(200)),
-      playing: playing, engine: offline ? "offline" : followed?.id ?? "",
+      playing: playing, engine: local ? "offline" : followed?.id ?? "",
       entry: playbackEntry,
-      volume: volume, outputs: offline ? [] : playbackOutputs)
+      volume: volume, outputs: local ? [] : playbackOutputs)
   }
   var playbackOutputs: [PlaybackOutput] {
     (followed?.outputs ?? []).map {
@@ -615,12 +621,13 @@ import SwiftUI
     }
   }
   func refreshPlaybackOutputs(engine: String, entry: String) async throws {
-    if offline, engine == "offline" { return }
+    if browsingLocal || (offline && engine == "offline") { return }
     guard let session = try await playbackTarget(engine: engine, entry: entry) else { return }
     try await session.refreshOutputs()
     updateLockScreen()
   }
   func selectPlaybackOutput(_ id: String, engine: String, entry: String? = nil) async throws {
+    guard !browsingLocal else { throw MelodyError("Offline music plays on this iPhone.") }
     if let entry {
       guard try await playbackTarget(engine: engine, entry: entry) != nil else {
         throw MelodyError("Offline music plays on this iPhone.")
@@ -641,6 +648,9 @@ import SwiftUI
   }
   private func playbackTarget(engine: String, entry: String) async throws -> EngineSession? {
     start()
+    if browsingLocal, engine != "offline" {
+      throw MelodyError("Melody is On this iPhone: switch to your engine to control it.")
+    }
     guard !entry.isEmpty else { throw MelodyError("Open Melody and choose something to play.") }
     if engine == "offline" {
       guard offline, playbackEntry == entry else { throw MelodyError("The playing track changed. Open Melody to refresh.") }

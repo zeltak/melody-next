@@ -21,6 +21,7 @@ final class PlaybackTests: XCTestCase {
   @MainActor func testOnThisIPhoneNothingReachesOrShowsTheServer() async throws {
     let model = AppModel()
     let session = try EngineSession(profile: EngineProfile(name: "Mini", address: "127.0.0.1:9"), password: "")
+    session.playbackAllowed = { [weak model] in !(model?.browsingLocal ?? false) }
     session.state = ["status": "playing", "entry": "e1", "duration_ms": 200000]
     session.track = ["title": "Server song", "artist": "Server artist"]
     model.sessions = [session]
@@ -38,6 +39,30 @@ final class PlaybackTests: XCTestCase {
     model.next()
     model.previous()
     model.seek(30)
+    // The lock screen, a Live Activity or the Watch naming the engine.
+    for action in [PlaybackAction.play, .pause, .next, .previous] {
+      do {
+        try await model.controlPlayback(action, engine: session.id, entry: "e1")
+        XCTFail("A remote control reached the engine On this iPhone")
+      } catch {}
+    }
+    do {
+      try await model.setPlaybackVolume(20, engine: session.id, entry: "e1")
+      XCTFail("Volume reached the engine On this iPhone")
+    } catch {}
+    do {
+      try await model.selectPlaybackOutput("kitchen", engine: session.id, entry: "e1")
+      XCTFail("An output was chosen On this iPhone")
+    } catch {}
+    XCTAssertEqual(model.watchSnapshot.engine, "offline")
+    XCTAssertEqual(model.watchSnapshot.outputs, [])
+    // Underneath it all, the session itself refuses to change playback.
+    do {
+      try await session.command("playback.pause")
+      XCTFail("The session sent a playback command On this iPhone")
+    } catch {
+      XCTAssertTrue(error.localizedDescription.contains("On this iPhone"))
+    }
     try await Task.sleep(for: .milliseconds(300))
     XCTAssertNil(session.problem, "A control in local mode was sent to the server")
     XCTAssertNil(model.speaker.owner)

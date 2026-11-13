@@ -169,7 +169,18 @@ struct EngineProfile: Codable, Identifiable, Equatable {
     }
     changed?()
   }
+  /// Whether this engine's playback may be controlled now: not while the
+  /// app is On this iPhone. Every change to its playback or outputs goes
+  /// through `command`, whatever asked -- a button, the lock screen, a Live
+  /// Activity, the Watch, headphones -- so this is the one place it is held.
+  var playbackAllowed: () -> Bool = { true }
+  static func controlsPlayback(_ method: String) -> Bool {
+    method.hasPrefix("playback.") || method.hasPrefix("outputs.")
+  }
   @discardableResult func command(_ method: String, _ params: JSON = [:]) async throws -> JSON {
+    if Self.controlsPlayback(method), !playbackAllowed() {
+      throw MelodyError("Melody is On this iPhone: switch to your engine to control it.")
+    }
     let response = try await control.call(method, params)
     adopt(response)
     return response

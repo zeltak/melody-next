@@ -130,6 +130,15 @@ pauses -- its queue and place kept for coming back -- and the player shows
 the engine. Starting playback on the phone from anywhere (Downloads,
 CarPlay) switches to On this iPhone, so the two never disagree.
 
+**On this iPhone, no engine's playback can be changed from the phone.**
+Every change to an engine's playback or outputs goes through one function
+(`EngineSession.command`), which refuses `playback.*` and `outputs.*` while
+the app is On this iPhone -- whatever asked: a button, the lock screen, a
+Live Activity, the Watch, headphones. Above it, remote controls naming an
+engine are refused, the Watch is shown the phone's playback, and headphones
+unplugged while the phone was an engine's speaker pause the phone, not the
+engine. Browsing and syncing ratings go on.
+
 **On this iPhone controls only this iPhone.** The mini player, Now Playing,
 play/pause/next/previous/seek and their lock-screen and Watch counterparts
 act on the phone's own player; with nothing loaded they show *Nothing
