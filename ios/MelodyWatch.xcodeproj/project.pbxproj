@@ -1,0 +1,1437 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		047976D06861262A7ECBBA36 /* Theme.swift in Sources */ = {isa = PBXBuildFile; fileRef = A969D1B8353C1BDA5F85B6BA /* Theme.swift */; };
+		0DA4556AD26E877E2F23B013 /* MelodyWidgets.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = DAB7C56CC0A4385BA29201C8 /* MelodyWidgets.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		170C5292B61D60A408B80618 /* MelodyWatchApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF8A3B0E26D280FCF837CE56 /* MelodyWatchApp.swift */; };
+		18302268383AD53BA656446E /* CarPlayTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3BDD56D32279A50EA2EEC9DA /* CarPlayTests.swift */; };
+		189387CA63A85F21D4E369B2 /* WatchRemote.swift in Sources */ = {isa = PBXBuildFile; fileRef = FD38C2DDC4FFC8E066FD6E16 /* WatchRemote.swift */; };
+		1D5E1E201AB9ADDB3424B4CA /* PhoneSpeaker.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1E2630751CAAC7F7C498EBC /* PhoneSpeaker.swift */; };
+		204267563FAFD16EB1B8866E /* Profiles.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4B622DE89C9E657926361F89 /* Profiles.swift */; };
+		24539F9A78DF07540F89EE40 /* LibraryExport.swift in Sources */ = {isa = PBXBuildFile; fileRef = D8CDDC8CB6363AB3103F782B /* LibraryExport.swift */; };
+		3BA6D166B934DDBE3B249661 /* PlaybackTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C9DA87A56C3B9D9D61A8D5F4 /* PlaybackTests.swift */; };
+		3BD6A907597960238D1DA589 /* Screens.swift in Sources */ = {isa = PBXBuildFile; fileRef = ADD48173C0FFE5D6E21DB1D2 /* Screens.swift */; };
+		3FEF262E68D726F6FB956F37 /* MelodyWatchComplications.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 9E93A30A3F70A21B37E066C6 /* MelodyWatchComplications.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		41C9F16D1F0DF0905C04FCFA /* PlaybackCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4867D6136B9AA43056BF89EC /* PlaybackCard.swift */; };
+		47A62291635F2345C40B75D6 /* MelodyWatch.app in Embed Watch Content */ = {isa = PBXBuildFile; fileRef = 46FDD5195E60C07D1916A352 /* MelodyWatch.app */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		662B2742DE4DF5A45BC56C9D /* CarPlayScene.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8FEDB60FDAFE66E6BC39EFEB /* CarPlayScene.swift */; };
+		70964753EA55F8F45AD37A33 /* PlaybackCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4867D6136B9AA43056BF89EC /* PlaybackCard.swift */; };
+		7F3C01166D6A1222F502F4D9 /* AppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0429B40E5B0605244200847F /* AppModel.swift */; };
+		8234E025727E2BD797FAA327 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = DE7E707E88F23F08CF362C1F /* Assets.xcassets */; };
+		86C85BF2752AE03110EAC8E5 /* sine.opus in Resources */ = {isa = PBXBuildFile; fileRef = 37E72304E386AC494D7C7EAF /* sine.opus */; };
+		8D2E381F3C0E5AC07ED115A1 /* LyricsOverlay.swift in Sources */ = {isa = PBXBuildFile; fileRef = 265BFDDF680EB7A0FA450D90 /* LyricsOverlay.swift */; };
+		8DE7F5100B5C0BD95525AF2B /* MelodyApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = FFC90E8A0C56095C0E2A7C22 /* MelodyApp.swift */; };
+		95AB1E25C782E43A173E13FD /* WatchPhoneBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 47C8BDEA980C97842F01D8CC /* WatchPhoneBridge.swift */; };
+		9E155DAECC69F0F61A52F843 /* MelodyComplication.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0346E2A7AC1D0CB6BB3F8F66 /* MelodyComplication.swift */; };
+		A034CB04014DE2128374860D /* Offline.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5A99C6EA9523F51C619D96CF /* Offline.swift */; };
+		A3EC37092F673197E7358922 /* PlaybackSurfaces.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6A4775DDC46715D331FCC21D /* PlaybackSurfaces.swift */; };
+		A8977DA63606D3E43DE4918F /* EngineSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = 33C1083CCD53E99981AAC68A /* EngineSession.swift */; };
+		B2C04A1F3F566BD0DAF8DCE5 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 064D9126EFD90C688F3645A1 /* Assets.xcassets */; };
+		BB17C86D154EDEB66E51DFD7 /* MelodyCore in Frameworks */ = {isa = PBXBuildFile; productRef = 8A7356964B480F3BB47F1187 /* MelodyCore */; };
+		C5579EA1326E0F4681FE2C92 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 7ADACBD3913DBE932E18173B /* Assets.xcassets */; };
+		D802095959E3D9C8FFE74317 /* MelodyWidgets.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4F506FF03A92AB110F4D20FA /* MelodyWidgets.swift */; };
+		D810FA40794AFF5E94780298 /* WatchProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA7A23947EA4AAAD0C18C3B4 /* WatchProtocol.swift */; };
+		DA9B53F318DB3AC2DEED2290 /* MelodyCore in Frameworks */ = {isa = PBXBuildFile; productRef = 7D39E460C8FDD55B2F7D3445 /* MelodyCore */; };
+		E64B7B38E793451A89126E91 /* MelodyUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E3EAAC176374E82016520B35 /* MelodyUITests.swift */; };
+		E82E90F08CE9072B7A92BF6E /* WatchTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7B622FE2494FD0A9B0D20603 /* WatchTests.swift */; };
+		F8E37679DD7E66F4053C5345 /* WatchProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA7A23947EA4AAAD0C18C3B4 /* WatchProtocol.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		7705396AFACEC8A0A157A18B /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 3B47BFF2E03FCFC6F634DAD6 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = F9ABDE8D2E2A04096841F3F2;
+			remoteInfo = MelodyWatchComplications;
+		};
+		83064363F5B8D1C20B8C4B04 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 3B47BFF2E03FCFC6F634DAD6 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = F1347479E511A6F46BAA2ECA;
+			remoteInfo = Melody;
+		};
+		9365039F585F1675C99DA489 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 3B47BFF2E03FCFC6F634DAD6 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 256773120B5FCB4102A9101D;
+			remoteInfo = MelodyWatch;
+		};
+		E7115315CD9588FAB89526D1 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 3B47BFF2E03FCFC6F634DAD6 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = F1347479E511A6F46BAA2ECA;
+			remoteInfo = Melody;
+		};
+		E7C512C9B7AE87492A413EB1 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 3B47BFF2E03FCFC6F634DAD6 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 2693A3717FC4D8E5FAA98E1B;
+			remoteInfo = MelodyWidgets;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		432943457CE39309DF532980 /* Embed Watch Content */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "$(CONTENTS_FOLDER_PATH)/Watch";
+			dstSubfolderSpec = 16;
+			files = (
+				47A62291635F2345C40B75D6 /* MelodyWatch.app in Embed Watch Content */,
+			);
+			name = "Embed Watch Content";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		8BA3A41C0FE927EEE0952977 /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				0DA4556AD26E877E2F23B013 /* MelodyWidgets.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A24976B75DB219E6F60151D5 /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				3FEF262E68D726F6FB956F37 /* MelodyWatchComplications.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
+/* Begin PBXFileReference section */
+		0346E2A7AC1D0CB6BB3F8F66 /* MelodyComplication.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MelodyComplication.swift; sourceTree = "<group>"; };
+		0429B40E5B0605244200847F /* AppModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppModel.swift; sourceTree = "<group>"; };
+		056EAA281E66B69738DE1856 /* ios */ = {isa = PBXFileReference; lastKnownFileType = folder; name = ios; path = .; sourceTree = SOURCE_ROOT; };
+		064D9126EFD90C688F3645A1 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		265BFDDF680EB7A0FA450D90 /* LyricsOverlay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LyricsOverlay.swift; sourceTree = "<group>"; };
+		2D99E6B6FDD0FC633224AEAE /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		33C1083CCD53E99981AAC68A /* EngineSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EngineSession.swift; sourceTree = "<group>"; };
+		37E72304E386AC494D7C7EAF /* sine.opus */ = {isa = PBXFileReference; path = sine.opus; sourceTree = "<group>"; };
+		3BDD56D32279A50EA2EEC9DA /* CarPlayTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CarPlayTests.swift; sourceTree = "<group>"; };
+		4020ECAC8A65C50B943113B1 /* Widgets.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Widgets.entitlements; sourceTree = "<group>"; };
+		46FDD5195E60C07D1916A352 /* MelodyWatch.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = MelodyWatch.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		47C8BDEA980C97842F01D8CC /* WatchPhoneBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchPhoneBridge.swift; sourceTree = "<group>"; };
+		4867D6136B9AA43056BF89EC /* PlaybackCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlaybackCard.swift; sourceTree = "<group>"; };
+		4B622DE89C9E657926361F89 /* Profiles.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Profiles.swift; sourceTree = "<group>"; };
+		4F506FF03A92AB110F4D20FA /* MelodyWidgets.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MelodyWidgets.swift; sourceTree = "<group>"; };
+		5A99C6EA9523F51C619D96CF /* Offline.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Offline.swift; sourceTree = "<group>"; };
+		6311E48D05BB664FB84A3624 /* CarPlay.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = CarPlay.entitlements; sourceTree = "<group>"; };
+		65462C441F28EDF8B77F5842 /* MelodyAppTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = MelodyAppTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		6A4775DDC46715D331FCC21D /* PlaybackSurfaces.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlaybackSurfaces.swift; sourceTree = "<group>"; };
+		7ADACBD3913DBE932E18173B /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		7B622FE2494FD0A9B0D20603 /* WatchTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchTests.swift; sourceTree = "<group>"; };
+		8FEDB60FDAFE66E6BC39EFEB /* CarPlayScene.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CarPlayScene.swift; sourceTree = "<group>"; };
+		9E93A30A3F70A21B37E066C6 /* MelodyWatchComplications.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = MelodyWatchComplications.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		A969D1B8353C1BDA5F85B6BA /* Theme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Theme.swift; sourceTree = "<group>"; };
+		AA7A23947EA4AAAD0C18C3B4 /* WatchProtocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchProtocol.swift; sourceTree = "<group>"; };
+		ADD48173C0FFE5D6E21DB1D2 /* Screens.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Screens.swift; sourceTree = "<group>"; };
+		B21A6FA1FE40ED9FD43D2F8C /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		BC71E8A8E8236F3CC3675A3B /* Melody.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Melody.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		BF8A3B0E26D280FCF837CE56 /* MelodyWatchApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MelodyWatchApp.swift; sourceTree = "<group>"; };
+		C1988EA1A300236D673F2000 /* MelodyUITests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = MelodyUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		C9DA87A56C3B9D9D61A8D5F4 /* PlaybackTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlaybackTests.swift; sourceTree = "<group>"; };
+		D8CDDC8CB6363AB3103F782B /* LibraryExport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryExport.swift; sourceTree = "<group>"; };
+		D9B76EC0F82A58659626B323 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		DAB7C56CC0A4385BA29201C8 /* MelodyWidgets.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = MelodyWidgets.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		DB6D4651F0A92958370A45CB /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		DE7E707E88F23F08CF362C1F /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		E3EAAC176374E82016520B35 /* MelodyUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MelodyUITests.swift; sourceTree = "<group>"; };
+		F1E2630751CAAC7F7C498EBC /* PhoneSpeaker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneSpeaker.swift; sourceTree = "<group>"; };
+		FD38C2DDC4FFC8E066FD6E16 /* WatchRemote.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchRemote.swift; sourceTree = "<group>"; };
+		FFC90E8A0C56095C0E2A7C22 /* MelodyApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MelodyApp.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		D082A9C6564FC0B8C54B8497 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				BB17C86D154EDEB66E51DFD7 /* MelodyCore in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		D0D74DB00EA614F5922E850C /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				DA9B53F318DB3AC2DEED2290 /* MelodyCore in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		0D1627BF85B986FDFC9C1F39 = {
+			isa = PBXGroup;
+			children = (
+				51F5AC79E35667479D0523ED /* AppTests */,
+				A39541F61220AC26DB9B4F45 /* Fixtures */,
+				410A774A47B27637B6BEBAC2 /* Melody */,
+				572B2538C8FF41476F2AC4D5 /* MelodyWatch */,
+				534E90442E3ABCE7B38C945B /* MelodyWatchComplications */,
+				4C6F2003C3D66A80F8908927 /* MelodyWidgets */,
+				C7B297AADB04081AC19CC30E /* Packages */,
+				3AAFC07B7DE9F0E275A878E2 /* Shared */,
+				897B64445A69EF1BD1057336 /* UITests */,
+				40CCCEBE80CC0626114126D4 /* WatchShared */,
+				C7ECD2EB589206719F454254 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		3AAFC07B7DE9F0E275A878E2 /* Shared */ = {
+			isa = PBXGroup;
+			children = (
+				4867D6136B9AA43056BF89EC /* PlaybackCard.swift */,
+			);
+			path = Shared;
+			sourceTree = "<group>";
+		};
+		40CCCEBE80CC0626114126D4 /* WatchShared */ = {
+			isa = PBXGroup;
+			children = (
+				AA7A23947EA4AAAD0C18C3B4 /* WatchProtocol.swift */,
+			);
+			path = WatchShared;
+			sourceTree = "<group>";
+		};
+		410A774A47B27637B6BEBAC2 /* Melody */ = {
+			isa = PBXGroup;
+			children = (
+				0429B40E5B0605244200847F /* AppModel.swift */,
+				7ADACBD3913DBE932E18173B /* Assets.xcassets */,
+				6311E48D05BB664FB84A3624 /* CarPlay.entitlements */,
+				8FEDB60FDAFE66E6BC39EFEB /* CarPlayScene.swift */,
+				33C1083CCD53E99981AAC68A /* EngineSession.swift */,
+				B21A6FA1FE40ED9FD43D2F8C /* Info.plist */,
+				D8CDDC8CB6363AB3103F782B /* LibraryExport.swift */,
+				265BFDDF680EB7A0FA450D90 /* LyricsOverlay.swift */,
+				FFC90E8A0C56095C0E2A7C22 /* MelodyApp.swift */,
+				5A99C6EA9523F51C619D96CF /* Offline.swift */,
+				F1E2630751CAAC7F7C498EBC /* PhoneSpeaker.swift */,
+				6A4775DDC46715D331FCC21D /* PlaybackSurfaces.swift */,
+				4B622DE89C9E657926361F89 /* Profiles.swift */,
+				ADD48173C0FFE5D6E21DB1D2 /* Screens.swift */,
+				A969D1B8353C1BDA5F85B6BA /* Theme.swift */,
+				47C8BDEA980C97842F01D8CC /* WatchPhoneBridge.swift */,
+				4020ECAC8A65C50B943113B1 /* Widgets.entitlements */,
+			);
+			path = Melody;
+			sourceTree = "<group>";
+		};
+		4C6F2003C3D66A80F8908927 /* MelodyWidgets */ = {
+			isa = PBXGroup;
+			children = (
+				DB6D4651F0A92958370A45CB /* Info.plist */,
+				4F506FF03A92AB110F4D20FA /* MelodyWidgets.swift */,
+			);
+			path = MelodyWidgets;
+			sourceTree = "<group>";
+		};
+		51F5AC79E35667479D0523ED /* AppTests */ = {
+			isa = PBXGroup;
+			children = (
+				3BDD56D32279A50EA2EEC9DA /* CarPlayTests.swift */,
+				C9DA87A56C3B9D9D61A8D5F4 /* PlaybackTests.swift */,
+				7B622FE2494FD0A9B0D20603 /* WatchTests.swift */,
+			);
+			path = AppTests;
+			sourceTree = "<group>";
+		};
+		534E90442E3ABCE7B38C945B /* MelodyWatchComplications */ = {
+			isa = PBXGroup;
+			children = (
+				064D9126EFD90C688F3645A1 /* Assets.xcassets */,
+				D9B76EC0F82A58659626B323 /* Info.plist */,
+				0346E2A7AC1D0CB6BB3F8F66 /* MelodyComplication.swift */,
+			);
+			path = MelodyWatchComplications;
+			sourceTree = "<group>";
+		};
+		572B2538C8FF41476F2AC4D5 /* MelodyWatch */ = {
+			isa = PBXGroup;
+			children = (
+				DE7E707E88F23F08CF362C1F /* Assets.xcassets */,
+				2D99E6B6FDD0FC633224AEAE /* Info.plist */,
+				BF8A3B0E26D280FCF837CE56 /* MelodyWatchApp.swift */,
+				FD38C2DDC4FFC8E066FD6E16 /* WatchRemote.swift */,
+			);
+			path = MelodyWatch;
+			sourceTree = "<group>";
+		};
+		897B64445A69EF1BD1057336 /* UITests */ = {
+			isa = PBXGroup;
+			children = (
+				E3EAAC176374E82016520B35 /* MelodyUITests.swift */,
+			);
+			path = UITests;
+			sourceTree = "<group>";
+		};
+		A39541F61220AC26DB9B4F45 /* Fixtures */ = {
+			isa = PBXGroup;
+			children = (
+				37E72304E386AC494D7C7EAF /* sine.opus */,
+			);
+			name = Fixtures;
+			path = Tests/MelodyCoreTests/Fixtures;
+			sourceTree = "<group>";
+		};
+		C7B297AADB04081AC19CC30E /* Packages */ = {
+			isa = PBXGroup;
+			children = (
+				056EAA281E66B69738DE1856 /* ios */,
+			);
+			name = Packages;
+			sourceTree = "<group>";
+		};
+		C7ECD2EB589206719F454254 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				BC71E8A8E8236F3CC3675A3B /* Melody.app */,
+				65462C441F28EDF8B77F5842 /* MelodyAppTests.xctest */,
+				C1988EA1A300236D673F2000 /* MelodyUITests.xctest */,
+				46FDD5195E60C07D1916A352 /* MelodyWatch.app */,
+				9E93A30A3F70A21B37E066C6 /* MelodyWatchComplications.appex */,
+				DAB7C56CC0A4385BA29201C8 /* MelodyWidgets.appex */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		256773120B5FCB4102A9101D /* MelodyWatch */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 8389AA854195725908C1C83D /* Build configuration list for PBXNativeTarget "MelodyWatch" */;
+			buildPhases = (
+				05DFB6660BDD697200000591 /* Sources */,
+				327C37E5B6B5FF1B7D537B7A /* Resources */,
+				A24976B75DB219E6F60151D5 /* Embed Foundation Extensions */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				3C6FE7096134733E8A733452 /* PBXTargetDependency */,
+			);
+			name = MelodyWatch;
+			packageProductDependencies = (
+			);
+			productName = MelodyWatch;
+			productReference = 46FDD5195E60C07D1916A352 /* MelodyWatch.app */;
+			productType = "com.apple.product-type.application";
+		};
+		2693A3717FC4D8E5FAA98E1B /* MelodyWidgets */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 65559B66907E7645D9ED0EDC /* Build configuration list for PBXNativeTarget "MelodyWidgets" */;
+			buildPhases = (
+				B241F3847731ABB3C3119C37 /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = MelodyWidgets;
+			packageProductDependencies = (
+			);
+			productName = MelodyWidgets;
+			productReference = DAB7C56CC0A4385BA29201C8 /* MelodyWidgets.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
+		4EBCBBA6BEB959D21E3FF550 /* MelodyAppTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 63705885CA1D4E8F85C98814 /* Build configuration list for PBXNativeTarget "MelodyAppTests" */;
+			buildPhases = (
+				6C71C32F46DB97036395DCCF /* Sources */,
+				AA68DE6C0697627F2D400FCF /* Resources */,
+				D0D74DB00EA614F5922E850C /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				1697398B8F7B3D27D7777B46 /* PBXTargetDependency */,
+			);
+			name = MelodyAppTests;
+			packageProductDependencies = (
+				7D39E460C8FDD55B2F7D3445 /* MelodyCore */,
+			);
+			productName = MelodyAppTests;
+			productReference = 65462C441F28EDF8B77F5842 /* MelodyAppTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+		C48468D231D6BE0A161C359E /* MelodyUITests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 5D7F5FB5637B8C9E93427932 /* Build configuration list for PBXNativeTarget "MelodyUITests" */;
+			buildPhases = (
+				E8D7136158C51F79B2B57FAE /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				CF3E2E7BFAD6EA798A80632A /* PBXTargetDependency */,
+			);
+			name = MelodyUITests;
+			packageProductDependencies = (
+			);
+			productName = MelodyUITests;
+			productReference = C1988EA1A300236D673F2000 /* MelodyUITests.xctest */;
+			productType = "com.apple.product-type.bundle.ui-testing";
+		};
+		F1347479E511A6F46BAA2ECA /* Melody */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = CC41C6F6B4167934FB435C71 /* Build configuration list for PBXNativeTarget "Melody" */;
+			buildPhases = (
+				4E78AC9A5BB6F13357531EE7 /* Sources */,
+				63F4A9FF702870A44862FE03 /* Resources */,
+				D082A9C6564FC0B8C54B8497 /* Frameworks */,
+				8BA3A41C0FE927EEE0952977 /* Embed Foundation Extensions */,
+				432943457CE39309DF532980 /* Embed Watch Content */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				AEDBEA93A84311044537140F /* PBXTargetDependency */,
+				9DAF043E3D824CE35E08EFDB /* PBXTargetDependency */,
+			);
+			name = Melody;
+			packageProductDependencies = (
+				8A7356964B480F3BB47F1187 /* MelodyCore */,
+			);
+			productName = Melody;
+			productReference = BC71E8A8E8236F3CC3675A3B /* Melody.app */;
+			productType = "com.apple.product-type.application";
+		};
+		F9ABDE8D2E2A04096841F3F2 /* MelodyWatchComplications */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 306AD3580F93C66E947A5D7A /* Build configuration list for PBXNativeTarget "MelodyWatchComplications" */;
+			buildPhases = (
+				92F0C823B089CA2949D60CE6 /* Sources */,
+				6CC08AFE8A7B72BBEF0DBA8D /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = MelodyWatchComplications;
+			packageProductDependencies = (
+			);
+			productName = MelodyWatchComplications;
+			productReference = 9E93A30A3F70A21B37E066C6 /* MelodyWatchComplications.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		3B47BFF2E03FCFC6F634DAD6 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1430;
+				TargetAttributes = {
+					256773120B5FCB4102A9101D = {
+						DevelopmentTeam = "";
+						ProvisioningStyle = Automatic;
+					};
+					2693A3717FC4D8E5FAA98E1B = {
+						DevelopmentTeam = "";
+						ProvisioningStyle = Automatic;
+					};
+					4EBCBBA6BEB959D21E3FF550 = {
+						DevelopmentTeam = "";
+						ProvisioningStyle = Automatic;
+					};
+					C48468D231D6BE0A161C359E = {
+						DevelopmentTeam = "";
+						ProvisioningStyle = Automatic;
+						TestTargetID = F1347479E511A6F46BAA2ECA;
+					};
+					F1347479E511A6F46BAA2ECA = {
+						DevelopmentTeam = "";
+						ProvisioningStyle = Automatic;
+					};
+					F9ABDE8D2E2A04096841F3F2 = {
+						DevelopmentTeam = "";
+						ProvisioningStyle = Automatic;
+					};
+				};
+			};
+			buildConfigurationList = EDAE13260C6D235866EC1D99 /* Build configuration list for PBXProject "MelodyWatch" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+			);
+			mainGroup = 0D1627BF85B986FDFC9C1F39;
+			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				D1092671E540A6BFC5EBDCAF /* XCLocalSwiftPackageReference "." */,
+			);
+			preferredProjectObjectVersion = 77;
+			productRefGroup = C7ECD2EB589206719F454254 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				F1347479E511A6F46BAA2ECA /* Melody */,
+				2693A3717FC4D8E5FAA98E1B /* MelodyWidgets */,
+				C48468D231D6BE0A161C359E /* MelodyUITests */,
+				4EBCBBA6BEB959D21E3FF550 /* MelodyAppTests */,
+				256773120B5FCB4102A9101D /* MelodyWatch */,
+				F9ABDE8D2E2A04096841F3F2 /* MelodyWatchComplications */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		327C37E5B6B5FF1B7D537B7A /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				8234E025727E2BD797FAA327 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		63F4A9FF702870A44862FE03 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				C5579EA1326E0F4681FE2C92 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		6CC08AFE8A7B72BBEF0DBA8D /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B2C04A1F3F566BD0DAF8DCE5 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		AA68DE6C0697627F2D400FCF /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				86C85BF2752AE03110EAC8E5 /* sine.opus in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		05DFB6660BDD697200000591 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				170C5292B61D60A408B80618 /* MelodyWatchApp.swift in Sources */,
+				D810FA40794AFF5E94780298 /* WatchProtocol.swift in Sources */,
+				189387CA63A85F21D4E369B2 /* WatchRemote.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		4E78AC9A5BB6F13357531EE7 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				7F3C01166D6A1222F502F4D9 /* AppModel.swift in Sources */,
+				662B2742DE4DF5A45BC56C9D /* CarPlayScene.swift in Sources */,
+				A8977DA63606D3E43DE4918F /* EngineSession.swift in Sources */,
+				24539F9A78DF07540F89EE40 /* LibraryExport.swift in Sources */,
+				8D2E381F3C0E5AC07ED115A1 /* LyricsOverlay.swift in Sources */,
+				8DE7F5100B5C0BD95525AF2B /* MelodyApp.swift in Sources */,
+				A034CB04014DE2128374860D /* Offline.swift in Sources */,
+				1D5E1E201AB9ADDB3424B4CA /* PhoneSpeaker.swift in Sources */,
+				41C9F16D1F0DF0905C04FCFA /* PlaybackCard.swift in Sources */,
+				A3EC37092F673197E7358922 /* PlaybackSurfaces.swift in Sources */,
+				204267563FAFD16EB1B8866E /* Profiles.swift in Sources */,
+				3BD6A907597960238D1DA589 /* Screens.swift in Sources */,
+				047976D06861262A7ECBBA36 /* Theme.swift in Sources */,
+				95AB1E25C782E43A173E13FD /* WatchPhoneBridge.swift in Sources */,
+				F8E37679DD7E66F4053C5345 /* WatchProtocol.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		6C71C32F46DB97036395DCCF /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				18302268383AD53BA656446E /* CarPlayTests.swift in Sources */,
+				3BA6D166B934DDBE3B249661 /* PlaybackTests.swift in Sources */,
+				E82E90F08CE9072B7A92BF6E /* WatchTests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		92F0C823B089CA2949D60CE6 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				9E155DAECC69F0F61A52F843 /* MelodyComplication.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		B241F3847731ABB3C3119C37 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				D802095959E3D9C8FFE74317 /* MelodyWidgets.swift in Sources */,
+				70964753EA55F8F45AD37A33 /* PlaybackCard.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		E8D7136158C51F79B2B57FAE /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				E64B7B38E793451A89126E91 /* MelodyUITests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		1697398B8F7B3D27D7777B46 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = F1347479E511A6F46BAA2ECA /* Melody */;
+			targetProxy = 83064363F5B8D1C20B8C4B04 /* PBXContainerItemProxy */;
+		};
+		3C6FE7096134733E8A733452 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = F9ABDE8D2E2A04096841F3F2 /* MelodyWatchComplications */;
+			targetProxy = 7705396AFACEC8A0A157A18B /* PBXContainerItemProxy */;
+		};
+		9DAF043E3D824CE35E08EFDB /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 256773120B5FCB4102A9101D /* MelodyWatch */;
+			targetProxy = 9365039F585F1675C99DA489 /* PBXContainerItemProxy */;
+		};
+		AEDBEA93A84311044537140F /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 2693A3717FC4D8E5FAA98E1B /* MelodyWidgets */;
+			targetProxy = E7C512C9B7AE87492A413EB1 /* PBXContainerItemProxy */;
+		};
+		CF3E2E7BFAD6EA798A80632A /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = F1347479E511A6F46BAA2ECA /* Melody */;
+			targetProxy = E7115315CD9588FAB89526D1 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		033ACA899587F3CF4B52446F /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = org.zeltak.melody.ios.tests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Melody.app/Melody";
+			};
+			name = Debug;
+		};
+		1544958668FD4FDF1B8FE731 /* CarPlay */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CURRENT_PROJECT_VERSION = 14;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = MelodyWidgets/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = org.zeltak.melody.ios.widgets;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) NO_APP_GROUP";
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = CarPlay;
+		};
+		23E3B5477B791B72AFADD4C2 /* Personal */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CURRENT_PROJECT_VERSION = 14;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = MelodyWidgets/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = org.zeltak.melody.ios.widgets;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) NO_APP_GROUP";
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Personal;
+		};
+		26FB3A5BF9CF73A439C53425 /* CarPlay */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				DEVELOPMENT_TEAM = "";
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+			};
+			name = CarPlay;
+		};
+		2DBF4E35C64D5E26DCE89C70 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = Melody/Widgets.entitlements;
+				CURRENT_PROJECT_VERSION = 14;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = MelodyWidgets/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = org.zeltak.melody.ios.widgets;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		4581C414980FCC74CA5712B9 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = Melody/Widgets.entitlements;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				CURRENT_PROJECT_VERSION = 14;
+				INFOPLIST_FILE = Melody/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = org.zeltak.melody.ios;
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) MELODY_APP";
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		47A4F6F2168814A435C8B054 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = org.zeltak.melody.ios.uitests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_TARGET_NAME = Melody;
+			};
+			name = Release;
+		};
+		490182D5A64B669FD908000C /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = org.zeltak.melody.ios.uitests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_TARGET_NAME = Melody;
+			};
+			name = Debug;
+		};
+		4B61FA3BEEF1934D36B558C0 /* CarPlay */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CURRENT_PROJECT_VERSION = 14;
+				INFOPLIST_FILE = MelodyWatch/Info.plist;
+				INFOPLIST_KEY_WKSupportsLiveActivityLaunchAttributeTypes = PlaybackCard;
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = org.zeltak.melody.ios.watchkitapp;
+				SDKROOT = watchos;
+				SKIP_INSTALL = YES;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited)";
+				TARGETED_DEVICE_FAMILY = 4;
+				WATCHOS_DEPLOYMENT_TARGET = 10.0;
+			};
+			name = CarPlay;
+		};
+		501B9F290C084679137B59BF /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				DEVELOPMENT_TEAM = "";
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		51AA93A20BEA77C749E4D425 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CURRENT_PROJECT_VERSION = 14;
+				INFOPLIST_FILE = MelodyWatch/Info.plist;
+				INFOPLIST_KEY_WKSupportsLiveActivityLaunchAttributeTypes = PlaybackCard;
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = org.zeltak.melody.ios.watchkitapp;
+				SDKROOT = watchos;
+				SKIP_INSTALL = YES;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited)";
+				TARGETED_DEVICE_FAMILY = 4;
+				WATCHOS_DEPLOYMENT_TARGET = 10.0;
+			};
+			name = Release;
+		};
+		589D22A331E816967F407535 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CURRENT_PROJECT_VERSION = 14;
+				INFOPLIST_FILE = MelodyWatchComplications/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = org.zeltak.melody.ios.watchkitapp.complications;
+				SDKROOT = watchos;
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = 4;
+				WATCHOS_DEPLOYMENT_TARGET = 10.0;
+			};
+			name = Debug;
+		};
+		5BE987FDAE2A691C5B78DB97 /* Personal */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CURRENT_PROJECT_VERSION = 14;
+				INFOPLIST_FILE = MelodyWatchComplications/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = org.zeltak.melody.ios.watchkitapp.complications;
+				SDKROOT = watchos;
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = 4;
+				WATCHOS_DEPLOYMENT_TARGET = 10.0;
+			};
+			name = Personal;
+		};
+		6AC835C0D33A1BE999149EA9 /* CarPlay */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = Melody/CarPlay.entitlements;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				CURRENT_PROJECT_VERSION = 14;
+				INFOPLIST_FILE = Melody/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = org.zeltak.melody.ios;
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) MELODY_APP NO_APP_GROUP";
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = CarPlay;
+		};
+		8185444DDF67CE9F73487C70 /* Personal */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				CURRENT_PROJECT_VERSION = 14;
+				INFOPLIST_FILE = Melody/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = org.zeltak.melody.ios;
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) MELODY_APP NO_APP_GROUP";
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Personal;
+		};
+		9C617A4EA341E25C1E9E2FFE /* Personal */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				DEVELOPMENT_TEAM = "";
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Personal;
+		};
+		B097F430D78E6A6297E1029C /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = Melody/Widgets.entitlements;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				CURRENT_PROJECT_VERSION = 14;
+				INFOPLIST_FILE = Melody/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = org.zeltak.melody.ios;
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) MELODY_APP";
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		B68A5B82D192E11EAB90D765 /* CarPlay */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = org.zeltak.melody.ios.tests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Melody.app/Melody";
+			};
+			name = CarPlay;
+		};
+		BD701836CFF8412DB85D990C /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CURRENT_PROJECT_VERSION = 14;
+				INFOPLIST_FILE = MelodyWatch/Info.plist;
+				INFOPLIST_KEY_WKSupportsLiveActivityLaunchAttributeTypes = PlaybackCard;
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = org.zeltak.melody.ios.watchkitapp;
+				SDKROOT = watchos;
+				SKIP_INSTALL = YES;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited)";
+				TARGETED_DEVICE_FAMILY = 4;
+				WATCHOS_DEPLOYMENT_TARGET = 10.0;
+			};
+			name = Debug;
+		};
+		C047EC4547D5E6E0C9FE14F4 /* Personal */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CURRENT_PROJECT_VERSION = 14;
+				INFOPLIST_FILE = MelodyWatch/Info.plist;
+				INFOPLIST_KEY_WKSupportsLiveActivityLaunchAttributeTypes = PlaybackCard;
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = org.zeltak.melody.ios.watchkitapp;
+				SDKROOT = watchos;
+				SKIP_INSTALL = YES;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited)";
+				TARGETED_DEVICE_FAMILY = 4;
+				WATCHOS_DEPLOYMENT_TARGET = 10.0;
+			};
+			name = Personal;
+		};
+		C4AFB9AAE4E343D4EA3EAECB /* Personal */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = org.zeltak.melody.ios.tests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Melody.app/Melody";
+			};
+			name = Personal;
+		};
+		C77A4505817AB125522FD996 /* Personal */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = org.zeltak.melody.ios.uitests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_TARGET_NAME = Melody;
+			};
+			name = Personal;
+		};
+		D80BB25C02D4D16BA82916F1 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CURRENT_PROJECT_VERSION = 14;
+				INFOPLIST_FILE = MelodyWatchComplications/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = org.zeltak.melody.ios.watchkitapp.complications;
+				SDKROOT = watchos;
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = 4;
+				WATCHOS_DEPLOYMENT_TARGET = 10.0;
+			};
+			name = Release;
+		};
+		E062286E7F4E6B70FEDE1E51 /* CarPlay */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = org.zeltak.melody.ios.uitests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_TARGET_NAME = Melody;
+			};
+			name = CarPlay;
+		};
+		E3F648BB6C13606D255EF94B /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = Melody/Widgets.entitlements;
+				CURRENT_PROJECT_VERSION = 14;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = MelodyWidgets/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = org.zeltak.melody.ios.widgets;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		F5B19C4438A37F1F72190983 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				DEVELOPMENT_TEAM = "";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+		FA3AE1923F412CD079AD62EA /* CarPlay */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CURRENT_PROJECT_VERSION = 14;
+				INFOPLIST_FILE = MelodyWatchComplications/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = org.zeltak.melody.ios.watchkitapp.complications;
+				SDKROOT = watchos;
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = 4;
+				WATCHOS_DEPLOYMENT_TARGET = 10.0;
+			};
+			name = CarPlay;
+		};
+		FF6933ACA457494F7119D86A /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = org.zeltak.melody.ios.tests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Melody.app/Melody";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		306AD3580F93C66E947A5D7A /* Build configuration list for PBXNativeTarget "MelodyWatchComplications" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				FA3AE1923F412CD079AD62EA /* CarPlay */,
+				589D22A331E816967F407535 /* Debug */,
+				5BE987FDAE2A691C5B78DB97 /* Personal */,
+				D80BB25C02D4D16BA82916F1 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = CarPlay;
+		};
+		5D7F5FB5637B8C9E93427932 /* Build configuration list for PBXNativeTarget "MelodyUITests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				E062286E7F4E6B70FEDE1E51 /* CarPlay */,
+				490182D5A64B669FD908000C /* Debug */,
+				C77A4505817AB125522FD996 /* Personal */,
+				47A4F6F2168814A435C8B054 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = CarPlay;
+		};
+		63705885CA1D4E8F85C98814 /* Build configuration list for PBXNativeTarget "MelodyAppTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				B68A5B82D192E11EAB90D765 /* CarPlay */,
+				033ACA899587F3CF4B52446F /* Debug */,
+				C4AFB9AAE4E343D4EA3EAECB /* Personal */,
+				FF6933ACA457494F7119D86A /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = CarPlay;
+		};
+		65559B66907E7645D9ED0EDC /* Build configuration list for PBXNativeTarget "MelodyWidgets" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				1544958668FD4FDF1B8FE731 /* CarPlay */,
+				2DBF4E35C64D5E26DCE89C70 /* Debug */,
+				23E3B5477B791B72AFADD4C2 /* Personal */,
+				E3F648BB6C13606D255EF94B /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = CarPlay;
+		};
+		8389AA854195725908C1C83D /* Build configuration list for PBXNativeTarget "MelodyWatch" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				4B61FA3BEEF1934D36B558C0 /* CarPlay */,
+				BD701836CFF8412DB85D990C /* Debug */,
+				C047EC4547D5E6E0C9FE14F4 /* Personal */,
+				51AA93A20BEA77C749E4D425 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = CarPlay;
+		};
+		CC41C6F6B4167934FB435C71 /* Build configuration list for PBXNativeTarget "Melody" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				6AC835C0D33A1BE999149EA9 /* CarPlay */,
+				4581C414980FCC74CA5712B9 /* Debug */,
+				8185444DDF67CE9F73487C70 /* Personal */,
+				B097F430D78E6A6297E1029C /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = CarPlay;
+		};
+		EDAE13260C6D235866EC1D99 /* Build configuration list for PBXProject "MelodyWatch" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				26FB3A5BF9CF73A439C53425 /* CarPlay */,
+				501B9F290C084679137B59BF /* Debug */,
+				9C617A4EA341E25C1E9E2FFE /* Personal */,
+				F5B19C4438A37F1F72190983 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = CarPlay;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		D1092671E540A6BFC5EBDCAF /* XCLocalSwiftPackageReference "." */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = .;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		7D39E460C8FDD55B2F7D3445 /* MelodyCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = MelodyCore;
+		};
+		8A7356964B480F3BB47F1187 /* MelodyCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = MelodyCore;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = 3B47BFF2E03FCFC6F634DAD6 /* Project object */;
+}

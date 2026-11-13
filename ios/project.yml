@@ -1,0 +1,160 @@
+# SPDX-License-Identifier: GPL-3.0-only
+name: Melody
+options:
+  bundleIdPrefix: org.zeltak.melody
+  deploymentTarget:
+    iOS: '17.0'
+configs:
+  Debug: debug
+  Release: release
+  Personal: debug
+  CarPlay: debug
+packages:
+  MelodyKit:
+    path: .
+settings:
+  base:
+    SWIFT_VERSION: '5.0'
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+    DEVELOPMENT_TEAM: ''
+    CODE_SIGN_STYLE: Automatic
+targets:
+  Melody:
+    type: application
+    platform: iOS
+    sources:
+      - Melody
+      - Shared
+      - WatchShared
+    dependencies:
+      - package: MelodyKit
+        product: MelodyCore
+      - target: MelodyWidgets
+        embed: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.zeltak.melody.ios
+        TARGETED_DEVICE_FAMILY: '1,2'
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        MARKETING_VERSION: '0.1.0'
+        CURRENT_PROJECT_VERSION: '14'
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: '$(inherited) MELODY_APP'
+      configs:
+        Debug:
+          CODE_SIGN_ENTITLEMENTS: Melody/Widgets.entitlements
+        Release:
+          CODE_SIGN_ENTITLEMENTS: Melody/Widgets.entitlements
+        Personal:
+          SWIFT_ACTIVE_COMPILATION_CONDITIONS: '$(inherited) MELODY_APP NO_APP_GROUP'
+        CarPlay:
+          CODE_SIGN_ENTITLEMENTS: Melody/CarPlay.entitlements
+          SWIFT_ACTIVE_COMPILATION_CONDITIONS: '$(inherited) MELODY_APP NO_APP_GROUP'
+    info:
+      path: Melody/Info.plist
+      properties:
+        CFBundleDisplayName: Melody
+        CFBundleShortVersionString: '$(MARKETING_VERSION)'
+        CFBundleVersion: '$(CURRENT_PROJECT_VERSION)'
+        LSRequiresIPhoneOS: true
+        UILaunchScreen: {}
+        NSLocalNetworkUsageDescription: Melody connects to your music engines and discovers speakers on your local network.
+        NSBonjourServices: ['_melody._tcp', '_melody-export._tcp']
+        UIBackgroundModes: [audio]
+        NSSupportsLiveActivities: true
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: true
+          UISceneConfigurations:
+            CPTemplateApplicationSceneSessionRoleApplication:
+              - UISceneConfigurationName: Melody CarPlay
+                UISceneClassName: CPTemplateApplicationScene
+                UISceneDelegateClassName: '$(PRODUCT_MODULE_NAME).CarPlaySceneDelegate'
+        CFBundleURLTypes:
+          - CFBundleURLName: org.zeltak.melody.ios
+            CFBundleURLSchemes: [melody]
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
+          NSAllowsLocalNetworking: true
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+        UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+  MelodyWidgets:
+    type: app-extension
+    platform: iOS
+    sources: [MelodyWidgets, Shared]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.zeltak.melody.ios.widgets
+        MARKETING_VERSION: '0.1.0'
+        CURRENT_PROJECT_VERSION: '14'
+        GENERATE_INFOPLIST_FILE: NO
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES
+      configs:
+        Debug:
+          CODE_SIGN_ENTITLEMENTS: Melody/Widgets.entitlements
+        Release:
+          CODE_SIGN_ENTITLEMENTS: Melody/Widgets.entitlements
+        Personal:
+          SWIFT_ACTIVE_COMPILATION_CONDITIONS: '$(inherited) NO_APP_GROUP'
+        CarPlay:
+          SWIFT_ACTIVE_COMPILATION_CONDITIONS: '$(inherited) NO_APP_GROUP'
+    info:
+      path: MelodyWidgets/Info.plist
+      properties:
+        CFBundleDisplayName: Melody
+        CFBundleShortVersionString: '$(MARKETING_VERSION)'
+        CFBundleVersion: '$(CURRENT_PROJECT_VERSION)'
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+  MelodyUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: UITests
+    dependencies:
+      - target: Melody
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: org.zeltak.melody.ios.uitests
+  MelodyAppTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - AppTests
+      - path: Tests/MelodyCoreTests/Fixtures/sine.opus
+        buildPhase: resources
+    dependencies:
+      - target: Melody
+      - package: MelodyKit
+        product: MelodyCore
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: org.zeltak.melody.ios.tests
+schemes:
+  Melody CarPlay:
+    build:
+      targets:
+        Melody: all
+    run:
+      config: CarPlay
+    archive:
+      config: CarPlay
+    profile:
+      config: CarPlay
+    test:
+      config: CarPlay
+      targets: [MelodyAppTests, MelodyUITests]
+  Melody Personal:
+    build:
+      targets:
+        Melody: all
+    run:
+      config: Personal
+    archive:
+      config: Personal
+  Melody:
+    build:
+      targets:
+        Melody: all
+    test:
+      targets: [MelodyAppTests, MelodyUITests]

@@ -2,6 +2,11 @@
 
 ## Using Trackknife
 
+- [iOS port: build, setup and qualification](../ios/README.md) (feature branch);
+  [playback surfaces and widgets](adr/0287-ios-playback-surfaces.md),
+  [CarPlay preparation and signing](adr/0288-ios-carplay.md),
+  [Apple Watch companion](adr/0289-watch-companion.md).
+
 - [Installation](install.md) and [setup](setup.md).
 - [Engines, agents and the phone](melody.md): how they connect, a headless
   `melodyd`, and `melody-cli`.

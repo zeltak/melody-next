@@ -1,0 +1,172 @@
+import AVFoundation
+import MelodyCore
+// SPDX-License-Identifier: GPL-3.0-only
+import XCTest
+
+@testable import Melody
+
+final class PlaybackTests: XCTestCase {
+  func testStoppedDisconnectedAndLocalPlaybackCannotKeepRemoteActivity() {
+    XCTAssertTrue(PlaybackActivityPolicy.shouldKeep(remote: true, connected: true, status: "playing", entry: "entry"))
+    XCTAssertTrue(PlaybackActivityPolicy.shouldKeep(remote: true, connected: true, status: "paused", entry: "entry"))
+    for status in ["stopped", "", "unknown"] {
+      XCTAssertFalse(PlaybackActivityPolicy.shouldKeep(remote: true, connected: true, status: status, entry: "retained-entry"))
+    }
+    XCTAssertFalse(PlaybackActivityPolicy.shouldKeep(remote: true, connected: false, status: "playing", entry: "cached-entry"))
+    XCTAssertFalse(PlaybackActivityPolicy.shouldKeep(remote: true, connected: true, status: "playing", entry: ""))
+    XCTAssertFalse(PlaybackActivityPolicy.shouldKeep(remote: false, connected: true, status: "playing", entry: "entry"))
+  }
+  @MainActor func testConnectionTransitionsNotifyPlaybackCleanupOnce() throws {
+    let session = try EngineSession(profile: EngineProfile(name: "Test", address: "127.0.0.1:9"), password: "")
+    var changes = 0
+    session.changed = { changes += 1 }
+    session.connected = true
+    session.connected = true
+    XCTAssertEqual(changes, 1)
+    session.connected = false
+    session.connected = false
+    XCTAssertEqual(changes, 2, "Disconnect must notify the model even without a final playback event")
+  }
+  func testLiveActivityCarriesArtworkWithoutAppGroupWithinPayloadBudget() async throws {
+    let image = UIGraphicsImageRenderer(size: CGSize(width: 400, height: 400)).image { context in
+      for y in 0..<40 {
+        for x in 0..<40 {
+          UIColor(hue: CGFloat((x * 17 + y * 31) % 100) / 100,
+            saturation: 0.8, brightness: 0.9, alpha: 1).setFill()
+          context.fill(CGRect(x: x * 10, y: y * 10, width: 10, height: 10))
+        }
+      }
+    }
+    let state = PlaybackCard.ContentState(title: String(repeating: "🎵", count: 900),
+      artist: String(repeating: "שלום", count: 900), playing: true,
+      engine: "engine", entry: "entry", position: 3, duration: 30, updated: .now)
+    let writer = WidgetWriter(folder: nil)
+    let activity = await writer.activityState(state, artwork: image.pngData())
+    let data = try XCTUnwrap(activity.artworkData)
+    let decoded = try XCTUnwrap(UIImage(data: data))
+    XCTAssertLessThanOrEqual(decoded.size.width, 80)
+    XCTAssertLessThanOrEqual(try JSONEncoder().encode(activity).count, 3800)
+    XCTAssertEqual(activity.engine, state.engine)
+    XCTAssertEqual(activity.entry, state.entry)
+    XCTAssertNil(activity.artwork)
+    let missing = await writer.activityState(state, artwork: nil)
+    XCTAssertNil(missing.artworkData)
+  }
+
+  func testWidgetStoresOnlyCurrentSnapshotAndThumbnail() async throws {
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let old = folder.appendingPathComponent("cover-old.jpg")
+    try Data([1]).write(to: old)
+    let unrelated = folder.appendingPathComponent("unrelated")
+    try Data([2]).write(to: unrelated)
+    let image = UIGraphicsImageRenderer(size: CGSize(width: 400, height: 400)).image { context in
+      UIColor.blue.setFill()
+      context.fill(CGRect(x: 0, y: 0, width: 400, height: 400))
+    }
+    let state = PlaybackCard.ContentState(title: "Track", artist: "Artist", playing: true,
+      engine: "engine", entry: "entry", position: 3, duration: 30, updated: .now,
+      artwork: "cover-current.jpg")
+    try await WidgetWriter(folder: folder).write(state, artwork: image.pngData())
+    let stored = try JSONDecoder().decode(PlaybackCard.ContentState.self,
+      from: Data(contentsOf: folder.appendingPathComponent("playback.json")))
+    XCTAssertEqual(stored, state)
+    let thumbnail = try XCTUnwrap(UIImage(contentsOfFile: folder.appendingPathComponent("cover-current.jpg").path))
+    XCTAssertLessThanOrEqual(thumbnail.size.width, 180)
+    XCTAssertFalse(FileManager.default.fileExists(atPath: old.path))
+    XCTAssertTrue(FileManager.default.fileExists(atPath: unrelated.path))
+    try await WidgetWriter(folder: folder).write(.empty, artwork: nil)
+    XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("cover-current.jpg").path))
+  }
+
+  @MainActor func testStaleWidgetCannotControlAnotherEngineOrOfflineOccurrence() async throws {
+    let model = AppModel()
+    model.speaker.owner = "offline"
+    do {
+      try await model.controlPlayback(.next, engine: "another-engine", entry: "old-entry")
+      XCTFail("A stale engine must not receive a command")
+    } catch {
+      XCTAssertTrue(error.localizedDescription.contains("engine changed"))
+    }
+    do {
+      try await model.controlPlayback(.next, engine: "offline", entry: "old-entry")
+      XCTFail("An offline occurrence must match")
+    } catch {
+      XCTAssertTrue(error.localizedDescription.contains("track changed"))
+    }
+  }
+
+  func testPlaybackSnapshotClockStopsWhenPausedAndClampsToDuration() {
+    var state = PlaybackCard.ContentState(title: "Track", artist: "Artist", playing: false,
+      engine: "engine", entry: "entry", position: 20, duration: 25,
+      updated: Date().addingTimeInterval(-10))
+    XCTAssertEqual(state.currentPosition, 20)
+    state.playing = true
+    XCTAssertEqual(state.currentPosition, 25)
+  }
+  @MainActor func testPasswordRoundTripUsesKeychain() throws {
+    let id="test-"+UUID().uuidString
+    defer {Passwords.remove(id)}
+    try Passwords.save("first",id:id)
+    XCTAssertEqual(Passwords.read(id),"first")
+    try Passwords.save("updated",id:id)
+    XCTAssertEqual(Passwords.read(id),"updated")
+  }
+  @MainActor func testOfflinePersistenceAndRealOpusPlaybackPreparation() async throws {
+    let disk = DownloadDisk()
+    let id = "test-" + UUID().uuidString
+    let track = CatalogueEntry(["key": "raw-path", "title": "Sine", "duration_ms": 1000])
+    let album = KeptAlbum(
+      id: id, engineID: "test-engine",
+      album: CatalogueEntry(["key": "album-key", "label": "Test album"]),
+      tracks: [KeptTrack(item: track, file: "one.opus", ready: true)], bitrate: 192)
+    do {
+      try await disk.save(album)
+      let fixture = Bundle(for: Self.self).url(forResource: "sine", withExtension: "opus")!
+      let temporary = FileManager.default.temporaryDirectory.appendingPathComponent(
+        UUID().uuidString + ".opus")
+      try FileManager.default.copyItem(at: fixture, to: temporary)
+      try await disk.publish(temporary, album: id, file: "one.opus")
+      let albums = await disk.load()
+      XCTAssertTrue(albums.contains { $0.id == id && $0.complete })
+      let source = await disk.existing(id, file: "one.opus")!
+      let playable = try await AudioFiles().playable(source)
+      let asset = AVURLAsset(url: playable)
+      let duration = try await asset.load(.duration)
+      XCTAssertEqual(duration.seconds, 1, accuracy: 0.001)
+      let playableValue = try await asset.load(.isPlayable)
+      XCTAssertTrue(playableValue)
+      try await disk.remove(id)
+    } catch {
+      try? await disk.remove(id)
+      throw error
+    }
+  }
+  @MainActor func testAgentCommandsPreserveSeparateEngineSeats() throws {
+    let speaker = PhoneSpeaker()
+    let endpoint = try Endpoint("127.0.0.1:6603")
+    let paused: JSON = [
+      "source": ["url": "http://127.0.0.1:6604/stream?path=one"], "play": false,
+      "position_ms": 2500,
+    ]
+    _ = try speaker.handle(
+      owner: "first", method: "audition.volume", params: ["percent": 0], endpoint: endpoint,
+      engineID: "first")
+    _ = try speaker.handle(
+      owner: "first", method: "audition.load", params: paused, endpoint: endpoint, engineID: "first"
+    )
+    _ = try speaker.handle(
+      owner: "first", method: "audition.seek", params: ["seconds": 5], endpoint: endpoint,
+      engineID: "first")
+    _ = try speaker.handle(
+      owner: "second", method: "audition.volume", params: ["percent": 30], endpoint: endpoint,
+      engineID: "second")
+    XCTAssertEqual(speaker.snapshot("first")["volume_percent"].intValue, 0)
+    XCTAssertEqual(speaker.snapshot("second")["volume_percent"].intValue, 30)
+    XCTAssertEqual(speaker.snapshot("second")["state"].intValue, 0)
+    _ = try speaker.handle(
+      owner: "first", method: "audition.stop", params: [:], endpoint: endpoint, engineID: "first")
+    XCTAssertEqual(speaker.snapshot("first")["state"].intValue, 0)
+  }
+}

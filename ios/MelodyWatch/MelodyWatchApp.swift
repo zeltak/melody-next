@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: GPL-3.0-only
+import SwiftUI
+import WidgetKit
+
+@main struct MelodyWatchApp: App {
+  @State private var remote = WatchRemote()
+  @Environment(\.scenePhase) private var phase
+  var body: some Scene {
+    WindowGroup {
+      WatchPlayer().environment(remote).tint(.blue)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color.black.ignoresSafeArea())
+        .preferredColorScheme(.dark)
+        .onAppear { remote.setActive(phase == .active) }
+        .onChange(of: phase) { _, value in remote.setActive(value == .active) }
+    }
+  }
+}
+
+struct WatchPlayer: View {
+  @Environment(WatchRemote.self) private var remote
+  @FocusState private var crownFocused: Bool
+  @State private var volume = 0.0
+  @State private var showOutputs = false
+  var body: some View {
+    VStack(spacing: 8) {
+      HStack {
+        Text("Melody").font(.caption.weight(.semibold)).foregroundStyle(.blue)
+        Spacer()
+        Button("Refresh", systemImage: "arrow.clockwise") { remote.refresh() }
+          .labelStyle(.iconOnly).buttonStyle(.plain).disabled(remote.busy)
+      }
+      VStack(spacing: 5) {
+        Text(remote.snapshot.title).font(.headline).lineLimit(2)
+        Text(remote.snapshot.artist).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+      }.frame(maxWidth: .infinity, minHeight: 40)
+      HStack(spacing: 14) {
+        Button {
+          remote.send(remote.snapshot.playing ? .pause : .play)
+        } label: {
+          Image(systemName: remote.snapshot.playing ? "pause.fill" : "play.fill")
+            .font(.system(size: 34, weight: .semibold)).frame(maxWidth: .infinity, minHeight: 56)
+        }.accessibilityLabel(remote.snapshot.playing ? "Pause" : "Play")
+        Button { remote.send(.next) } label: {
+          Image(systemName: "forward.end.fill").font(.system(size: 28, weight: .semibold))
+            .frame(maxWidth: .infinity, minHeight: 56)
+        }.accessibilityLabel("Next")
+      }.buttonStyle(.bordered).disabled(remote.busy || !remote.reachable || remote.snapshot.entry.isEmpty)
+      HStack(spacing: 4) {
+        Text(remote.snapshot.volume == nil ? "Volume unavailable" : "\(Int(volume))% · Crown")
+          .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+        Spacer(minLength: 0)
+        Button {
+          remote.cancelPendingVolume()
+          crownFocused = false
+          showOutputs = true
+        } label: {
+          Image(systemName: "hifispeaker").font(.title3).frame(width: 44, height: 40)
+        }.buttonStyle(.plain).accessibilityLabel("Where it plays")
+          .accessibilityValue(remote.snapshot.outputs?.first(where: \.selected)?.name ?? "This iPhone")
+      }
+      if let problem = remote.problem {
+        Text(problem).font(.caption2).foregroundStyle(.orange).lineLimit(2)
+      } else if !remote.reachable {
+        Text("Connecting to iPhone…").font(.caption2).foregroundStyle(.secondary)
+      }
+    }.padding(.horizontal, 10).focusable().focused($crownFocused)
+      .digitalCrownRotation(Binding(get: { volume }, set: { value in
+        volume = value
+        remote.queueVolume(Int(value.rounded()))
+      }), from: 0, through: 100, by: 1, sensitivity: .low,
+        isContinuous: false, isHapticFeedbackEnabled: true)
+      .onAppear { crownFocused = true; adoptVolume() }
+      .onChange(of: remote.snapshot) { _, _ in if !remote.adjustingVolume { adoptVolume() } }
+      .onChange(of: remote.adjustingVolume) { _, editing in if !editing { adoptVolume() } }
+      .onChange(of: remote.busy) { _, busy in if !busy && !showOutputs && !crownFocused { crownFocused = true } }
+      .onChange(of: showOutputs) { _, showing in crownFocused = !showing }
+      .sheet(isPresented: $showOutputs) { WatchOutputsView().environment(remote).preferredColorScheme(.dark) }
+      .onOpenURL { _ in crownFocused = true; remote.refresh() }
+      .onContinueUserActivity(NSUserActivityTypeLiveActivity) { _ in
+        crownFocused = true
+        remote.refresh()
+      }
+  }
+  private func adoptVolume() { if let value = remote.snapshot.volume { volume = Double(value) } }
+}
+
+struct WatchOutputsView: View {
+  @Environment(WatchRemote.self) private var remote
+  @Environment(\.dismiss) private var dismiss
+  @State private var needsRefresh = true
+  var body: some View {
+    NavigationStack {
+      List {
+        if remote.snapshot.engine == "offline" {
+          Label("Offline music plays on this iPhone", systemImage: "iphone")
+        } else {
+          ForEach(remote.snapshot.outputs ?? []) { output in
+            Button { remote.send(.selectOutput, output: output.id) } label: {
+              HStack {
+                Text(output.name)
+                Spacer()
+                if output.selected { Image(systemName: "checkmark").foregroundStyle(.blue) }
+                else if !output.online { Text("Offline").font(.caption2).foregroundStyle(.secondary) }
+              }
+            }.disabled(!output.online || remote.busy || !remote.reachable)
+          }
+          if remote.snapshot.outputs?.isEmpty != false && !remote.busy {
+            Text("No outputs available").foregroundStyle(.secondary)
+          }
+        }
+        if remote.busy { ProgressView() }
+        if let problem = remote.problem { Text(problem).font(.caption).foregroundStyle(.orange) }
+      }.navigationTitle("Where it plays")
+        .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+        .onAppear { refreshWhenReady() }
+        .onChange(of: remote.busy) { _, _ in refreshWhenReady() }
+        .onChange(of: remote.reachable) { _, _ in refreshWhenReady() }
+    }
+  }
+  private func refreshWhenReady() {
+    guard needsRefresh, !remote.busy, remote.reachable else { return }
+    needsRefresh = false
+    remote.send(.outputs)
+  }
+}
