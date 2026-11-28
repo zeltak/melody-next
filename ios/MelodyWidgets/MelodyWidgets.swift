@@ -315,7 +315,7 @@ struct MelodyPlaybackWidgetView: View {
   var body: some View {
     Group {
       if entry.picking && family != .systemLarge {
-        OutputPicker(controls: entry.controls)
+        OutputPicker(controls: entry.controls).padding(11)
       } else {
         player
       }
@@ -324,27 +324,56 @@ struct MelodyPlaybackWidgetView: View {
   }
   private var player: some View {
     let state = entry.state
-    return VStack(spacing: family == .systemLarge ? 12 : 6) {
-      HStack(spacing: 12) {
-        PlaybackArtwork(name: state.artwork)
-          .frame(width: family == .systemLarge ? 72 : 48, height: family == .systemLarge ? 72 : 48)
-        VStack(alignment: .leading, spacing: 2) {
-          Text(state.title).font(.headline).lineLimit(1)
+    let large = family == .systemLarge
+    return VStack(spacing: 0) {
+      // What plays, at the top.
+      HStack(spacing: 10) {
+        PlaybackArtwork(name: state.artwork).frame(width: large ? 64 : 40, height: large ? 64 : 40)
+        VStack(alignment: .leading, spacing: 1) {
+          Text(state.title).font(large ? .headline : .subheadline.weight(.semibold)).lineLimit(1)
           Text(state.artist).font(.caption).foregroundStyle(.secondary).lineLimit(1)
         }.frame(maxWidth: .infinity, alignment: .leading)
       }
-      // Play and pause in the middle; back and next beside it.
-      PlaybackButtons(state: state, large: family == .systemLarge).frame(maxWidth: .infinity)
+      Spacer(minLength: 2)
+      // Back, play or pause, next: large, across the whole width.
+      WideTransport(state: state, large: large)
+      Spacer(minLength: 2)
+      if large {
+        Divider().padding(.vertical, 8)
+        OutputList(controls: entry.controls, limit: 6).frame(maxWidth: .infinity, alignment: .leading)
+        Spacer(minLength: 6)
+      }
+      // Whose playback, and where it plays, along the bottom edge.
       HStack(spacing: 6) {
         SourceSwitch(controls: entry.controls)
         Spacer(minLength: 0)
-        if family != .systemLarge { OutputChip(controls: entry.controls) }
+        if !large { OutputChip(controls: entry.controls) }
       }
-      if family == .systemLarge {
-        Divider()
-        OutputList(controls: entry.controls, limit: 6).frame(maxWidth: .infinity, alignment: .leading)
-        Spacer(minLength: 0)
-      }
+    }.padding(large ? 14 : 11)
+  }
+}
+
+/// The widget's transport: back and next at the edges, play or pause in the
+/// middle, each a large target.
+struct WideTransport: View {
+  var state: PlaybackCard.ContentState
+  var large = false
+  var body: some View {
+    HStack(spacing: 0) {
+      button(.previous, "Previous", "backward.end.fill", size: large ? 30 : 26)
+      Spacer(minLength: 0)
+      button(state.playing ? .pause : .play, state.playing ? "Pause" : "Play",
+        state.playing ? "pause.fill" : "play.fill", size: large ? 40 : 34)
+      Spacer(minLength: 0)
+      button(.next, "Next", "forward.end.fill", size: large ? 30 : 26)
+    }.padding(.horizontal, large ? 18 : 14)
+      .labelStyle(.iconOnly).buttonStyle(.plain)
+      .disabled(state.entry.isEmpty)
+  }
+  private func button(_ action: PlaybackAction, _ title: String, _ symbol: String, size: CGFloat) -> some View {
+    Button(intent: PlaybackButtonIntent(action, engine: state.engine, entry: state.entry)) {
+      Label(title, systemImage: symbol).font(.system(size: size, weight: .semibold))
+        .frame(width: 64, height: 46).contentShape(Rectangle())
     }
   }
 }
@@ -356,5 +385,7 @@ struct MelodyPlaybackWidget: Widget {
     }.configurationDisplayName("Melody playback")
       .description("Play, pause and skip; switch between the server and this iPhone; choose where it plays.")
       .supportedFamilies([.systemMedium, .systemLarge])
+      // Its own margins: the system's left little room for the controls.
+      .contentMarginsDisabled()
   }
 }

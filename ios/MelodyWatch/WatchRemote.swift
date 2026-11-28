@@ -11,6 +11,9 @@ import WatchConnectivity
   var pendingVolume: Int?
   private var action: WatchAction?
   var adjustingVolume: Bool { pendingVolume != nil || action == .volume }
+  /// Busy with something other than volume: only then are the controls
+  /// held -- turning the Crown must not disable, and so unfocus, them.
+  var busyControls: Bool { busy && action != .volume }
   private var active = false
   @ObservationIgnored private let session = WCSession.default
   @ObservationIgnored private var pendingID: UUID?
@@ -53,9 +56,13 @@ import WatchConnectivity
       self.action = action
       problem = nil
       pendingID = command.id
+      // A volume step lost on the way must not hold the Crown for long: the
+      // next turn sends where it is now. Anything else waits longer.
+      let patience: Duration = action == .volume ? .seconds(3) : .seconds(15)
       timeout = Task { @MainActor [weak self] in
-        do { try await Task.sleep(for: .seconds(15)) } catch { return }
-        self?.finish(command.id, error: "The iPhone did not reply. Refresh before trying again.")
+        do { try await Task.sleep(for: patience) } catch { return }
+        self?.finish(command.id, error: action == .volume ? nil
+          : "The iPhone did not reply. Refresh before trying again.")
       }
       session.sendMessage(["command": data], replyHandler: { [weak self] message in
         let data = message["reply"] as? Data

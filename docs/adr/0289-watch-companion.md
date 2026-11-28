@@ -119,6 +119,20 @@ playback source. A track does not need to be selected to change the output.
 Output commands retain the existing expiry and duplicate suppression. Opening
 the picker cancels unsent Crown volume changes and releases Crown focus.
 Each Crown step changes volume by five percentage points within 0–100.
+While the Crown turns, the volume shown is the Crown's: the iPhone's reply
+can still carry the volume from before the engine applied the change, and
+adopting it turned the Crown back, so a few turns seemed to do nothing. The
+iPhone's volume is adopted again once the Crown has been still for two
+seconds. A volume command not answered in three seconds is given up rather
+than holding the Crown for fifteen; the Crown's latest value is what is sent
+next. Volume traffic does not disable the transport buttons, and the Crown
+takes back focus whenever no picker is open. Sensitivity is medium.
+
+The complication draws the Melody bird from the desktop's vector
+(`packaging/icons/melody.svg`): in full colour, with its cream edge for
+dark and light faces; on tinted and vibrant faces, one colour with its eye
+and record cut out and `widgetAccentable` -- the opaque app icon came out a
+black square there.
 
 In downloads mode, the picker shows the last-used server's destinations.
 Selecting one explicitly switches the phone and Watch to that server once it

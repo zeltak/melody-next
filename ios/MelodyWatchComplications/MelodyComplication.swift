@@ -15,24 +15,37 @@ struct MelodyProvider: TimelineProvider {
 
 struct MelodyComplicationView: View {
   @Environment(\.widgetFamily) private var family
+  @Environment(\.widgetRenderingMode) private var rendering
   var body: some View {
     Group {
       switch family {
       case .accessoryRectangular:
         Label {
           VStack(alignment: .leading) {
-            Text("Melody").font(.headline)
+            Text("Melody").font(.headline).widgetAccentable()
             Text("Playback controls").font(.caption)
           }
         } icon: { melodyIcon.frame(width: 32, height: 32) }
-      case .accessoryInline: Label("Melody", image: "MelodyComplicationIcon")
-      default: melodyIcon.padding(3)
+      case .accessoryInline: Label("Melody", image: "MelodyBirdMono")
+      default:
+        ZStack {
+          AccessoryWidgetBackground()
+          melodyIcon.padding(5)
+        }
       }
     }.containerBackground(.clear, for: .widget)
       .widgetURL(URL(string: "melodywatch://player")).accessibilityLabel("Open Melody playback controls")
   }
-  private var melodyIcon: some View {
-    Image("MelodyComplicationIcon").renderingMode(.original).resizable().scaledToFit().clipShape(Circle())
+  /// The Melody bird: in colour, with its cream edge so its dark body reads
+  /// on a dark face as on a light one; on a tinted or vibrant face, one
+  /// colour with its eye and record cut out, tinted as the face is -- a full
+  /// picture there came out a black square.
+  @ViewBuilder private var melodyIcon: some View {
+    if rendering == .fullColor {
+      Image("MelodyBird").resizable().scaledToFit()
+    } else {
+      Image("MelodyBirdMono").resizable().renderingMode(.template).scaledToFit().widgetAccentable()
+    }
   }
 }
 

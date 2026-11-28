@@ -22,6 +22,11 @@ struct WatchPlayer: View {
   @FocusState private var crownFocused: Bool
   @State private var volume = 0.0
   @State private var showOutputs = false
+  /// When the Crown last moved: until it has been still a while, the
+  /// volume shown is the Crown's, not the iPhone's -- whose reply can still
+  /// carry the volume from before, and turned it back.
+  @State private var lastTurn = Date.distantPast
+  private static let settle: Duration = .seconds(2)
   var body: some View {
     VStack(spacing: 8) {
       HStack {
@@ -45,7 +50,7 @@ struct WatchPlayer: View {
           Image(systemName: "forward.end.fill").font(.system(size: 28, weight: .semibold))
             .frame(maxWidth: .infinity, minHeight: 56)
         }.accessibilityLabel("Next")
-      }.buttonStyle(.bordered).disabled(remote.busy || !remote.reachable || remote.snapshot.entry.isEmpty)
+      }.buttonStyle(.bordered).disabled(remote.busyControls || !remote.reachable || remote.snapshot.entry.isEmpty)
       HStack(spacing: 4) {
         Text(remote.snapshot.volume == nil ? "Volume unavailable" : "\(Int(volume))% · Crown")
           .font(.caption).monospacedDigit().foregroundStyle(.secondary)
@@ -68,12 +73,19 @@ struct WatchPlayer: View {
     }.padding(.horizontal, 10).focusable().focused($crownFocused)
       .digitalCrownRotation(Binding(get: { volume }, set: { value in
         volume = value
+        lastTurn = .now
         remote.queueVolume(Int(value.rounded()))
-      }), from: 0, through: 100, by: 5, sensitivity: .low,
+      }), from: 0, through: 100, by: 5, sensitivity: .medium,
         isContinuous: false, isHapticFeedbackEnabled: true)
       .onAppear { crownFocused = true; adoptVolume() }
-      .onChange(of: remote.snapshot) { _, _ in if !remote.adjustingVolume { adoptVolume() } }
-      .onChange(of: remote.adjustingVolume) { _, editing in if !editing { adoptVolume() } }
+      .onChange(of: remote.snapshot) { _, _ in adoptVolume() }
+      // Still for a while: the iPhone's volume is the truth again.
+      .task(id: lastTurn) {
+        do { try await Task.sleep(for: Self.settle) } catch { return }
+        adoptVolume()
+      }
+      // The Crown is the volume's whenever no picker is open.
+      .onChange(of: crownFocused) { _, focused in if !focused && !showOutputs { crownFocused = true } }
       .onChange(of: remote.busy) { _, busy in if !busy && !showOutputs && !crownFocused { crownFocused = true } }
       .onChange(of: showOutputs) { _, showing in crownFocused = !showing }
       .sheet(isPresented: $showOutputs) { WatchOutputsView().environment(remote).preferredColorScheme(.dark) }
@@ -83,7 +95,11 @@ struct WatchPlayer: View {
         remote.refresh()
       }
   }
-  private func adoptVolume() { if let value = remote.snapshot.volume { volume = Double(value) } }
+  private func adoptVolume() {
+    guard Date().timeIntervalSince(lastTurn) >= 2, !remote.adjustingVolume,
+      let value = remote.snapshot.volume else { return }
+    volume = Double(value)
+  }
 }
 
 struct WatchOutputsView: View {
