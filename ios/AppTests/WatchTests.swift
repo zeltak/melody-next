@@ -79,6 +79,50 @@ final class WatchTests: XCTestCase {
       XCTFail("The phone's shared selection path must also reject a disconnected engine")
     } catch { XCTAssertEqual(model.watchSnapshot.entry, original.entry) }
   }
+  @MainActor func testDownloadsExposeLastServerOutputsWithoutChangingPlaybackTarget() async throws {
+    let model = AppModel()
+    let previousEngine = model.lastEngineID
+    defer { model.lastEngineID = previousEngine }
+    let server = try EngineSession(profile: EngineProfile(name: "Music server", address: "127.0.0.1:1"),
+      password: "")
+    let other = try EngineSession(profile: EngineProfile(name: "Other server", address: "127.0.0.1:1"),
+      password: "")
+    model.sessions = [other, server]
+    model.followedID = other.id
+    model.lastEngineID = server.id
+    model.selectedID = AppModel.thisIPhone
+    server.connected = true
+    server.outputs = [["id": "speaker", "name": "Living room", "online": true],
+      ["id": "away", "name": "Bedroom", "online": false]]
+
+    let snapshot = model.watchSnapshot
+    XCTAssertEqual(snapshot.engine, "offline")
+    XCTAssertEqual(snapshot.entry, "")
+    XCTAssertEqual(snapshot.outputEngine, WatchOutputEngine(id: server.id, name: "Music server", connected: true))
+    XCTAssertEqual(snapshot.outputs?.map(\.id), ["speaker", "away"])
+    XCTAssertEqual(snapshot.outputs?.map(\.online), [true, false])
+    let command = WatchCommand(action: .selectOutput, engine: snapshot.engine, entry: snapshot.entry,
+      output: "speaker", outputEngine: server.id)
+    try command.validate()
+    let decoded = try JSONDecoder().decode(WatchCommand.self, from: JSONEncoder().encode(command))
+    XCTAssertEqual(decoded.outputEngine, server.id)
+    try WatchCommand(action: .outputs, engine: "", entry: "").validate()
+
+    server.connected = false
+    XCTAssertEqual(model.watchSnapshot.outputEngine?.connected, false)
+    XCTAssertFalse(snapshot.samePlayback(as: model.watchSnapshot))
+    do {
+      try await model.selectWatchOutput("speaker", outputEngine: server.id, playbackEngine: snapshot.engine)
+      XCTFail("An unavailable server cannot accept an output selection")
+    } catch { XCTAssertTrue(model.browsingLocal) }
+
+    model.lastEngineID = other.id
+    other.connected = true
+    do {
+      try await model.selectWatchOutput("speaker", outputEngine: server.id, playbackEngine: snapshot.engine)
+      XCTFail("An old Watch picker cannot select an output on the newly selected server")
+    } catch { XCTAssertEqual(model.watchSnapshot.outputEngine?.id, other.id) }
+  }
   func testWatchCommandRejectsStaleInvalidAndUnboundMutations() throws {
     var command = WatchCommand(action: .volume, engine: "engine", entry: "entry", volume: 35)
     try command.validate()

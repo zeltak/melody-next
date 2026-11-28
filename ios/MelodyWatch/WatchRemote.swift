@@ -36,14 +36,16 @@ import WatchConnectivity
     guard session.activationState == .activated else { return }
     send(.status)
   }
-  func send(_ action: WatchAction, volume: Int? = nil, output: String? = nil) {
+  func send(_ action: WatchAction, volume: Int? = nil, output: String? = nil,
+    outputEngine: String? = nil, playbackEngine: String? = nil) {
     guard !busy else { return }
     reachable = session.isReachable
     guard session.activationState == .activated, reachable else {
       problem = "Open Melody on your iPhone to reconnect."
       return
     }
-    let command = WatchCommand(action: action, engine: snapshot.engine, entry: snapshot.entry, volume: volume, output: output)
+    let command = WatchCommand(action: action, engine: playbackEngine ?? snapshot.engine,
+      entry: snapshot.entry, volume: volume, output: output, outputEngine: outputEngine)
     do {
       try command.validate()
       let data = try JSONEncoder().encode(command)

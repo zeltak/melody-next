@@ -112,6 +112,116 @@ final class PlaybackTests: XCTestCase {
     model.rate(item, 6)
     XCTAssertTrue(model.pendingRatings.isEmpty)
   }
+  /// Siri and Shortcuts On this iPhone answer from the phone, never the engine.
+  @MainActor func testSiriOnThisIPhoneAnswersFromThePhone() async throws {
+    // The mode chosen is saved: leave the next test the app as it found it.
+    let saved = ["selectedEngine", "profiles"].map { ($0, UserDefaults.standard.object(forKey: $0)) }
+    defer { for (key, value) in saved { UserDefaults.standard.set(value, forKey: key) } }
+    let model = AppModel()
+    let session = try EngineSession(profile: EngineProfile(name: "Mini", address: "127.0.0.1:9"), password: "")
+    session.playbackAllowed = { [weak model] in !(model?.browsingLocal ?? false) }
+    session.state = ["status": "paused", "entry": "e1"]
+    model.sessions = [session]
+    model.choose(engine: AppModel.thisIPhone)
+    model.clearLocalQueue()
+    model.downloads.albums = [
+      KeptAlbum(id: "album", engineID: "mini", album: CatalogueEntry(["kind": 1, "label": "Gold", "artist": "ABBA"]),
+                tracks: [KeptTrack(item: CatalogueEntry(["key": "dA==", "kind": 2, "title": "Mamma Mia", "artist": "ABBA"]),
+                                   file: "missing.opus", ready: true)], bitrate: 128)
+    ]
+    await XCTAssertThrowsErrorAsync(try await model.intentControl(.play)) {
+      XCTAssertTrue($0.localizedDescription.contains("Nothing is queued on this iPhone"))
+    }
+    await XCTAssertThrowsErrorAsync(try await model.intentPlaylist("no-such-rule")) { _ in }
+    await XCTAssertThrowsErrorAsync(try await model.intentSearch("Beatles")) {
+      XCTAssertTrue($0.localizedDescription.contains("Nothing on this iPhone matches"))
+    }
+    do {
+      try await session.command("dynamic.play", ["id": "r5"])
+      XCTFail("A dynamic playlist was started on the engine On this iPhone")
+    } catch {}
+    model.localQueue = [LocalItem(album: "album", index: 0)]
+    await XCTAssertThrowsErrorAsync(try await model.intentControl(.play)) {
+      XCTAssertTrue($0.localizedDescription.contains("downloaded file is missing"))
+    }
+    XCTAssertNil(session.problem)
+  }
+  @MainActor func testShortcutPlaylistLookupUsesSavedNamesAndStableIDs() async throws {
+    let saved = UserDefaults.standard.object(forKey: "localRules")
+    defer { UserDefaults.standard.set(saved, forKey: "localRules") }
+    let rules = [DynamicRule(id: "r5", name: "Five Stars", query: "", limit: 20, shuffle: true)]
+    UserDefaults.standard.set(try JSONEncoder().encode(rules), forKey: "localRules")
+    let query = PlaylistQuery()
+    let matches = try await query.entities(matching: "fivestars")
+    XCTAssertEqual(matches.map(\.id), ["r5"])
+    let resolved = try await query.entities(for: ["r5", "deleted"])
+    XCTAssertEqual(resolved.map(\.name), ["Five Stars"])
+    let missing = try await query.entities(matching: "unknown")
+    XCTAssertTrue(missing.isEmpty)
+  }
+  @MainActor func testSiriResolvesSpokenCompactPlaylistNames() async throws {
+    let saved = UserDefaults.standard.object(forKey: "localRules")
+    defer { UserDefaults.standard.set(saved, forKey: "localRules") }
+    let rules = ["r5", "r345", "r50"].map {
+      DynamicRule(id: "id-" + $0, name: $0, query: "", limit: 100, shuffle: true)
+    }
+    UserDefaults.standard.set(try JSONEncoder().encode(rules), forKey: "localRules")
+    let query = PlaylistQuery()
+    for (spoken, expected) in [("R five", "r5"), ("r 5", "r5"), ("R three four five", "r345"), ("r345", "r345")] {
+      let matches = try await query.entities(matching: spoken)
+      XCTAssertEqual(matches.map(\.id), ["id-" + expected], spoken)
+    }
+    let empty = try await query.entities(matching: " ")
+    XCTAssertTrue(empty.isEmpty)
+    XCTAssertEqual(PlaylistEntity(id: "id-r5", name: "r5").spokenName, "R five")
+    XCTAssertNil(PlaylistEntity(id: "other", name: "Road Trip").spokenName)
+  }
+  @MainActor func testPlaylistShortcutShuffleKeepsMembershipAndSavedRule() async throws {
+    let keys = ["selectedEngine", "profiles"]
+    let saved = keys.map { ($0, UserDefaults.standard.object(forKey: $0)) }
+    defer { for (key, value) in saved { UserDefaults.standard.set(value, forKey: key) } }
+    let model = AppModel()
+    model.sessions = []
+    model.choose(engine: AppModel.thisIPhone)
+    model.rules = [DynamicRule(id: "test", name: "Test", query: "ALL", limit: 5, shuffle: false)]
+    model.downloads.albums = [KeptAlbum(
+      id: "test-album", engineID: "test-engine",
+      album: CatalogueEntry(["kind": 1, "label": "Test"]),
+      tracks: (0..<10).map { index in
+        KeptTrack(item: CatalogueEntry(["key": .string("test-\(index)"), "kind": 2,
+                                       "title": .string("Track \(index)")]),
+                  file: "missing-\(index).opus", ready: true)
+      }, bitrate: 128)]
+    // Missing files stop audio, but let us inspect the prepared queue in both modes.
+    await XCTAssertThrowsErrorAsync(try await model.intentPlaylist("test")) { _ in }
+    let membership = Set(model.localQueue.map(\.index))
+    await XCTAssertThrowsErrorAsync(try await model.intentPlaylist("test", shuffle: true)) { _ in }
+    XCTAssertEqual(Set(model.localQueue.map(\.index)), membership)
+    XCTAssertEqual(model.localQueue.count, 5)
+    XCTAssertFalse(model.rules[0].shuffle)
+    XCTAssertTrue(model.browsingLocal)
+  }
+  @MainActor func testOpenSearchSelectsSearchAndDismissesOverlaysWithoutChangingPlayback() {
+    let model = AppModel()
+    model.selectedTab = .downloads
+    model.showSettings = true
+    model.showSetup = true
+    model.showPlayer = true
+    model.showOutputs = true
+    let source = model.selectedID
+    let queue = model.localQueue
+    model.openSearch()
+    XCTAssertEqual(model.selectedTab, .search)
+    XCTAssertFalse(model.showSettings)
+    XCTAssertFalse(model.showSetup)
+    XCTAssertFalse(model.showPlayer)
+    XCTAssertFalse(model.showOutputs)
+    XCTAssertEqual(model.selectedID, source)
+    XCTAssertEqual(model.localQueue.map(\.album), queue.map(\.album))
+    let firstRequest = model.searchRequest
+    model.openSearch()
+    XCTAssertGreaterThan(model.searchRequest, firstRequest)
+  }
   @MainActor func testConnectionTransitionsNotifyPlaybackCleanupOnce() throws {
     let session = try EngineSession(profile: EngineProfile(name: "Test", address: "127.0.0.1:9"), password: "")
     var changes = 0
@@ -265,4 +375,14 @@ final class PlaybackTests: XCTestCase {
       owner: "first", method: "audition.stop", params: [:], endpoint: endpoint, engineID: "first")
     XCTAssertEqual(speaker.snapshot("first")["state"].intValue, 0)
   }
+}
+
+@MainActor func XCTAssertThrowsErrorAsync<T>(
+  _ expression: @autoclosure () async throws -> T, file: StaticString = #filePath, line: UInt = #line,
+  _ handler: (Error) -> Void
+) async {
+  do {
+    _ = try await expression()
+    XCTFail("Expected an error", file: file, line: line)
+  } catch { handler(error) }
 }

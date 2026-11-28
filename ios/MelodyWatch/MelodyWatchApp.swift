@@ -57,7 +57,8 @@ struct WatchPlayer: View {
         } label: {
           Image(systemName: "hifispeaker").font(.title3).frame(width: 44, height: 40)
         }.buttonStyle(.plain).accessibilityLabel("Where it plays")
-          .accessibilityValue(remote.snapshot.outputs?.first(where: \.selected)?.name ?? "This iPhone")
+          .accessibilityValue(remote.snapshot.engine == "offline" ? "This iPhone"
+            : remote.snapshot.outputs?.first(where: \.selected)?.name ?? "")
       }
       if let problem = remote.problem {
         Text(problem).font(.caption2).foregroundStyle(.orange).lineLimit(2)
@@ -68,7 +69,7 @@ struct WatchPlayer: View {
       .digitalCrownRotation(Binding(get: { volume }, set: { value in
         volume = value
         remote.queueVolume(Int(value.rounded()))
-      }), from: 0, through: 100, by: 1, sensitivity: .low,
+      }), from: 0, through: 100, by: 5, sensitivity: .low,
         isContinuous: false, isHapticFeedbackEnabled: true)
       .onAppear { crownFocused = true; adoptVolume() }
       .onChange(of: remote.snapshot) { _, _ in if !remote.adjustingVolume { adoptVolume() } }
@@ -92,22 +93,35 @@ struct WatchOutputsView: View {
   var body: some View {
     NavigationStack {
       List {
-        if remote.snapshot.engine == "offline" {
-          Label("Offline music plays on this iPhone", systemImage: "iphone")
-        } else {
-          ForEach(remote.snapshot.outputs ?? []) { output in
-            Button { remote.send(.selectOutput, output: output.id) } label: {
-              HStack {
-                Text(output.name)
-                Spacer()
-                if output.selected { Image(systemName: "checkmark").foregroundStyle(.blue) }
-                else if !output.online { Text("Offline").font(.caption2).foregroundStyle(.secondary) }
+        let snapshot = remote.snapshot
+        if snapshot.engine == "offline" {
+          Label("Downloads play on this iPhone", systemImage: "iphone")
+        }
+        if let engine = snapshot.outputEngine {
+          Section(engine.name) {
+            if !engine.connected {
+              Text("Server disconnected").foregroundStyle(.secondary)
+            } else {
+              ForEach(snapshot.outputs ?? []) { output in
+                Button {
+                  remote.send(.selectOutput, output: output.id, outputEngine: engine.id,
+                    playbackEngine: snapshot.engine)
+                } label: {
+                  HStack {
+                    Text(output.name)
+                    Spacer()
+                    if !output.online { Text("Offline").font(.caption2).foregroundStyle(.secondary) }
+                    else if output.selected { Image(systemName: "checkmark").foregroundStyle(.blue) }
+                  }
+                }.disabled(!output.online || remote.busy || !remote.reachable)
               }
-            }.disabled(!output.online || remote.busy || !remote.reachable)
+              if snapshot.outputs?.isEmpty != false && !remote.busy {
+                Text("No outputs available").foregroundStyle(.secondary)
+              }
+            }
           }
-          if remote.snapshot.outputs?.isEmpty != false && !remote.busy {
-            Text("No outputs available").foregroundStyle(.secondary)
-          }
+        } else if !remote.busy {
+          Text("Open Melody on your iPhone to connect to a server.").foregroundStyle(.secondary)
         }
         if remote.busy { ProgressView() }
         if let problem = remote.problem { Text(problem).font(.caption).foregroundStyle(.orange) }

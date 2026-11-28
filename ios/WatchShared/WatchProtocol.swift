@@ -18,6 +18,12 @@ struct PlaybackOutput: Codable, Equatable, Identifiable {
   }
 }
 
+struct WatchOutputEngine: Codable, Equatable {
+  var id: String
+  var name: String
+  var connected: Bool
+}
+
 struct WatchSnapshot: Codable, Equatable {
   var title: String
   var artist: String
@@ -26,12 +32,14 @@ struct WatchSnapshot: Codable, Equatable {
   var entry: String
   var volume: Int?
   var outputs: [PlaybackOutput]? = nil
+  var outputEngine: WatchOutputEngine? = nil
   var updated = Date()
   static let empty = Self(title: "Melody", artist: "Open Melody on your iPhone",
     playing: false, engine: "", entry: "", volume: nil, updated: .distantPast)
   func samePlayback(as other: Self) -> Bool {
     title == other.title && artist == other.artist && playing == other.playing
-      && engine == other.engine && entry == other.entry && volume == other.volume && outputs == other.outputs
+      && engine == other.engine && entry == other.entry && volume == other.volume
+      && outputs == other.outputs && outputEngine == other.outputEngine
   }
 }
 
@@ -43,11 +51,14 @@ struct WatchCommand: Codable {
   var entry: String
   var volume: Int?
   var output: String? = nil
+  var outputEngine: String? = nil
   func validate(now: Date = .now) throws {
     guard (-5...20).contains(now.timeIntervalSince(created)) else {
       throw WatchFailure("This command expired. Refresh the Watch and try again.")
     }
-    if action != .status, engine.isEmpty || entry.isEmpty {
+    let needsEntry = action != .status && action != .outputs
+      && !(action == .selectOutput && outputEngine?.isEmpty == false)
+    if needsEntry, engine.isEmpty || entry.isEmpty {
       throw WatchFailure("Open Melody on your iPhone and choose something to play.")
     }
     if action == .volume, volume == nil || !(0...100).contains(volume!) {

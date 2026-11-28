@@ -114,12 +114,17 @@ change; it does not isolate which change resolved the old fallback.
 Where it plays choices as the phone, using typed output snapshots and a shared
 phone-side `outputs.select` service. The engine owns the available and selected
 outputs. Refresh the list on opening, mark the current choice, and disable
-offline destinations. Revalidate the engine, queue occurrence and output's
-availability before a Watch selection. Output commands retain the existing
-expiry and duplicate suppression; none are queued for reconnection. Opening the
-picker discards unsent Crown volume changes and relinquishes Crown focus so
-scrolling destinations cannot adjust playback volume. Offline downloads remain
-on the iPhone and show an explanatory row.
+offline destinations. Bind destination selections to the displayed server and
+playback source. A track does not need to be selected to change the output.
+Output commands retain the existing expiry and duplicate suppression. Opening
+the picker cancels unsent Crown volume changes and releases Crown focus.
+Each Crown step changes volume by five percentage points within 0–100.
+
+In downloads mode, the picker shows the last-used server's destinations.
+Selecting one explicitly switches the phone and Watch to that server once it
+accepts the request. The phone pauses downloads playback and retains its queue
+and position. A disconnected server or a server changed since the Watch
+displayed the picker cannot accept a selection.
 
 **Physical verification:** build 12 was installed directly on the Ultra 3; the
 user confirmed the new speaker button opens a picker with the phone destinations.

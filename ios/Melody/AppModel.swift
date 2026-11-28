@@ -16,6 +16,18 @@ import SwiftUI
   var followedID: String = ""
   var problem: String?
   var watchConnectionStatus = "Checking Watch connection…"
+  enum Tab: Hashable { case library, search, queue, downloads }
+  var selectedTab: Tab = .library
+  var searchRequest = 0
+  var showSettings = false
+  func openSearch() {
+    showSettings = false
+    showSetup = false
+    showPlayer = false
+    showOutputs = false
+    searchRequest += 1
+    selectedTab = .search
+  }
   var showSetup = false
   var showPlayer = false
   var showOutputs = false
@@ -408,6 +420,7 @@ import SwiftUI
     guard !rules.isEmpty else { return }
     self.rules = rules
     UserDefaults.standard.set(try? JSONEncoder().encode(rules), forKey: "localRules")
+    MelodyShortcuts.updateAppShortcutParameters()
   }
   /// Ratings set on this iPhone, waiting to reach their engine.
   var pendingRatings: [PendingRating] = load("pendingRatings") ?? [] {
@@ -558,6 +571,137 @@ import SwiftUI
     }
     if reached { ratingsUpdated = Date() }
   }
+  // MARK: Siri and Shortcuts (MelodyIntents.swift)
+
+  /// The engine browsed, connected -- Siri may have just launched the app.
+  func connectedEngine() async throws -> EngineSession {
+    start()
+    guard let session = selected else { throw MelodyError("Add your Melody engine in the app first.") }
+    let deadline = Date().addingTimeInterval(10)
+    while (!session.connected || session.state["status"].stringValue.isEmpty) && Date() < deadline { try await Task.sleep(for: .milliseconds(150)) }
+    guard session.connected, !session.state["status"].stringValue.isEmpty else { throw MelodyError("\(session.displayName) is not reachable.") }
+    return session
+  }
+  func intentToggle() async throws {
+    start()
+    if !browsingLocal { followedID = try await connectedEngine().id }
+    _ = try await intentControl(playing ? .pause : .play)
+  }
+  /// Await loading so Shortcuts receives missing-file and decode failures.
+  private func intentLocalTrack(at position: Int) async throws {
+    guard localQueue.indices.contains(position) else { return }
+    let item = localQueue[position]
+    guard let album = downloads.albums.first(where: { $0.id == item.album }) else {
+      throw MelodyError("That album is no longer on this iPhone.")
+    }
+    try await startLocal(album, index: item.index)
+    localPosition = position
+  }
+  /// Play, pause, next or previous, wherever the mode at the top says: this
+  /// iPhone's own playback On this iPhone, the engine's otherwise.
+  func intentControl(_ action: PlaybackAction) async throws -> String {
+    start()
+    if browsingLocal {
+      switch action {
+      case .play:
+        guard !playing else { return "Already playing" }
+        guard offline || localQueue.indices.contains(localPosition) else {
+          throw MelodyError("Nothing is queued on this iPhone. Ask for a playlist or some music.")
+        }
+        if offline { toggle() } else { try await intentLocalTrack(at: localPosition) }
+      case .pause: if playing { toggle() }
+      case .next:
+        if localQueue.indices.contains(localPosition + 1) {
+          try await intentLocalTrack(at: localPosition + 1)
+        } else { next() }
+      case .previous:
+        if offline && position > 3 { previous() }
+        else if localQueue.indices.contains(localPosition - 1) {
+          try await intentLocalTrack(at: localPosition - 1)
+        } else { previous() }
+      }
+      return title
+    }
+    let session = try await connectedEngine()
+    followedID = session.id
+    switch action {
+    case .play:
+      if session.playing { return "Already playing" }
+      try await session.command(session.state["status"].stringValue == "paused" ? "playback.resume" : "playback.play")
+    case .pause: try await session.command("playback.pause")
+    case .next: try await session.command("playback.next")
+    case .previous: try await session.command("playback.previous")
+    }
+    updateLockScreen()
+    return session.track["title"].stringValue
+  }
+  /// A dynamic playlist: from the downloads On this iPhone, chosen and played
+  /// by the engine otherwise.
+  func intentPlaylist(_ id: String, shuffle: Bool = false) async throws -> String {
+    start()
+    guard let rule = rules.first(where: { $0.id == id }) else {
+      throw MelodyError("That playlist is not known yet; open Melody connected to your engine once.")
+    }
+    if browsingLocal {
+      var random = SystemRandomNumberGenerator()
+      var picked = try LocalSelection.choose(rule, from: localItems, facts: { $0.1 }, random: &random)
+      if shuffle { picked.shuffle(using: &random) }
+      guard !picked.isEmpty else { throw MelodyError("No track on this iPhone matches \(rule.name).") }
+      localQueue = picked.map(\.0)
+      localQueueName = rule.name
+      localPosition = 0
+      guard let album = downloads.albums.first(where: { $0.id == picked[0].0.album }) else { return rule.name }
+      try await startLocal(album, index: picked[0].0.index)
+      return rule.name
+    }
+    let session = try await connectedEngine()
+    followedID = session.id
+    if shuffle { try await session.command("playback.set_modes", ["random": true]) }
+    try await session.command("dynamic.play", ["id": .string(rule.id)])
+    return rule.name
+  }
+  /// Music found by words: the best matching album, else the matching tracks
+  /// -- in the downloads On this iPhone, in the engine's library otherwise.
+  func intentSearch(_ text: String) async throws -> String {
+    start()
+    let words = text.lowercased().split(separator: " ").map(String.init)
+    guard !words.isEmpty else { throw MelodyError("Say what to play.") }
+    if browsingLocal {
+      let ready = downloads.albums.filter { $0.tracks.contains(where: \.ready) }
+      func matches(_ fields: [String]) -> Bool {
+        let haystack = fields.joined(separator: " ").lowercased()
+        return words.allSatisfy { haystack.contains($0) }
+      }
+      let albums = ready.filter { matches([$0.album.title, $0.album.artist]) }
+      // An album named as asked first, then one of the artist asked.
+      if let album = albums.first(where: { $0.album.title.lowercased() == text.lowercased() }) ?? albums.first {
+        try await startOffline(album, index: album.tracks.firstIndex(where: \.ready) ?? 0)
+        return album.album.title + " by " + album.album.artist
+      }
+      let tracks = localItems.filter { matches([$0.1.title, $0.1.artist, $0.1.album]) }
+      guard let first = tracks.first else { throw MelodyError("Nothing on this iPhone matches “\(text)”.") }
+      localQueue = tracks.prefix(200).map(\.0)
+      localQueueName = text
+      localPosition = 0
+      guard let album = downloads.albums.first(where: { $0.id == first.0.album }) else { return text }
+      try await startLocal(album, index: first.0.index)
+      return first.1.title + " by " + first.1.artist
+    }
+    let session = try await connectedEngine()
+    followedID = session.id
+    let albums = try await session.query(kind: 1, text: text).items
+    if let album = albums.first(where: { $0.title.lowercased() == text.lowercased() }) ?? albums.first {
+      let tracks = try await session.albumTracks(album)
+      guard !tracks.isEmpty else { throw MelodyError("\(album.title) has no tracks.") }
+      try await session.play(tracks.map { $0.queueEntry() })
+      return album.title + " by " + album.artist
+    }
+    let tracks = try await session.query(kind: 2, text: text).items
+    guard let first = tracks.first else { throw MelodyError("Nothing in your library matches “\(text)”.") }
+    try await session.play(tracks.map { $0.queueEntry() })
+    return first.title + " by " + first.artist
+  }
+
   private func startLocal(_ album: KeptAlbum, index: Int) async throws {
     guard album.tracks.indices.contains(index), album.tracks[index].ready else {
       throw MelodyError("This track has not finished downloading.")
@@ -612,20 +756,51 @@ import SwiftUI
     return WatchSnapshot(title: String(title.prefix(200)), artist: String(artist.prefix(200)),
       playing: playing, engine: local ? "offline" : followed?.id ?? "",
       entry: playbackEntry,
-      volume: volume, outputs: local ? [] : playbackOutputs)
+      volume: volume, outputs: outputChoices(for: watchOutputSession),
+      outputEngine: watchOutputSession.map {
+        WatchOutputEngine(id: $0.id, name: $0.displayName, connected: $0.connected)
+      })
   }
-  var playbackOutputs: [PlaybackOutput] {
-    (followed?.outputs ?? []).map {
+  private var watchOutputSession: EngineSession? {
+    browsingLocal ? sessions.first { $0.id == lastEngineID } ?? followed : followed
+  }
+  var playbackOutputs: [PlaybackOutput] { outputChoices(for: followed) }
+
+  private func outputChoices(for session: EngineSession?) -> [PlaybackOutput] {
+    (session?.outputs ?? []).map {
       PlaybackOutput(id: $0["id"].stringValue, name: $0["name"].stringValue,
         selected: $0["selected"].boolValue, online: $0["online"] != .bool(false))
     }
   }
-  func refreshPlaybackOutputs(engine: String, entry: String) async throws {
-    if browsingLocal || (offline && engine == "offline") { return }
-    guard let session = try await playbackTarget(engine: engine, entry: entry) else { return }
+
+  func refreshWatchOutputs() async throws {
+    guard let session = watchOutputSession, session.connected else { return }
     try await session.refreshOutputs()
     updateLockScreen()
   }
+
+  func selectWatchOutput(_ id: String, outputEngine: String, playbackEngine: String) async throws {
+    func targetIsCurrent() -> Bool {
+      watchOutputSession?.id == outputEngine
+        && (browsingLocal ? "offline" : followed?.id ?? "") == playbackEngine
+    }
+    guard let session = watchOutputSession, session.connected, targetIsCurrent() else {
+      throw MelodyError("The server changed or disconnected. Refresh and choose again.")
+    }
+    try await session.refreshOutputs()
+    guard session.connected, targetIsCurrent() else {
+      throw MelodyError("The server changed or disconnected. Refresh and choose again.")
+    }
+    try await session.selectOutput(PlaybackOutput.available(id, in: outputChoices(for: session)),
+      switchingFromDownloads: browsingLocal)
+    if browsingLocal, targetIsCurrent() {
+      followedID = session.id
+      choose(engine: session.id)
+    }
+    try await session.refreshOutputs()
+    updateLockScreen()
+  }
+
   func selectPlaybackOutput(_ id: String, engine: String, entry: String? = nil) async throws {
     guard !browsingLocal else { throw MelodyError("Offline music plays on this iPhone.") }
     if let entry {
@@ -638,11 +813,10 @@ import SwiftUI
     }
     try await session.refreshOutputs()
     guard followed?.id == engine else { throw MelodyError("The playing engine changed. Refresh and choose again.") }
-    if let entry, offline || session.state["entry"].stringValue != entry {
+    if let entry, browsingLocal || session.state["entry"].stringValue != entry {
       throw MelodyError("The playing track changed. Refresh and choose again.")
     }
-    _ = try PlaybackOutput.available(id, in: playbackOutputs)
-    try await session.command("outputs.select", ["id": .string(id)])
+    try await session.selectOutput(PlaybackOutput.available(id, in: playbackOutputs))
     try await session.refreshOutputs()
     updateLockScreen()
   }
@@ -653,17 +827,17 @@ import SwiftUI
     }
     guard !entry.isEmpty else { throw MelodyError("Open Melody and choose something to play.") }
     if engine == "offline" {
-      guard offline, playbackEntry == entry else { throw MelodyError("The playing track changed. Open Melody to refresh.") }
+      guard browsingLocal, offline, playbackEntry == entry else { throw MelodyError("The playing track changed. Open Melody to refresh.") }
       return nil
     }
-    guard !offline, let session = followed, session.id == engine else {
+    guard !browsingLocal, let session = followed, session.id == engine else {
       throw MelodyError("The playing engine changed. Open Melody to refresh.")
     }
     let deadline = Date().addingTimeInterval(10)
-    while !session.connected && Date() < deadline { try await Task.sleep(for: .milliseconds(150)) }
+    while (!session.connected || session.state["status"].stringValue.isEmpty) && Date() < deadline { try await Task.sleep(for: .milliseconds(150)) }
     guard session.connected else { throw MelodyError("The engine is unavailable. Open Melody to reconnect.") }
     session.adopt(try await session.control.call("playback.state"))
-    guard !offline, followed?.id == engine else {
+    guard !browsingLocal, followed?.id == engine else {
       throw MelodyError("The playing engine changed. Open Melody to refresh.")
     }
     guard session.state["entry"].stringValue == entry else {

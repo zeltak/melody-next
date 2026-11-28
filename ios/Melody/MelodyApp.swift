@@ -6,14 +6,20 @@ import SwiftUI
 @main struct MelodyApp: App {
   @State private var model = AppModel.shared
   @Environment(\.scenePhase) private var phase
-  init() { MelodyTheme.configure(); AppModel.shared.activateWatch() }
+  init() {
+    MelodyTheme.configure()
+    AppModel.shared.activateWatch()
+    MelodyShortcuts.updateAppShortcutParameters()
+  }
   var body: some Scene {
     WindowGroup {
       RootView().environment(model).tint(MelodyTheme.accent)
         .modifier(MelodyBackground())
         .task { model.start() }
         .onOpenURL { url in
-          if url.scheme == "melody", url.host == "player" { model.showPlayer = true }
+          guard url.scheme == "melody" else { return }
+          if url.host == "player" { model.showPlayer = true }
+          if url.host == "search" { model.openSearch() }
         }
         .onChange(of: phase) { _, phase in if phase == .active { model.foreground() } }
         .onChange(of: model.discovery.metered) { _, _ in model.networkChanged() }
@@ -23,24 +29,23 @@ import SwiftUI
 
 struct RootView: View {
   @Environment(AppModel.self) private var model
-  @State private var settings = false
   var body: some View {
     @Bindable var model = model
-    TabView {
+    TabView(selection: $model.selectedTab) {
       NavigationStack {
         LibraryHome().navigationTitle("Library").toolbar { controls }.modifier(PlayerInset()).modifier(MelodyBackground())
-      }.tabItem { Label("Library", systemImage: "square.stack") }
+      }.tabItem { Label("Library", systemImage: "square.stack") }.tag(AppModel.Tab.library)
       NavigationStack {
         SearchView().navigationTitle("Search").toolbar { controls }.modifier(PlayerInset()).modifier(MelodyBackground())
-      }.tabItem { Label("Search", systemImage: "magnifyingglass") }
+      }.id(model.searchRequest).tabItem { Label("Search", systemImage: "magnifyingglass") }.tag(AppModel.Tab.search)
       NavigationStack {
         QueueView().navigationTitle("Queue").toolbar { controls }.modifier(PlayerInset()).modifier(MelodyBackground())
-      }.tabItem { Label("Queue", systemImage: "list.bullet") }
+      }.tabItem { Label("Queue", systemImage: "list.bullet") }.tag(AppModel.Tab.queue)
       NavigationStack {
         DownloadsView().navigationTitle("Downloads").toolbar { controls }.modifier(PlayerInset()).modifier(MelodyBackground())
-      }.tabItem { Label("Downloads", systemImage: "arrow.down.circle") }
+      }.tabItem { Label("Downloads", systemImage: "arrow.down.circle") }.tag(AppModel.Tab.downloads)
     }
-    .sheet(isPresented: $settings) { SettingsView() }
+    .sheet(isPresented: $model.showSettings) { SettingsView() }
     .sheet(isPresented: $model.showSetup) { SetupView() }
     .sheet(isPresented: $model.showPlayer) { PlayerView().presentationDragIndicator(.visible) }
     .sheet(
@@ -108,7 +113,7 @@ struct RootView: View {
       .accessibilityIdentifier("library-source")
     }
     ToolbarItem(placement: .topBarTrailing) {
-      Button("Settings", systemImage: "slider.horizontal.3") { settings = true }
+      Button("Settings", systemImage: "slider.horizontal.3") { model.showSettings = true }
     }
   }
 }

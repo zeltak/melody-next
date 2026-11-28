@@ -79,9 +79,13 @@ import WatchConnectivity
           case .volume:
             try await model.setPlaybackVolume(command.volume!, engine: command.engine, entry: command.entry)
           case .outputs:
-            try await model.refreshPlaybackOutputs(engine: command.engine, entry: command.entry)
+            try await model.refreshWatchOutputs()
           case .selectOutput:
-            try await model.selectPlaybackOutput(command.output!, engine: command.engine, entry: command.entry)
+            if let engine = command.outputEngine {
+              try await model.selectWatchOutput(command.output!, outputEngine: engine, playbackEngine: command.engine)
+            } else {
+              try await model.selectPlaybackOutput(command.output!, engine: command.engine, entry: command.entry)
+            }
           }
         } catch let failure { error = failure.localizedDescription }
         let reply = try JSONEncoder().encode(WatchReply(snapshot: model.watchSnapshot, error: error))

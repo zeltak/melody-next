@@ -15,6 +15,7 @@
 		1D5E1E201AB9ADDB3424B4CA /* PhoneSpeaker.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1E2630751CAAC7F7C498EBC /* PhoneSpeaker.swift */; };
 		204267563FAFD16EB1B8866E /* Profiles.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4B622DE89C9E657926361F89 /* Profiles.swift */; };
 		24539F9A78DF07540F89EE40 /* LibraryExport.swift in Sources */ = {isa = PBXBuildFile; fileRef = D8CDDC8CB6363AB3103F782B /* LibraryExport.swift */; };
+		273CB6959F5AFCB1315A8A43 /* LocalLibrary.swift in Sources */ = {isa = PBXBuildFile; fileRef = D07734B87C246743695418C2 /* LocalLibrary.swift */; };
 		3BA6D166B934DDBE3B249661 /* PlaybackTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C9DA87A56C3B9D9D61A8D5F4 /* PlaybackTests.swift */; };
 		3BD6A907597960238D1DA589 /* Screens.swift in Sources */ = {isa = PBXBuildFile; fileRef = ADD48173C0FFE5D6E21DB1D2 /* Screens.swift */; };
 		3FEF262E68D726F6FB956F37 /* MelodyWatchComplications.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 9E93A30A3F70A21B37E066C6 /* MelodyWatchComplications.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
@@ -24,10 +25,12 @@
 		70964753EA55F8F45AD37A33 /* PlaybackCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4867D6136B9AA43056BF89EC /* PlaybackCard.swift */; };
 		7F3C01166D6A1222F502F4D9 /* AppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0429B40E5B0605244200847F /* AppModel.swift */; };
 		8234E025727E2BD797FAA327 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = DE7E707E88F23F08CF362C1F /* Assets.xcassets */; };
+		86B5E2DD9902F807B44CA479 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = EACCAA7594025A894CF59B85 /* PrivacyInfo.xcprivacy */; };
 		86C85BF2752AE03110EAC8E5 /* sine.opus in Resources */ = {isa = PBXBuildFile; fileRef = 37E72304E386AC494D7C7EAF /* sine.opus */; };
 		8D2E381F3C0E5AC07ED115A1 /* LyricsOverlay.swift in Sources */ = {isa = PBXBuildFile; fileRef = 265BFDDF680EB7A0FA450D90 /* LyricsOverlay.swift */; };
 		8DE7F5100B5C0BD95525AF2B /* MelodyApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = FFC90E8A0C56095C0E2A7C22 /* MelodyApp.swift */; };
 		95AB1E25C782E43A173E13FD /* WatchPhoneBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 47C8BDEA980C97842F01D8CC /* WatchPhoneBridge.swift */; };
+		9DB1556A0CE4478D2D772655 /* MelodyIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9DC51966CD7DC6BC0F7619BB /* MelodyIntents.swift */; };
 		9E155DAECC69F0F61A52F843 /* MelodyComplication.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0346E2A7AC1D0CB6BB3F8F66 /* MelodyComplication.swift */; };
 		A034CB04014DE2128374860D /* Offline.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5A99C6EA9523F51C619D96CF /* Offline.swift */; };
 		A3EC37092F673197E7358922 /* PlaybackSurfaces.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6A4775DDC46715D331FCC21D /* PlaybackSurfaces.swift */; };
@@ -140,6 +143,7 @@
 		7ADACBD3913DBE932E18173B /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		7B622FE2494FD0A9B0D20603 /* WatchTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchTests.swift; sourceTree = "<group>"; };
 		8FEDB60FDAFE66E6BC39EFEB /* CarPlayScene.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CarPlayScene.swift; sourceTree = "<group>"; };
+		9DC51966CD7DC6BC0F7619BB /* MelodyIntents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MelodyIntents.swift; sourceTree = "<group>"; };
 		9E93A30A3F70A21B37E066C6 /* MelodyWatchComplications.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = MelodyWatchComplications.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		A969D1B8353C1BDA5F85B6BA /* Theme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Theme.swift; sourceTree = "<group>"; };
 		AA7A23947EA4AAAD0C18C3B4 /* WatchProtocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchProtocol.swift; sourceTree = "<group>"; };
@@ -149,12 +153,14 @@
 		BF8A3B0E26D280FCF837CE56 /* MelodyWatchApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MelodyWatchApp.swift; sourceTree = "<group>"; };
 		C1988EA1A300236D673F2000 /* MelodyUITests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = MelodyUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		C9DA87A56C3B9D9D61A8D5F4 /* PlaybackTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlaybackTests.swift; sourceTree = "<group>"; };
+		D07734B87C246743695418C2 /* LocalLibrary.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalLibrary.swift; sourceTree = "<group>"; };
 		D8CDDC8CB6363AB3103F782B /* LibraryExport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryExport.swift; sourceTree = "<group>"; };
 		D9B76EC0F82A58659626B323 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		DAB7C56CC0A4385BA29201C8 /* MelodyWidgets.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = MelodyWidgets.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		DB6D4651F0A92958370A45CB /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		DE7E707E88F23F08CF362C1F /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		E3EAAC176374E82016520B35 /* MelodyUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MelodyUITests.swift; sourceTree = "<group>"; };
+		EACCAA7594025A894CF59B85 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		F1E2630751CAAC7F7C498EBC /* PhoneSpeaker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneSpeaker.swift; sourceTree = "<group>"; };
 		FD38C2DDC4FFC8E066FD6E16 /* WatchRemote.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchRemote.swift; sourceTree = "<group>"; };
 		FFC90E8A0C56095C0E2A7C22 /* MelodyApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MelodyApp.swift; sourceTree = "<group>"; };
@@ -223,11 +229,14 @@
 				33C1083CCD53E99981AAC68A /* EngineSession.swift */,
 				B21A6FA1FE40ED9FD43D2F8C /* Info.plist */,
 				D8CDDC8CB6363AB3103F782B /* LibraryExport.swift */,
+				D07734B87C246743695418C2 /* LocalLibrary.swift */,
 				265BFDDF680EB7A0FA450D90 /* LyricsOverlay.swift */,
 				FFC90E8A0C56095C0E2A7C22 /* MelodyApp.swift */,
+				9DC51966CD7DC6BC0F7619BB /* MelodyIntents.swift */,
 				5A99C6EA9523F51C619D96CF /* Offline.swift */,
 				F1E2630751CAAC7F7C498EBC /* PhoneSpeaker.swift */,
 				6A4775DDC46715D331FCC21D /* PlaybackSurfaces.swift */,
+				EACCAA7594025A894CF59B85 /* PrivacyInfo.xcprivacy */,
 				4B622DE89C9E657926361F89 /* Profiles.swift */,
 				ADD48173C0FFE5D6E21DB1D2 /* Screens.swift */,
 				A969D1B8353C1BDA5F85B6BA /* Theme.swift */,
@@ -513,6 +522,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				C5579EA1326E0F4681FE2C92 /* Assets.xcassets in Resources */,
+				86B5E2DD9902F807B44CA479 /* PrivacyInfo.xcprivacy in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -553,8 +563,10 @@
 				662B2742DE4DF5A45BC56C9D /* CarPlayScene.swift in Sources */,
 				A8977DA63606D3E43DE4918F /* EngineSession.swift in Sources */,
 				24539F9A78DF07540F89EE40 /* LibraryExport.swift in Sources */,
+				273CB6959F5AFCB1315A8A43 /* LocalLibrary.swift in Sources */,
 				8D2E381F3C0E5AC07ED115A1 /* LyricsOverlay.swift in Sources */,
 				8DE7F5100B5C0BD95525AF2B /* MelodyApp.swift in Sources */,
+				9DB1556A0CE4478D2D772655 /* MelodyIntents.swift in Sources */,
 				A034CB04014DE2128374860D /* Offline.swift in Sources */,
 				1D5E1E201AB9ADDB3424B4CA /* PhoneSpeaker.swift in Sources */,
 				41C9F16D1F0DF0905C04FCFA /* PlaybackCard.swift in Sources */,

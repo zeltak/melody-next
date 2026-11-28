@@ -9,6 +9,7 @@
 /* Begin PBXBuildFile section */
 		0781ADA8C1FDF6C62CAA811D /* MelodyWidgets.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0773CCA15EFAED47E14DB172 /* MelodyWidgets.swift */; };
 		21AEEB92148366754B0C1E23 /* AppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2CBB98E191BC2E2D27211D0D /* AppModel.swift */; };
+		2A32AB254B9643A5ABA76D96 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 1805400D9A02D1AD02E7EE4B /* PrivacyInfo.xcprivacy */; };
 		35EBFF02179E80B0DAD07399 /* MelodyUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9CB96280E23492A589C8C4E5 /* MelodyUITests.swift */; };
 		397266D649AC194C8995BFF7 /* Profiles.swift in Sources */ = {isa = PBXBuildFile; fileRef = 874261BB0703386ED4D27677 /* Profiles.swift */; };
 		4E7AB7C5B570E02521A1C24D /* WatchPhoneBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8A529A03B4644B8A2450201B /* WatchPhoneBridge.swift */; };
@@ -33,6 +34,7 @@
 		BCF26EE45B033F8F507F5C6A /* MelodyWidgets.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 94682F206120E8CB34B4A81B /* MelodyWidgets.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		CA06DC036FDC9A1B87EE848A /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 1C38BCAE43306BB730F372CD /* Assets.xcassets */; };
 		D45001B89D93A87897B31759 /* EngineSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = DD1D440B6BB4D70DEB950D61 /* EngineSession.swift */; };
+		D83E382CF80CCF197CD0BAA8 /* MelodyIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8E0C8CA99E6B91858D64FF4A /* MelodyIntents.swift */; };
 		FF3477F5CBE45A09BD8FB621 /* MelodyCore in Frameworks */ = {isa = PBXBuildFile; productRef = 20B2716E1EB52DF4AB9ADA7E /* MelodyCore */; };
 /* End PBXBuildFile section */
 
@@ -77,6 +79,7 @@
 /* Begin PBXFileReference section */
 		0773CCA15EFAED47E14DB172 /* MelodyWidgets.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MelodyWidgets.swift; sourceTree = "<group>"; };
 		106F0BE3AAE0AB5E59A99F90 /* PlaybackTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlaybackTests.swift; sourceTree = "<group>"; };
+		1805400D9A02D1AD02E7EE4B /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		1A2A63F1A95052E66D0BBE83 /* sine.opus */ = {isa = PBXFileReference; path = sine.opus; sourceTree = "<group>"; };
 		1C38BCAE43306BB730F372CD /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		2B402E70EEA117A4FE36DF3A /* MelodyApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MelodyApp.swift; sourceTree = "<group>"; };
@@ -93,6 +96,7 @@
 		874261BB0703386ED4D27677 /* Profiles.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Profiles.swift; sourceTree = "<group>"; };
 		8A529A03B4644B8A2450201B /* WatchPhoneBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchPhoneBridge.swift; sourceTree = "<group>"; };
 		8A95EC7EF49FABF4A490B483 /* WatchTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchTests.swift; sourceTree = "<group>"; };
+		8E0C8CA99E6B91858D64FF4A /* MelodyIntents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MelodyIntents.swift; sourceTree = "<group>"; };
 		8FC9FBFBA30E72A838AE39A0 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		900C551FBD8771E8BA222921 /* Screens.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Screens.swift; sourceTree = "<group>"; };
 		904758109D7B956AC7D4E441 /* PlaybackSurfaces.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlaybackSurfaces.swift; sourceTree = "<group>"; };
@@ -158,9 +162,11 @@
 				37BA81AC4D4C94511A968049 /* LocalLibrary.swift */,
 				73E5F392CB597551FC929C88 /* LyricsOverlay.swift */,
 				2B402E70EEA117A4FE36DF3A /* MelodyApp.swift */,
+				8E0C8CA99E6B91858D64FF4A /* MelodyIntents.swift */,
 				5ADE4C5416B1230AD30382C8 /* Offline.swift */,
 				3C26DB40D81AD2B340455873 /* PhoneSpeaker.swift */,
 				904758109D7B956AC7D4E441 /* PlaybackSurfaces.swift */,
+				1805400D9A02D1AD02E7EE4B /* PrivacyInfo.xcprivacy */,
 				874261BB0703386ED4D27677 /* Profiles.swift */,
 				900C551FBD8771E8BA222921 /* Screens.swift */,
 				47C91960625C8CC357EFEB00 /* Theme.swift */,
@@ -388,6 +394,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				CA06DC036FDC9A1B87EE848A /* Assets.xcassets in Resources */,
+				2A32AB254B9643A5ABA76D96 /* PrivacyInfo.xcprivacy in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -405,6 +412,7 @@
 				9C1ECFE7F2468546091747FB /* LocalLibrary.swift in Sources */,
 				63EFC5A4C81575C3DD8D75E5 /* LyricsOverlay.swift in Sources */,
 				808C37A63FDB561BC84475A2 /* MelodyApp.swift in Sources */,
+				D83E382CF80CCF197CD0BAA8 /* MelodyIntents.swift in Sources */,
 				7FEE23DA23D0C25C77CFBF2A /* Offline.swift in Sources */,
 				72758524DADDCFD3C1217EC9 /* PhoneSpeaker.swift in Sources */,
 				8D39364C2B67B3C6882FC4ED /* PlaybackCard.swift in Sources */,

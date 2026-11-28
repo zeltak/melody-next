@@ -6,6 +6,7 @@ import SwiftUI
 struct SearchView: View {
   @Environment(AppModel.self) private var model
   @State private var text = ""
+  @State private var searchPresented = false
   @State private var albums: [CatalogueEntry] = []
   @State private var tracks: [CatalogueEntry] = []
   @State private var searching = false
@@ -49,7 +50,8 @@ struct SearchView: View {
           }
         }
       }
-    }.listStyle(.plain).searchable(text: $text, prompt: "Artist, album, track or year")
+    }.listStyle(.plain).searchable(text: $text, isPresented: $searchPresented, prompt: "Artist, album, track or year")
+      .onAppear { if model.searchRequest > 0 { searchPresented = true } }
       .overlay { if text.isEmpty { ContentUnavailableView.search(text: "your music") } }
       .task(id: text + (model.selected?.id ?? "") + String(model.browsingLocal)) {
         guard !model.browsingLocal, !text.trimmingCharacters(in: .whitespaces).isEmpty,
@@ -413,7 +415,7 @@ struct SetupView: View {
   @Environment(AppModel.self) private var model
   @Environment(\.dismiss) private var dismiss
   @State private var name = ""
-  @State private var address = "192.168.1.111:6603"
+  @State private var address = ""
   @State private var password = ""
   @State private var problem: String?
   var body: some View {
@@ -455,7 +457,9 @@ struct SetupView: View {
               try model.saveProfile(name: name, address: address, password: password)
               dismiss()
             } catch { problem = error.localizedDescription }
-          }.frame(maxWidth: .infinity)
+          }
+          .frame(maxWidth: .infinity)
+          .disabled(address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         } footer: {
           Text(
             "Use your server's Melody password, not your iPhone passcode. Passwords are stored in Keychain. For remote access, use a VPN or your engine's wss:// proxy address."
@@ -499,7 +503,7 @@ struct SettingsView: View {
         }
         Section("Apple Watch") {
           Text(model.watchConnectionStatus).accessibilityIdentifier("watch-connection-status")
-          Text("Development installs need the Watch paired with this Mac in Xcode. The iPhone Live Activity is separate from the Watch app and complication.")
+          Text("To install the companion, open the Watch app on your iPhone and find Melody under Available Apps.")
             .font(.footnote).foregroundStyle(.secondary)
         }
         LibraryExportSection()

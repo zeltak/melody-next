@@ -42,14 +42,20 @@ simulator, then Run. The generated project is included; regenerate it with
 For a real iPhone while enrollment is pending, choose the **Melody Personal**
 scheme, choose your Personal Team for both Melody and MelodyWidgets in
 **Signing & Capabilities**, select the connected iPhone and Run. No team or private
-certificate is committed here. A simulator `.app` is not an installable iPhone
-IPA; there is no TestFlight/App Store publication in this task.
+certificate is committed here. A simulator `.app` cannot be installed on an iPhone.
 
-In the app, choose **foobar**, or enter `192.168.1.111:6603` and your Melody
+In the app, pick a nearby engine or enter your server's address and Melody
 password. Accept local-network access when iOS asks. Choose the iPhone in
 **Where it plays** to listen on it; the engine remains responsible for the queue.
 Touch and hold an album to keep it offline. Downloaded albums appear in the
 Downloads tab and do not need the server once complete.
+
+For a TestFlight candidate with the Watch companion, archive the **Melody**
+scheme from `MelodyWatch.xcodeproj` with the **Release** configuration. Use
+the paid signing team and a build number higher than the last upload. The
+iPhone and widget App IDs must both include `group.org.zeltak.melody.ios`
+for shared playback data. The app includes a privacy manifest for its
+on-device preferences and download/cache file metadata.
 
 ## Playback controls, lyrics and widgets
 
@@ -402,3 +408,53 @@ selected track. Merely closing the interface does not stop engine-owned music.
 Force-quitting the iPhone app may leave an existing system-hosted Live Activity
 until it is manually dismissed or the app runs again; its 90-second stale date
 marks old content but does not automatically remove it.
+
+## Siri and Shortcuts
+
+Open Melody once after installing the build. In Shortcuts, add an action and
+search for Melody: **Play**, **Pause**, **Play or Pause**, **Next Track**,
+**Previous Track**, **Play Playlist**, **Play Music**, and **Switch Library**.
+Play Playlist offers the dynamic playlists cached from your engine, such as
+r5 or r345. Connect to the engine in Melody first to refresh those choices.
+
+Registered Siri phrases include “Play Melody”, “Pause Melody”, “Next track in
+Melody”, “Previous track in Melody”, and “Play Five Stars in Melody” (use your
+playlist's actual name). Say “Search Melody” or “Play music in Melody” to be
+asked for an album, artist or track. Play Music also accepts fixed text or
+input from another action in a custom shortcut; name that shortcut for a
+one-step Siri command for a favorite album or track.
+
+Actions follow the library selected in Melody. **On this iPhone** searches and
+plays downloaded music only; engine mode controls the selected engine and its
+current outputs. **Switch Library** can precede playback in a shortcut to make
+the destination explicit. Say “Switch Melody to my downloads” or “Switch Melody
+to my engine.” If an older development shortcut saved the previous local
+library option, select **My Downloads** again. Search prefers a matching album, otherwise matching
+tracks; engine track searches use the first page (up to 200 tracks). These
+are App Intents, not a SiriKit media-search integration promising arbitrary
+“play [anything] in Melody” sentences.
+
+Simulator tests and metadata extraction verify registration and action routing.
+Siri recognition, prompted dictation, locked-device execution, and background
+launch need physical-device testing. No new engine protocol or signing
+entitlement is introduced. See [ADR-0290](../docs/adr/0290-ios-siri-and-shortcuts.md).
+
+Playlist voice wording also includes “Play r5 playlist in Melody” and “Play
+playlist r5 in Melody”. Compact names such as r5 and r345 advertise the spoken
+aliases “R five” and “R three four five”. Say “Play a playlist in Melody” to
+be prompted for its name. Exact name matches take priority over partial names
+(so r5 does not also select r50); distinct rules sharing a name remain distinct.
+
+**Play Playlist → Shuffle before playing** is an optional toggle in the
+Shortcuts action's expanded options. It defaults off, preserving existing
+playlist behavior. When enabled, phone mode shuffles the selected downloaded
+tracks before starting the first one; engine mode enables Random playback before
+starting the playlist. The saved playlist definition is unchanged. Engine Random
+remains enabled afterwards, matching the app's Shuffle control.
+
+**Open Search** is a separate Shortcuts action that brings Melody to the
+foreground on the Search tab with its search field active. Say “Open search in
+Melody” or “Open Melody search”. It keeps the selected library and leaves
+playback running. This opens the screen; **Play Music** remains the action for
+searching by voice and starting a result. The URL `melody://search` opens the
+same screen.

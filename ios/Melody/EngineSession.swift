@@ -175,10 +175,18 @@ struct EngineProfile: Codable, Identifiable, Equatable {
   /// Activity, the Watch, headphones -- so this is the one place it is held.
   var playbackAllowed: () -> Bool = { true }
   static func controlsPlayback(_ method: String) -> Bool {
-    method.hasPrefix("playback.") || method.hasPrefix("outputs.")
+    method.hasPrefix("playback.") || method.hasPrefix("outputs.") || method == "dynamic.play"
   }
   @discardableResult func command(_ method: String, _ params: JSON = [:]) async throws -> JSON {
-    if Self.controlsPlayback(method), !playbackAllowed() {
+    try await command(method, params, switchingFromDownloads: false)
+  }
+  func selectOutput(_ output: PlaybackOutput, switchingFromDownloads: Bool = false) async throws {
+    // The Watch picker can explicitly leave downloads mode after the server accepts a destination.
+    _ = try await command("outputs.select", ["id": .string(output.id)],
+      switchingFromDownloads: switchingFromDownloads)
+  }
+  private func command(_ method: String, _ params: JSON, switchingFromDownloads: Bool) async throws -> JSON {
+    if Self.controlsPlayback(method), !switchingFromDownloads, !playbackAllowed() {
       throw MelodyError("Melody is On this iPhone: switch to your engine to control it.")
     }
     let response = try await control.call(method, params)
