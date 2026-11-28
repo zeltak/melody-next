@@ -56,6 +56,11 @@ the paid signing team and a build number higher than the last upload. The
 iPhone and widget App IDs must both include `group.org.zeltak.melody.ios`
 for shared playback data. The app includes a privacy manifest for its
 on-device preferences and download/cache file metadata.
+Run `xcodebuild -exportArchive` with `/usr/bin` first on `PATH`: Xcode
+packages the IPA with `rsync`, and Homebrew's rsync 3.x fails it with
+"Copy failed" (`PATH=/usr/bin:/bin:/usr/sbin:/sbin xcodebuild …`). The app
+declares `ITSAppUsesNonExemptEncryption` NO, so no build asks about export
+compliance.
 
 ## Playback controls, lyrics and widgets
 
