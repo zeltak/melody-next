@@ -413,14 +413,15 @@ struct OutputsView: View {
               }
             } label: {
               HStack {
-                Image(
-                  systemName: output["id"].stringValue.hasPrefix("agent:")
-                    ? "iphone" : "hifispeaker")
+                // The icon the server gives it (ADR-0361), as SF Symbols.
+                Image(systemName: OutputSymbol.name(icon: output["icon"].stringValue,
+                  id: output["id"].stringValue, local: output["local"].boolValue))
+                  .frame(width: 26)
                 Text(output["name"].stringValue)
                 Spacer()
                 if output["selected"].boolValue { Image(systemName: "checkmark") }
               }
-            }.disabled(output["online"] == .bool(false))
+            }.disabled(!model.outputAvailable(output))
           }
         }
       }.navigationTitle("Where it plays").toolbar {

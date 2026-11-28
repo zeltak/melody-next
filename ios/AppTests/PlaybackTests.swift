@@ -309,7 +309,8 @@ final class PlaybackTests: XCTestCase {
     let session = try EngineSession(profile: EngineProfile(name: "Mini", address: "127.0.0.1:9"), password: "")
     session.outputs = [
       ["id": "upnp:kef", "name": "KEF Office", "selected": true, "online": true],
-      ["id": "upnp:bath", "name": "Bath", "selected": false, "online": false],
+      ["id": "upnp:bath", "name": "Bath", "selected": false, "online": false, "icon": "bath"],
+      ["id": "local", "name": "melody-mini", "selected": false, "online": true, "local": true],
     ]
     model.sessions = [session]
     model.choose(engine: session.id)
@@ -317,16 +318,62 @@ final class PlaybackTests: XCTestCase {
     XCTAssertFalse(controls.onThisIPhone)
     XCTAssertTrue(controls.hasServer)
     XCTAssertEqual(controls.serverName, session.displayName)
-    XCTAssertEqual(controls.outputs.map(\.name), ["KEF Office", "Bath"])
+    // In the server's order, with the server's icons (ADR-0361).
+    XCTAssertEqual(controls.outputs.map(\.name), ["KEF Office", "Bath", "melody-mini"])
+    XCTAssertEqual(controls.outputs.map(\.symbol), ["hifispeaker", "bathtub", "desktopcomputer"])
     XCTAssertEqual(controls.selectedOutput?.id, "upnp:kef")
-    XCTAssertEqual(controls.outputs.last?.online, false)
+    XCTAssertEqual(controls.outputs[1].online, false)
     // On this iPhone: the last server's outputs, to switch to it by one.
     model.switchSource(to: .iphone)
     controls = model.currentWidgetControls
     XCTAssertTrue(controls.onThisIPhone)
     XCTAssertEqual(controls.playbackEngine, "offline")
     XCTAssertEqual(controls.outputEngine, session.id)
-    XCTAssertEqual(controls.outputs.count, 2)
+    XCTAssertEqual(controls.outputs.count, 3)
+  }
+
+  @MainActor func testThisIPhoneCanBeChosenWhileItsConnectionIsBeingMade() throws {
+    let model = AppModel()
+    model.phoneEnabled = true
+    let phone: JSON = ["id": .string(model.phoneOutputID), "name": "Melody iPhone", "online": false]
+    let other: JSON = ["id": "agent:porch", "name": "porch", "online": false]
+    XCTAssertTrue(model.outputAvailable(phone), "this iPhone, offline only until it connects again")
+    XCTAssertFalse(model.outputAvailable(other), "another output offline cannot be chosen")
+    XCTAssertTrue(model.outputAvailable(["id": "upnp:kef", "online": true]))
+    model.phoneEnabled = false
+    XCTAssertFalse(model.outputAvailable(phone), "not a speaker: nothing to connect")
+  }
+
+  func testOutputIconsAreTheServersNamesAsSymbols() {
+    XCTAssertEqual(OutputSymbol.name(icon: "bath", id: "upnp:x", local: false), "bathtub")
+    XCTAssertEqual(OutputSymbol.name(icon: "living-room", id: "upnp:x", local: false), "sofa")
+    XCTAssertEqual(OutputSymbol.name(icon: "", id: "local", local: true), "desktopcomputer")
+    XCTAssertEqual(OutputSymbol.name(icon: "", id: "agent:Melody iPhone", local: false), "iphone")
+    XCTAssertEqual(OutputSymbol.name(icon: "spaceship", id: "upnp:x", local: false), "hifispeaker")
+    // Every icon the server offers has a symbol iOS draws.
+    for name in ["speaker", "headphones", "tv", "computer", "laptop", "phone", "car", "radio",
+      "living-room", "kitchen", "bath", "bedroom", "office", "garden", "music"] {
+      let symbol = OutputSymbol.symbols[name]
+      XCTAssertNotNil(symbol, name)
+      XCTAssertNotNil(UIImage(systemName: symbol ?? ""), name)
+    }
+  }
+
+  func testTheWidgetsListOfOutputsOpensClosesAndExpires() throws {
+    WidgetPicker.set(open: true)
+    XCTAssertNotNil(WidgetPicker.opened)
+    WidgetPicker.set(open: false)
+    XCTAssertNil(WidgetPicker.opened)
+    UserDefaults(suiteName: WidgetFiles.group)?.set(Date().addingTimeInterval(-WidgetPicker.lasts - 1),
+      forKey: "widgetPickerOpened")
+    XCTAssertNil(WidgetPicker.opened, "closed by itself after a minute")
+  }
+
+  func testOutputsWrittenByAnOlderBuildStillRead() throws {
+    let older = Data(#"{"id":"upnp:kef","name":"KEF","selected":true,"online":true}"#.utf8)
+    let output = try JSONDecoder().decode(WidgetControls.Output.self, from: older)
+    XCTAssertEqual(output.icon, "")
+    XCTAssertEqual(output.symbol, "hifispeaker")
   }
 
   @MainActor func testAStaleWidgetCannotChooseAnOutput() async throws {

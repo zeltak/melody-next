@@ -82,6 +82,29 @@ struct WidgetControls: Codable, Equatable {
     var name: String
     var selected: Bool
     var online: Bool
+    /// The icon the server gives it, by name (ADR-0361); empty for none.
+    var icon: String = ""
+    var local: Bool = false
+    var symbol: String { OutputSymbol.name(icon: icon, id: id, local: local) }
+
+    init(id: String, name: String, selected: Bool, online: Bool, icon: String = "", local: Bool = false) {
+      self.id = id
+      self.name = name
+      self.selected = selected
+      self.online = online
+      self.icon = icon
+      self.local = local
+    }
+    // Written by an older build: no icon, not local.
+    init(from decoder: Decoder) throws {
+      let values = try decoder.container(keyedBy: CodingKeys.self)
+      id = try values.decode(String.self, forKey: .id)
+      name = try values.decode(String.self, forKey: .name)
+      selected = try values.decode(Bool.self, forKey: .selected)
+      online = try values.decode(Bool.self, forKey: .online)
+      icon = try values.decodeIfPresent(String.self, forKey: .icon) ?? ""
+      local = try values.decodeIfPresent(Bool.self, forKey: .local) ?? false
+    }
   }
   var onThisIPhone: Bool
   /// The server switched to, or offered: the one browsed last.
@@ -160,10 +183,62 @@ struct ChooseOutputIntent: AudioPlaybackIntent {
     self.playbackEngine = playbackEngine
   }
   @MainActor func perform() async throws -> some IntentResult {
+    // Chosen: the widget's list closes, whatever came of it.
+    WidgetPicker.set(open: false)
     #if MELODY_APP
     try await AppModel.shared.selectWatchOutput(output, outputEngine: outputEngine,
       playbackEngine: playbackEngine)
     #endif
+    return .result()
+  }
+}
+
+/// An output's picture on iOS: the server names its icon (ADR-0361) and each
+/// client draws its own -- here, SF Symbols. With none chosen, one for what
+/// it is: the server's own audio a computer, a phone a phone, the rest a
+/// speaker.
+enum OutputSymbol {
+  static let symbols: [String: String] = [
+    "speaker": "hifispeaker", "headphones": "headphones", "tv": "tv",
+    "computer": "desktopcomputer", "laptop": "laptopcomputer", "phone": "iphone",
+    "car": "car", "radio": "radio", "living-room": "sofa", "kitchen": "fork.knife",
+    "bath": "bathtub", "bedroom": "bed.double", "office": "briefcase",
+    "garden": "tree", "music": "music.note",
+  ]
+  static func name(icon: String, id: String, local: Bool) -> String {
+    if let symbol = symbols[icon] { return symbol }
+    if local { return "desktopcomputer" }
+    return id.lowercased().contains("iphone") ? "iphone" : "hifispeaker"
+  }
+}
+
+/// The medium widget's list of outputs, shown in the widget itself -- iOS
+/// gives a widget no popup. Opened by its output button; closed by a choice,
+/// by its close button, or by itself after a minute.
+enum WidgetPicker {
+  static let lasts: TimeInterval = 60
+  private static let key = "widgetPickerOpened"
+  private static var defaults: UserDefaults? { UserDefaults(suiteName: WidgetFiles.group) }
+  static var opened: Date? {
+    guard let time = defaults?.object(forKey: key) as? Date,
+      Date().timeIntervalSince(time) < lasts else { return nil }
+    return time
+  }
+  static func set(open: Bool) {
+    if open { defaults?.set(Date(), forKey: key) } else { defaults?.removeObject(forKey: key) }
+  }
+}
+
+/// Opens or closes the medium widget's list of outputs. Run by the widget
+/// itself: nothing of the app's is needed.
+struct ShowOutputsIntent: AppIntent {
+  static var title: LocalizedStringResource = "Show Melody's outputs"
+  static var isDiscoverable = false
+  @Parameter(title: "Open") var open: Bool
+  init() {}
+  init(open: Bool) { self.open = open }
+  func perform() async throws -> some IntentResult {
+    WidgetPicker.set(open: open)
     return .result()
   }
 }

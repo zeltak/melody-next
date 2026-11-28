@@ -283,6 +283,11 @@ import WidgetKit
   func networkChanged() { for (_, agent) in agents { agent.bitrate = discovery.metered ? 128 : 0 } }
   func foreground() {
     for session in sessions where !session.connected { session.start() }
+    // This iPhone as a speaker: a connection lost while iOS held the app is
+    // made again, not waited out -- the server listed it offline.
+    if phoneEnabled {
+      for session in sessions where agents[session.id]?.registered != true { startAgent(session) }
+    }
     surfaces.foreground()
     updateLockScreen()
   }
@@ -785,8 +790,20 @@ import WidgetKit
   private func outputChoices(for session: EngineSession?) -> [PlaybackOutput] {
     (session?.outputs ?? []).map {
       PlaybackOutput(id: $0["id"].stringValue, name: $0["name"].stringValue,
-        selected: $0["selected"].boolValue, online: $0["online"] != .bool(false))
+        selected: $0["selected"].boolValue, online: outputAvailable($0))
     }
+  }
+  /// This iPhone as the server's output, as it registers there.
+  var phoneOutputID: String { "agent:" + phoneName }
+  /// An output that can be chosen: online -- or this iPhone itself, offline
+  /// only until its connection is made again, which choosing it does.
+  func outputAvailable(_ output: JSON) -> Bool {
+    output["online"] != .bool(false) || (phoneEnabled && output["id"].stringValue == phoneOutputID)
+  }
+  /// Before this iPhone is chosen as the output: its connection, if lost,
+  /// made again. The server takes the choice and plays once it is back.
+  private func wakePhone(_ id: String, on session: EngineSession) {
+    if id == phoneOutputID, phoneEnabled, agents[session.id]?.registered != true { startAgent(session) }
   }
 
   func refreshWatchOutputs() async throws {
@@ -803,8 +820,10 @@ import WidgetKit
     return WidgetControls(onThisIPhone: browsingLocal, serverName: server?.displayName ?? "",
       hasServer: server != nil, outputEngine: watchOutputSession?.id ?? "",
       playbackEngine: browsingLocal ? "offline" : followed?.id ?? "",
-      outputs: outputChoices(for: watchOutputSession).map {
-        WidgetControls.Output(id: $0.id, name: $0.name, selected: $0.selected, online: $0.online)
+      outputs: (watchOutputSession?.outputs ?? []).map {
+        WidgetControls.Output(id: $0["id"].stringValue, name: $0["name"].stringValue,
+          selected: $0["selected"].boolValue, online: outputAvailable($0),
+          icon: $0["icon"].stringValue, local: $0["local"].boolValue)
       })
   }
   private func publishWidgetControls() {
@@ -831,6 +850,7 @@ import WidgetKit
     guard session.connected, targetIsCurrent() else {
       throw MelodyError("The server changed or disconnected. Refresh and choose again.")
     }
+    wakePhone(id, on: session)
     try await session.selectOutput(PlaybackOutput.available(id, in: outputChoices(for: session)),
       switchingFromDownloads: browsingLocal)
     if browsingLocal, targetIsCurrent() {
@@ -856,6 +876,7 @@ import WidgetKit
     if let entry, browsingLocal || session.state["entry"].stringValue != entry {
       throw MelodyError("The playing track changed. Refresh and choose again.")
     }
+    wakePhone(id, on: session)
     try await session.selectOutput(PlaybackOutput.available(id, in: playbackOutputs))
     try await session.refreshOutputs()
     updateLockScreen()

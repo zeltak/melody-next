@@ -153,6 +153,8 @@ struct PlaybackEntry: TimelineEntry {
   var date: Date
   var state: PlaybackCard.ContentState
   var controls: WidgetControls = .empty
+  /// The medium widget shows its list of outputs instead of the player.
+  var picking = false
 }
 struct PlaybackProvider: TimelineProvider {
   func placeholder(in context: Context) -> PlaybackEntry { PlaybackEntry(date: .now, state: .empty) }
@@ -160,10 +162,19 @@ struct PlaybackProvider: TimelineProvider {
     completion(entry())
   }
   func getTimeline(in context: Context, completion: @escaping (Timeline<PlaybackEntry>) -> Void) {
-    completion(Timeline(entries: [entry()], policy: .never))
+    var entries = [entry()]
+    // An open list of outputs closes by itself after a minute.
+    if let opened = WidgetPicker.opened {
+      var closed = entries[0]
+      closed.date = opened.addingTimeInterval(WidgetPicker.lasts)
+      closed.picking = false
+      entries.append(closed)
+    }
+    completion(Timeline(entries: entries, policy: .never))
   }
   private func entry() -> PlaybackEntry {
-    PlaybackEntry(date: .now, state: WidgetFiles.read(), controls: WidgetFiles.readControls())
+    PlaybackEntry(date: .now, state: WidgetFiles.read(), controls: WidgetFiles.readControls(),
+      picking: WidgetPicker.opened != nil)
   }
 }
 
@@ -192,33 +203,74 @@ struct SourceSwitch: View {
   }
 }
 
-/// Where the server plays now. A tap moves it to the next output there is,
-/// without opening Melody -- a widget cannot show a picker; on this iPhone,
-/// a tap goes back to the server, playing where it was. With no outputs
-/// known yet, it opens Where it plays.
+/// Where the server plays now. A tap opens the list of outputs in the
+/// widget itself; with none known yet, Where it plays in Melody.
 struct OutputChip: View {
   var controls: WidgetControls
   var body: some View {
-    if let next = controls.nextOutput {
-      Button(intent: ChooseOutputIntent(next.id, outputEngine: controls.outputEngine,
-        playbackEngine: controls.playbackEngine)) { label }
-        .buttonStyle(.plain)
-        .accessibilityLabel(controls.onThisIPhone ? "Play on \(next.name)" : "Next output: \(next.name)")
-    } else {
+    if controls.outputs.isEmpty || controls.outputEngine.isEmpty {
       Link(destination: URL(string: "melody://outputs")!) { label }.accessibilityLabel("Where it plays")
+    } else {
+      Button(intent: ShowOutputsIntent(open: true)) { label }.buttonStyle(.plain)
+        .accessibilityLabel("Where it plays: \(current)")
     }
+  }
+  private var current: String {
+    controls.onThisIPhone ? "This iPhone" : controls.selectedOutput?.name ?? "Choose output"
   }
   private var label: some View {
     HStack(spacing: 4) {
-      Image(systemName: controls.onThisIPhone ? "iphone" : "hifispeaker")
-      Text(controls.onThisIPhone ? "This iPhone" : controls.selectedOutput?.name ?? "Choose output")
-        .lineLimit(1)
-      if controls.nextOutput != nil, !controls.onThisIPhone {
-        Image(systemName: "arrow.right").imageScale(.small)
-      }
+      Image(systemName: controls.onThisIPhone ? "iphone" : controls.selectedOutput?.symbol ?? "hifispeaker")
+      Text(current).lineLimit(1)
+      Image(systemName: "chevron.up.chevron.down").imageScale(.small)
     }.font(.caption2).foregroundStyle(.secondary)
       .padding(.horizontal, 8).padding(.vertical, 4)
       .background(.quaternary, in: Capsule())
+  }
+}
+
+/// The medium widget's list of outputs, in the server's order with its
+/// icons: a tap plays there and closes the list.
+struct OutputPicker: View {
+  var controls: WidgetControls
+  private let columns = [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)]
+  var body: some View {
+    VStack(alignment: .leading, spacing: 6) {
+      HStack {
+        Text(controls.onThisIPhone ? "Play on \(controls.serverName)" : "Where it plays")
+          .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+        Spacer()
+        Button(intent: ShowOutputsIntent(open: false)) {
+          Image(systemName: "xmark.circle.fill").font(.body).foregroundStyle(.secondary)
+        }.buttonStyle(.plain).accessibilityLabel("Close")
+      }
+      LazyVGrid(columns: columns, spacing: 6) {
+        ForEach(controls.outputs.prefix(controls.outputs.count > 6 ? 5 : 6)) { output in
+          let current = output.selected && !controls.onThisIPhone
+          Button(intent: ChooseOutputIntent(output.id, outputEngine: controls.outputEngine,
+            playbackEngine: controls.playbackEngine)) {
+            HStack(spacing: 6) {
+              Image(systemName: output.symbol).frame(width: 16)
+              Text(output.name).lineLimit(1)
+              Spacer(minLength: 0)
+            }.font(.caption.weight(current ? .semibold : .regular))
+              .foregroundStyle(current ? AnyShapeStyle(.tint) : AnyShapeStyle(.primary))
+              .padding(.horizontal, 8).padding(.vertical, 6)
+              .background(current ? AnyShapeStyle(.tint.opacity(0.18)) : AnyShapeStyle(.quaternary),
+                in: RoundedRectangle(cornerRadius: 8))
+              .contentShape(Rectangle())
+          }.buttonStyle(.plain).disabled(!output.online).opacity(output.online ? 1 : 0.4)
+        }
+        if controls.outputs.count > 6 {
+          Link(destination: URL(string: "melody://outputs")!) {
+            Label("More…", systemImage: "ellipsis").font(.caption)
+              .padding(.horizontal, 8).padding(.vertical, 6).frame(maxWidth: .infinity, alignment: .leading)
+              .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
+          }
+        }
+      }
+      Spacer(minLength: 0)
+    }
   }
 }
 
@@ -238,13 +290,15 @@ struct OutputList: View {
       ForEach(controls.outputs.prefix(limit)) { output in
         Button(intent: ChooseOutputIntent(output.id, outputEngine: controls.outputEngine,
           playbackEngine: controls.playbackEngine)) {
+          let current = output.selected && !controls.onThisIPhone
           HStack(spacing: 8) {
-            Image(systemName: output.selected && !controls.onThisIPhone ? "checkmark.circle.fill" : "hifispeaker")
-              .foregroundStyle(output.selected && !controls.onThisIPhone ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
-              .frame(width: 18)
-            Text(output.name).lineLimit(1)
+            Image(systemName: output.symbol)
+              .foregroundStyle(current ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
+              .frame(width: 20)
+            Text(output.name).lineLimit(1).fontWeight(current ? .semibold : nil)
             Spacer(minLength: 0)
             if !output.online { Text("Offline").font(.caption2).foregroundStyle(.secondary) }
+            if current { Image(systemName: "checkmark").foregroundStyle(.tint) }
           }.font(.subheadline).contentShape(Rectangle())
         }.buttonStyle(.plain).disabled(!output.online || controls.outputEngine.isEmpty)
       }
@@ -259,8 +313,18 @@ struct MelodyPlaybackWidgetView: View {
   @Environment(\.widgetFamily) private var family
   var entry: PlaybackEntry
   var body: some View {
+    Group {
+      if entry.picking && family != .systemLarge {
+        OutputPicker(controls: entry.controls)
+      } else {
+        player
+      }
+    }.widgetURL(URL(string: "melody://player"))
+      .containerBackground(Color(UIColor.secondarySystemBackground), for: .widget)
+  }
+  private var player: some View {
     let state = entry.state
-    VStack(spacing: family == .systemLarge ? 12 : 6) {
+    return VStack(spacing: family == .systemLarge ? 12 : 6) {
       HStack(spacing: 12) {
         PlaybackArtwork(name: state.artwork)
           .frame(width: family == .systemLarge ? 72 : 48, height: family == .systemLarge ? 72 : 48)
@@ -281,8 +345,7 @@ struct MelodyPlaybackWidgetView: View {
         OutputList(controls: entry.controls, limit: 6).frame(maxWidth: .infinity, alignment: .leading)
         Spacer(minLength: 0)
       }
-    }.widgetURL(URL(string: "melody://player"))
-      .containerBackground(Color(UIColor.secondarySystemBackground), for: .widget)
+    }
   }
 }
 

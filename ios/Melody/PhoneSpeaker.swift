@@ -366,6 +366,8 @@ import Observation
   let identity: String
   let instance = UUID().uuidString
   var bitrate = 0
+  /// Registered with its engine now: listed there as online.
+  private(set) var registered = false
   init(identity: String, speaker: PhoneSpeaker) {
     self.identity = identity
     self.speaker = speaker
@@ -389,6 +391,7 @@ import Observation
           let holding = speaker.snapshot(identity)
           if holding["state"].intValue != 0 { params["report"] = holding }
           _ = try await wire.call("agent.register", params)
+          registered = true
           reporter = Task {
             while !Task.isCancelled {
               var report = self.speaker.snapshot(self.identity)
@@ -420,6 +423,7 @@ import Observation
             if !request["id"].isNull { try await wire.send(answer) }
           }
         } catch { /* Keep buffered audio playing while its engine reconnects. */  }
+        registered = false
         reporter?.cancel()
         await wire.disconnect()
         if !Task.isCancelled { try? await Task.sleep(for: .seconds(2)) }
