@@ -461,7 +461,9 @@ struct TrackRow: View {
           width: 24)
       }
       VStack(alignment: .leading, spacing: 4) {
-        Text(title).lineLimit(1)
+        // The one playing stands out from the rest of the list.
+        Text(title).lineLimit(1).fontWeight(active ? .semibold : nil)
+          .foregroundStyle(active ? AnyShapeStyle(.tint) : AnyShapeStyle(.primary))
         if !artist.isEmpty { Text(artist).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
       }.frame(maxWidth: .infinity, alignment: .leading)
       if duration > 0 {

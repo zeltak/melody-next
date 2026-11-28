@@ -192,21 +192,33 @@ struct SourceSwitch: View {
   }
 }
 
-/// Where the server plays now; opens Where it plays in the app, as a widget
-/// cannot show a picker.
+/// Where the server plays now. A tap moves it to the next output there is,
+/// without opening Melody -- a widget cannot show a picker; on this iPhone,
+/// a tap goes back to the server, playing where it was. With no outputs
+/// known yet, it opens Where it plays.
 struct OutputChip: View {
   var controls: WidgetControls
   var body: some View {
-    Link(destination: URL(string: "melody://outputs")!) {
-      HStack(spacing: 4) {
-        Image(systemName: controls.onThisIPhone ? "iphone" : "hifispeaker")
-        Text(controls.onThisIPhone ? "This iPhone" : controls.selectedOutput?.name ?? "Choose output")
-          .lineLimit(1)
-        Image(systemName: "chevron.up.chevron.down").imageScale(.small)
-      }.font(.caption2).foregroundStyle(.secondary)
-        .padding(.horizontal, 8).padding(.vertical, 4)
-        .background(.quaternary, in: Capsule())
-    }.accessibilityLabel("Where it plays")
+    if let next = controls.nextOutput {
+      Button(intent: ChooseOutputIntent(next.id, outputEngine: controls.outputEngine,
+        playbackEngine: controls.playbackEngine)) { label }
+        .buttonStyle(.plain)
+        .accessibilityLabel(controls.onThisIPhone ? "Play on \(next.name)" : "Next output: \(next.name)")
+    } else {
+      Link(destination: URL(string: "melody://outputs")!) { label }.accessibilityLabel("Where it plays")
+    }
+  }
+  private var label: some View {
+    HStack(spacing: 4) {
+      Image(systemName: controls.onThisIPhone ? "iphone" : "hifispeaker")
+      Text(controls.onThisIPhone ? "This iPhone" : controls.selectedOutput?.name ?? "Choose output")
+        .lineLimit(1)
+      if controls.nextOutput != nil, !controls.onThisIPhone {
+        Image(systemName: "arrow.right").imageScale(.small)
+      }
+    }.font(.caption2).foregroundStyle(.secondary)
+      .padding(.horizontal, 8).padding(.vertical, 4)
+      .background(.quaternary, in: Capsule())
   }
 }
 

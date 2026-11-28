@@ -270,7 +270,9 @@ struct RatingClashes: View {
 struct LocalQueueView: View {
   @Environment(AppModel.self) private var model
   @State private var clear = false
+  private var playingPosition: Int? { model.offline ? model.localPosition : nil }
   var body: some View {
+    ScrollViewReader { proxy in
     List {
       if !model.localQueue.isEmpty {
         Section(model.localQueueName.isEmpty ? "On this iPhone" : model.localQueueName + " · on this iPhone") {
@@ -281,8 +283,9 @@ struct LocalQueueView: View {
               } label: {
                 TrackRow(
                   title: track.item.title, artist: track.item.artist, number: position + 1,
-                  duration: track.item.duration, active: position == model.localPosition && model.offline)
+                  duration: track.item.duration, active: position == playingPosition)
               }.foregroundStyle(.primary)
+              .listRowBackground(position == playingPosition ? Color.accentColor.opacity(0.14) : nil)
               .contextMenu { LocalRatingMenu(item: item) }
             }
           }.onDelete { model.removeFromLocalQueue(at: $0) }
@@ -290,6 +293,13 @@ struct LocalQueueView: View {
       }
     }
     .listStyle(.plain)
+    // The track playing is always in view: on opening, and as it changes.
+    .onAppear { if let playing = playingPosition { proxy.scrollTo(playing, anchor: .center) } }
+    .onChange(of: playingPosition) { _, playing in
+      guard let playing else { return }
+      withAnimation { proxy.scrollTo(playing, anchor: .center) }
+    }
+    }
     .overlay {
       if model.localQueue.isEmpty {
         ContentUnavailableView(

@@ -342,6 +342,47 @@ final class PlaybackTests: XCTestCase {
     }
   }
 
+  /// Asked for the same stream at once -- played and fetched ahead -- the
+  /// track is decoded once and every ask gets it, never "an item with the
+  /// same name already exists".
+  func testTheSameTrackAskedForAtOnceIsDecodedOnce() async throws {
+    let fixture = Bundle(for: Self.self).url(forResource: "sine", withExtension: "opus")!
+    let source = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".opus")
+    try FileManager.default.copyItem(at: fixture, to: source)
+    defer { try? FileManager.default.removeItem(at: source) }
+    let files = AudioFiles()
+    let results = try await withThrowingTaskGroup(of: URL.self) { group in
+      for _ in 0..<4 { group.addTask { try await files.playable(source) } }
+      return try await group.reduce(into: [URL]()) { $0.append($1) }
+    }
+    XCTAssertEqual(results.count, 4)
+    XCTAssertEqual(Set(results).count, 1, "one file for the one track")
+    XCTAssertTrue(FileManager.default.fileExists(atPath: results[0].path))
+    let leftovers = try FileManager.default.contentsOfDirectory(atPath: results[0].deletingLastPathComponent().path)
+      .filter { $0.hasPrefix(results[0].lastPathComponent + ".") }
+    XCTAssertEqual(leftovers, [], "no partial decode left behind")
+    try? FileManager.default.removeItem(at: results[0])
+  }
+
+  func testTheMediumWidgetMovesToTheNextOutputOnline() {
+    func output(_ id: String, selected: Bool = false, online: Bool = true) -> WidgetControls.Output {
+      .init(id: id, name: id, selected: selected, online: online)
+    }
+    var controls = WidgetControls(onThisIPhone: false, serverName: "mini", hasServer: true,
+      outputEngine: "s1", playbackEngine: "s1",
+      outputs: [output("kef", selected: true), output("tv", online: false), output("bath"), output("kitchen")])
+    XCTAssertEqual(controls.nextOutput?.id, "bath", "the next online, past an offline one")
+    controls.outputs = [output("kef"), output("tv", online: false), output("bath"), output("kitchen", selected: true)]
+    XCTAssertEqual(controls.nextOutput?.id, "kef", "round to the first")
+    controls.outputs = [output("kef", selected: true)]
+    XCTAssertNil(controls.nextOutput, "nowhere else to go")
+    controls.outputs = [output("kef"), output("bath", selected: true)]
+    controls.onThisIPhone = true
+    XCTAssertEqual(controls.nextOutput?.id, "bath", "on this iPhone: back to the server where it played")
+    controls.outputEngine = ""
+    XCTAssertNil(controls.nextOutput, "no server to choose on")
+  }
+
   func testWidgetControlsRoundTrip() throws {
     let controls = WidgetControls(onThisIPhone: false, serverName: "melody-mini", hasServer: true,
       outputEngine: "s1", playbackEngine: "s1",

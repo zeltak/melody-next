@@ -96,6 +96,17 @@ struct WidgetControls: Codable, Equatable {
   static let empty = Self(onThisIPhone: false, serverName: "", hasServer: false,
     outputEngine: "", playbackEngine: "", outputs: [])
   var selectedOutput: Output? { outputs.first(where: \.selected) }
+  /// The output a tap on the medium widget's chip moves to: the next one
+  /// online after the one playing, round to the first. On this iPhone, the
+  /// server's own, to go back to it there.
+  var nextOutput: Output? {
+    guard !outputEngine.isEmpty else { return nil }
+    let online = outputs.filter(\.online)
+    if onThisIPhone { return online.first(where: \.selected) ?? online.first }
+    guard let current = online.firstIndex(where: \.selected) else { return online.first }
+    let next = online[(current + 1) % online.count]
+    return next.id == online[current].id ? nil : next
+  }
 }
 
 extension WidgetFiles {

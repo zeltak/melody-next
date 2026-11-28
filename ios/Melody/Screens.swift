@@ -87,38 +87,57 @@ struct QueueView: View {
       serverQueue
     }
   }
+  /// The row of the entry playing, found among Up Next and the queue.
+  static func playingRow(_ entry: String, requests: [JSON], queue: [JSON]) -> String? {
+    guard !entry.isEmpty else { return nil }
+    if requests.contains(where: { $0["entry"].stringValue == entry }) { return "request-" + entry }
+    if queue.contains(where: { $0["entry"].stringValue == entry }) { return "queue-" + entry }
+    return nil
+  }
+  private var playingRow: String? {
+    guard let session = model.followed else { return nil }
+    return Self.playingRow(session.state["entry"].stringValue, requests: session.requests, queue: session.queue)
+  }
   @ViewBuilder private var serverQueue: some View {
-    List {
-      if let session = model.followed {
-        if !session.requests.isEmpty {
-          Section("Up Next") {
-            ForEach(session.requests, id: \.identity) { entry in
-              row(entry, session: session, request: true)
-            }.onDelete { indexes in
-              let ids = session.requests.enumerated().filter { !indexes.contains($0.offset) }.map {
-                $0.element["entry"]
+    ScrollViewReader { proxy in
+      List {
+        if let session = model.followed {
+          if !session.requests.isEmpty {
+            Section("Up Next") {
+              ForEach(session.requests, id: \.identity) { entry in
+                row(entry, session: session, request: true).id("request-" + entry["entry"].stringValue)
+              }.onDelete { indexes in
+                let ids = session.requests.enumerated().filter { !indexes.contains($0.offset) }.map {
+                  $0.element["entry"]
+                }
+                session.perform("playback.set_requests", ["entries": .array(ids)])
               }
-              session.perform("playback.set_requests", ["entries": .array(ids)])
+            }
+          }
+          Section("Queue · \(session.queue.count) tracks") {
+            ForEach(session.queue, id: \.identity) { entry in
+              row(entry, session: session, request: false).id("queue-" + entry["entry"].stringValue)
+            }
+            .onDelete { indexes in
+              let entries = session.queue.enumerated().filter { !indexes.contains($0.offset) }.map(
+                \.element)
+              session.perform("playback.replace_queue", ["entries": .array(entries)])
+            }
+            .onMove { offsets, destination in
+              var entries = session.queue
+              entries.move(fromOffsets: offsets, toOffset: destination)
+              session.perform("playback.replace_queue", ["entries": .array(entries)])
             }
           }
         }
-        Section("Queue · \(session.queue.count) tracks") {
-          ForEach(session.queue, id: \.identity) { entry in
-            row(entry, session: session, request: false)
-          }
-          .onDelete { indexes in
-            let entries = session.queue.enumerated().filter { !indexes.contains($0.offset) }.map(
-              \.element)
-            session.perform("playback.replace_queue", ["entries": .array(entries)])
-          }
-          .onMove { offsets, destination in
-            var entries = session.queue
-            entries.move(fromOffsets: offsets, toOffset: destination)
-            session.perform("playback.replace_queue", ["entries": .array(entries)])
-          }
+      }.listStyle(.plain)
+        // The track playing is always in view: on opening, and as it changes.
+        .onAppear { if let playing = playingRow { proxy.scrollTo(playing, anchor: .center) } }
+        .onChange(of: playingRow) { _, playing in
+          guard let playing else { return }
+          withAnimation { proxy.scrollTo(playing, anchor: .center) }
         }
-      }
-    }.listStyle(.plain)
+    }
       .toolbar {
         ToolbarItemGroup(placement: .bottomBar) {
           EditButton()
@@ -155,7 +174,7 @@ struct QueueView: View {
         title: entry["title"].stringValue, artist: entry["group"]["artist"].stringValue,
         duration: entry["duration_ms"].intValue, active: session.state["entry"] == entry["entry"]
       ).foregroundStyle(.primary)
-    }
+    }.listRowBackground(session.state["entry"] == entry["entry"] ? Color.accentColor.opacity(0.14) : nil)
   }
 }
 

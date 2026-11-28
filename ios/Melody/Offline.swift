@@ -218,6 +218,11 @@ actor DownloadDisk {
 
 actor AudioFiles {
   private let directory: URL
+  // One decode per file at a time. The actor gives way while a decode runs,
+  // and a second ask for the same track -- playing it and fetching it ahead,
+  // or a retry -- found no file yet and decoded it again: the second move
+  // into place then failed with "an item with the same name already exists".
+  private var decoding: [URL: Task<Void, Error>] = [:]
   init() {
     directory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
       .appendingPathComponent("Audio")
@@ -251,14 +256,31 @@ actor AudioFiles {
     }
     let target = directory.appendingPathComponent(digest(key) + ".wav")
     if FileManager.default.fileExists(atPath: target.path) { return target }
+    if let running = decoding[target] {
+      try await running.value
+      return target
+    }
     let partial = target.appendingPathExtension(UUID().uuidString)
-    do {
-      try await Task.detached(priority: .userInitiated) {
+    let work = Task.detached(priority: .userInitiated) {
+      do {
         try OggOpus.decode(input: source, output: partial)
-      }.value
-      try FileManager.default.moveItem(at: partial, to: target)
+        // Put there meanwhile, all the same: the one there is as good.
+        if FileManager.default.fileExists(atPath: target.path) {
+          try? FileManager.default.removeItem(at: partial)
+        } else {
+          try FileManager.default.moveItem(at: partial, to: target)
+        }
+      } catch {
+        try? FileManager.default.removeItem(at: partial)
+        throw error
+      }
+    }
+    decoding[target] = work
+    do {
+      try await work.value
+      decoding[target] = nil
     } catch {
-      try? FileManager.default.removeItem(at: partial)
+      decoding[target] = nil
       throw error
     }
     // Keep the decode cache bounded; a file already opened by AVPlayer stays readable.
