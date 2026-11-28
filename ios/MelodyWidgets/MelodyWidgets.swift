@@ -84,20 +84,6 @@ struct LockScreenPlaybackCard: View {
   }
 }
 
-struct PlaybackCardView: View {
-  var state: PlaybackCard.ContentState
-  var body: some View {
-    HStack(spacing: 14) {
-      PlaybackArtwork(name: state.artwork).frame(width: 64, height: 64)
-      VStack(alignment: .leading, spacing: 7) {
-        Text(state.title).font(.headline).lineLimit(1)
-        Text(state.artist).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-        PlaybackButtons(state: state)
-      }.frame(maxWidth: .infinity, alignment: .leading)
-    }.widgetURL(URL(string: "melody://player"))
-  }
-}
-
 @available(iOS 18.0, *)
 struct MelodyLiveActivity: Widget {
   var body: some WidgetConfiguration {
@@ -166,30 +152,134 @@ struct AdaptivePlaybackActivity: View {
 struct PlaybackEntry: TimelineEntry {
   var date: Date
   var state: PlaybackCard.ContentState
+  var controls: WidgetControls = .empty
 }
 struct PlaybackProvider: TimelineProvider {
   func placeholder(in context: Context) -> PlaybackEntry { PlaybackEntry(date: .now, state: .empty) }
   func getSnapshot(in context: Context, completion: @escaping (PlaybackEntry) -> Void) {
-    completion(PlaybackEntry(date: .now, state: WidgetFiles.read()))
+    completion(entry())
   }
   func getTimeline(in context: Context, completion: @escaping (Timeline<PlaybackEntry>) -> Void) {
-    completion(Timeline(entries: [PlaybackEntry(date: .now, state: WidgetFiles.read())], policy: .never))
+    completion(Timeline(entries: [entry()], policy: .never))
+  }
+  private func entry() -> PlaybackEntry {
+    PlaybackEntry(date: .now, state: WidgetFiles.read(), controls: WidgetFiles.readControls())
   }
 }
+
+/// Server | iPhone: whose playback the widget controls, as the app's toggle.
+struct SourceSwitch: View {
+  var controls: WidgetControls
+  var body: some View {
+    HStack(spacing: 2) {
+      if controls.hasServer {
+        segment(.server, title: controls.serverName.isEmpty ? "Server" : controls.serverName,
+          symbol: "hifispeaker.2", on: !controls.onThisIPhone)
+      }
+      segment(.iphone, title: "iPhone", symbol: "iphone", on: controls.onThisIPhone || !controls.hasServer)
+    }.padding(2).background(.quaternary, in: Capsule())
+  }
+  private func segment(_ source: PlaybackSource, title: String, symbol: String, on: Bool) -> some View {
+    Button(intent: SwitchSourceIntent(source)) {
+      Label(title, systemImage: symbol).lineLimit(1)
+        .font(.caption2.weight(on ? .semibold : .regular))
+        .padding(.horizontal, 8).padding(.vertical, 4)
+        .background(on ? AnyShapeStyle(.background) : AnyShapeStyle(.clear), in: Capsule())
+        .foregroundStyle(on ? .primary : .secondary)
+    }.buttonStyle(.plain)
+      .accessibilityLabel(source == .server ? "Control \(title)" : "Control this iPhone")
+      .accessibilityAddTraits(on ? .isSelected : [])
+  }
+}
+
+/// Where the server plays now; opens Where it plays in the app, as a widget
+/// cannot show a picker.
+struct OutputChip: View {
+  var controls: WidgetControls
+  var body: some View {
+    Link(destination: URL(string: "melody://outputs")!) {
+      HStack(spacing: 4) {
+        Image(systemName: controls.onThisIPhone ? "iphone" : "hifispeaker")
+        Text(controls.onThisIPhone ? "This iPhone" : controls.selectedOutput?.name ?? "Choose output")
+          .lineLimit(1)
+        Image(systemName: "chevron.up.chevron.down").imageScale(.small)
+      }.font(.caption2).foregroundStyle(.secondary)
+        .padding(.horizontal, 8).padding(.vertical, 4)
+        .background(.quaternary, in: Capsule())
+    }.accessibilityLabel("Where it plays")
+  }
+}
+
+/// The server's outputs, each chosen with a tap: it plays there. On this
+/// iPhone, choosing one switches to that server.
+struct OutputList: View {
+  var controls: WidgetControls
+  var limit: Int
+  var body: some View {
+    VStack(alignment: .leading, spacing: 4) {
+      Text(controls.onThisIPhone ? "Play on \(controls.serverName)" : "Where it plays")
+        .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+      if controls.outputs.isEmpty {
+        Text(controls.hasServer ? "Open Melody to list the outputs." : "Add your Melody server in the app.")
+          .font(.caption).foregroundStyle(.secondary)
+      }
+      ForEach(controls.outputs.prefix(limit)) { output in
+        Button(intent: ChooseOutputIntent(output.id, outputEngine: controls.outputEngine,
+          playbackEngine: controls.playbackEngine)) {
+          HStack(spacing: 8) {
+            Image(systemName: output.selected && !controls.onThisIPhone ? "checkmark.circle.fill" : "hifispeaker")
+              .foregroundStyle(output.selected && !controls.onThisIPhone ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
+              .frame(width: 18)
+            Text(output.name).lineLimit(1)
+            Spacer(minLength: 0)
+            if !output.online { Text("Offline").font(.caption2).foregroundStyle(.secondary) }
+          }.font(.subheadline).contentShape(Rectangle())
+        }.buttonStyle(.plain).disabled(!output.online || controls.outputEngine.isEmpty)
+      }
+      if controls.outputs.count > limit {
+        Link("More in Melody", destination: URL(string: "melody://outputs")!).font(.caption)
+      }
+    }
+  }
+}
+
+struct MelodyPlaybackWidgetView: View {
+  @Environment(\.widgetFamily) private var family
+  var entry: PlaybackEntry
+  var body: some View {
+    let state = entry.state
+    VStack(spacing: family == .systemLarge ? 12 : 6) {
+      HStack(spacing: 12) {
+        PlaybackArtwork(name: state.artwork)
+          .frame(width: family == .systemLarge ? 72 : 48, height: family == .systemLarge ? 72 : 48)
+        VStack(alignment: .leading, spacing: 2) {
+          Text(state.title).font(.headline).lineLimit(1)
+          Text(state.artist).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+        }.frame(maxWidth: .infinity, alignment: .leading)
+      }
+      // Play and pause in the middle; back and next beside it.
+      PlaybackButtons(state: state, large: family == .systemLarge).frame(maxWidth: .infinity)
+      HStack(spacing: 6) {
+        SourceSwitch(controls: entry.controls)
+        Spacer(minLength: 0)
+        if family != .systemLarge { OutputChip(controls: entry.controls) }
+      }
+      if family == .systemLarge {
+        Divider()
+        OutputList(controls: entry.controls, limit: 6).frame(maxWidth: .infinity, alignment: .leading)
+        Spacer(minLength: 0)
+      }
+    }.widgetURL(URL(string: "melody://player"))
+      .containerBackground(Color(UIColor.secondarySystemBackground), for: .widget)
+  }
+}
+
 struct MelodyPlaybackWidget: Widget {
   var body: some WidgetConfiguration {
     StaticConfiguration(kind: WidgetFiles.kind, provider: PlaybackProvider()) { entry in
-      VStack(alignment: .leading, spacing: 10) {
-        PlaybackCardView(state: entry.state)
-        if !entry.state.entry.isEmpty {
-          HStack(spacing: 4) {
-            Text("Updated")
-            Text(entry.state.updated, style: .relative)
-          }.font(.caption2).foregroundStyle(.secondary)
-        }
-      }.containerBackground(Color(UIColor.secondarySystemBackground), for: .widget)
+      MelodyPlaybackWidgetView(entry: entry)
     }.configurationDisplayName("Melody playback")
-      .description("Album art and playback controls for your current music.")
-      .supportedFamilies([.systemMedium])
+      .description("Play, pause and skip; switch between the server and this iPhone; choose where it plays.")
+      .supportedFamilies([.systemMedium, .systemLarge])
   }
 }

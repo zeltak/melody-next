@@ -286,6 +286,80 @@ final class PlaybackTests: XCTestCase {
     XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("cover-current.jpg").path))
   }
 
+  @MainActor func testWidgetSwitchChoosesWhosePlaybackLikeTheToggle() throws {
+    let model = AppModel()
+    let session = try EngineSession(profile: EngineProfile(name: "Mini", address: "127.0.0.1:9"), password: "")
+    model.sessions = [session]
+    model.choose(engine: session.id)
+    model.switchSource(to: .iphone)
+    XCTAssertTrue(model.browsingLocal)
+    model.switchSource(to: .iphone)
+    XCTAssertTrue(model.browsingLocal, "already this iPhone: nothing changes")
+    model.switchSource(to: .server)
+    XCTAssertFalse(model.browsingLocal)
+    XCTAssertEqual(model.selected?.id, session.id, "back to the server browsed last")
+    model.sessions = []
+    model.choose(engine: AppModel.thisIPhone)
+    model.switchSource(to: .server)
+    XCTAssertTrue(model.browsingLocal, "no server to switch to")
+  }
+
+  @MainActor func testWidgetIsToldWhosePlaybackAndWhereTheServerPlays() throws {
+    let model = AppModel()
+    let session = try EngineSession(profile: EngineProfile(name: "Mini", address: "127.0.0.1:9"), password: "")
+    session.outputs = [
+      ["id": "upnp:kef", "name": "KEF Office", "selected": true, "online": true],
+      ["id": "upnp:bath", "name": "Bath", "selected": false, "online": false],
+    ]
+    model.sessions = [session]
+    model.choose(engine: session.id)
+    var controls = model.currentWidgetControls
+    XCTAssertFalse(controls.onThisIPhone)
+    XCTAssertTrue(controls.hasServer)
+    XCTAssertEqual(controls.serverName, session.displayName)
+    XCTAssertEqual(controls.outputs.map(\.name), ["KEF Office", "Bath"])
+    XCTAssertEqual(controls.selectedOutput?.id, "upnp:kef")
+    XCTAssertEqual(controls.outputs.last?.online, false)
+    // On this iPhone: the last server's outputs, to switch to it by one.
+    model.switchSource(to: .iphone)
+    controls = model.currentWidgetControls
+    XCTAssertTrue(controls.onThisIPhone)
+    XCTAssertEqual(controls.playbackEngine, "offline")
+    XCTAssertEqual(controls.outputEngine, session.id)
+    XCTAssertEqual(controls.outputs.count, 2)
+  }
+
+  @MainActor func testAStaleWidgetCannotChooseAnOutput() async throws {
+    let model = AppModel()
+    let session = try EngineSession(profile: EngineProfile(name: "Mini", address: "127.0.0.1:9"), password: "")
+    model.sessions = [session]
+    model.choose(engine: session.id)
+    do {
+      try await model.selectWatchOutput("upnp:kef", outputEngine: "another-server", playbackEngine: session.id)
+      XCTFail("An output of a server no longer shown must not be chosen")
+    } catch {
+      XCTAssertTrue(error.localizedDescription.contains("changed or disconnected"))
+    }
+  }
+
+  func testWidgetControlsRoundTrip() throws {
+    let controls = WidgetControls(onThisIPhone: false, serverName: "melody-mini", hasServer: true,
+      outputEngine: "s1", playbackEngine: "s1",
+      outputs: [.init(id: "upnp:kef", name: "KEF Office", selected: true, online: true)])
+    let decoded = try JSONDecoder().decode(WidgetControls.self, from: JSONEncoder().encode(controls))
+    XCTAssertEqual(decoded, controls)
+    XCTAssertEqual(WidgetControls.empty.selectedOutput, nil)
+  }
+
+  @MainActor func testAServersOutputsChangingIsTold() throws {
+    let session = try EngineSession(profile: EngineProfile(name: "Mini", address: "127.0.0.1:9"), password: "")
+    var told = 0
+    session.changed = { told += 1 }
+    session.outputs = [["id": "local", "name": "melody-mini"]]
+    session.outputs = [["id": "local", "name": "melody-mini"]]
+    XCTAssertEqual(told, 1, "only a change is told")
+  }
+
   @MainActor func testStaleWidgetCannotControlAnotherEngineOrOfflineOccurrence() async throws {
     let model = AppModel()
     model.speaker.owner = "offline"

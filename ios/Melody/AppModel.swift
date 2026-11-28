@@ -5,6 +5,7 @@ import MediaPlayer
 import MelodyCore
 import Observation
 import SwiftUI
+import WidgetKit
 
 @MainActor @Observable final class AppModel {
   static let shared = AppModel()
@@ -66,6 +67,8 @@ import SwiftUI
   private var artworkCache: [String: UIImage] = [:]
   private var endedObserver: NSObjectProtocol?
   private var ownsNowPlaying = false
+  // What the Home Screen widget was last given beside the music.
+  private var widgetControls: WidgetControls?
   private var remoteTokens: [(MPRemoteCommand, Any)] = []
   var selected: EngineSession? { sessions.first { $0.id == selectedID } ?? sessions.first }
   var followed: EngineSession? { sessions.first { $0.id == followedID } ?? selected }
@@ -238,6 +241,19 @@ import SwiftUI
     } else {
       if let current = selected { lastEngineID = current.id }
       choose(engine: AppModel.thisIPhone)
+    }
+  }
+  /// The widget's Server | iPhone switch: the same choice as the toggle.
+  func switchSource(to source: PlaybackSource) {
+    switch source {
+    case .iphone where !browsingLocal:
+      if let current = selected { lastEngineID = current.id }
+      choose(engine: AppModel.thisIPhone)
+    case .server where browsingLocal:
+      guard let engine = sessions.first(where: { $0.id == lastEngineID }) ?? sessions.first else { return }
+      choose(engine: engine.id)
+    default:
+      break
     }
   }
   var sourceName: String {
@@ -779,6 +795,30 @@ import SwiftUI
     updateLockScreen()
   }
 
+  /// The widget's switch and outputs, written for it when they change: the
+  /// server's outputs as the Watch is given them -- in downloads mode, the
+  /// last server's, which choosing one switches to.
+  var currentWidgetControls: WidgetControls {
+    let server = watchOutputSession ?? sessions.first { $0.id == lastEngineID } ?? sessions.first
+    return WidgetControls(onThisIPhone: browsingLocal, serverName: server?.displayName ?? "",
+      hasServer: server != nil, outputEngine: watchOutputSession?.id ?? "",
+      playbackEngine: browsingLocal ? "offline" : followed?.id ?? "",
+      outputs: outputChoices(for: watchOutputSession).map {
+        WidgetControls.Output(id: $0.id, name: $0.name, selected: $0.selected, online: $0.online)
+      })
+  }
+  private func publishWidgetControls() {
+    #if !NO_APP_GROUP
+    let controls = currentWidgetControls
+    guard controls != widgetControls, let folder = WidgetFiles.folder,
+      let data = try? JSONEncoder().encode(controls),
+      (try? data.write(to: folder.appendingPathComponent(WidgetFiles.controlsFile), options: .atomic)) != nil
+    else { return }
+    widgetControls = controls
+    WidgetCenter.shared.reloadTimelines(ofKind: WidgetFiles.kind)
+    #endif
+  }
+
   func selectWatchOutput(_ id: String, outputEngine: String, playbackEngine: String) async throws {
     func targetIsCurrent() -> Bool {
       watchOutputSession?.id == outputEngine
@@ -899,6 +939,7 @@ import SwiftUI
   }
   func updateLockScreen() {
     watch?.publish()
+    publishWidgetControls()
     // As the player: the mode chosen at the top says whose playback this is.
     let mine = self.local
     let local = mine ? offline : (speaker.owner != nil && speaker.owner == followed?.id)

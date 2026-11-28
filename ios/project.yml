@@ -61,6 +61,9 @@ targets:
         NSBonjourServices: ['_melody._tcp', '_melody-export._tcp']
         UIBackgroundModes: [audio]
         NSSupportsLiveActivities: true
+        # No encryption beyond Apple's own (HTTPS, Keychain, CryptoKit hashes):
+        # App Store Connect then asks no export-compliance question per build.
+        ITSAppUsesNonExemptEncryption: false
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: true
           UISceneConfigurations:

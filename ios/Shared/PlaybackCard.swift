@@ -72,3 +72,87 @@ struct PlaybackButtonIntent: AudioPlaybackIntent {
     return .result()
   }
 }
+
+/// What the Home Screen widget shows beside the music: whose playback it
+/// controls -- the server's, or this iPhone's own -- and where the server
+/// plays. Kept apart from the Live Activity's state, which has 4 KiB.
+struct WidgetControls: Codable, Equatable {
+  struct Output: Codable, Equatable, Identifiable {
+    var id: String
+    var name: String
+    var selected: Bool
+    var online: Bool
+  }
+  var onThisIPhone: Bool
+  /// The server switched to, or offered: the one browsed last.
+  var serverName: String
+  var hasServer: Bool
+  /// The server the outputs are of, and whose playback the widget showed:
+  /// an output is chosen only while both are still so.
+  var outputEngine: String
+  var playbackEngine: String
+  var outputs: [Output]
+
+  static let empty = Self(onThisIPhone: false, serverName: "", hasServer: false,
+    outputEngine: "", playbackEngine: "", outputs: [])
+  var selectedOutput: Output? { outputs.first(where: \.selected) }
+}
+
+extension WidgetFiles {
+  static let controlsFile = "controls.json"
+  static func readControls() -> WidgetControls {
+    guard let folder, let data = try? Data(contentsOf: folder.appendingPathComponent(controlsFile)),
+      let controls = try? JSONDecoder().decode(WidgetControls.self, from: data)
+    else { return .empty }
+    return controls
+  }
+}
+
+enum PlaybackSource: String, AppEnum {
+  case server, iphone
+  static var typeDisplayRepresentation = TypeDisplayRepresentation(name: "Playback source")
+  static var caseDisplayRepresentations: [Self: DisplayRepresentation] = [
+    .server: "Server", .iphone: "On this iPhone",
+  ]
+}
+
+/// The widget's Server | iPhone switch: which playback Melody controls, as
+/// the toggle at the top of the app chooses it. Run in the app.
+struct SwitchSourceIntent: AudioPlaybackIntent {
+  static var title: LocalizedStringResource = "Switch Melody's playback"
+  static var isDiscoverable = false
+  @Parameter(title: "Source") var source: PlaybackSource
+  init() {}
+  init(_ source: PlaybackSource) { self.source = source }
+  @MainActor func perform() async throws -> some IntentResult {
+    #if MELODY_APP
+    AppModel.shared.start()
+    AppModel.shared.switchSource(to: source)
+    #endif
+    return .result()
+  }
+}
+
+/// An output chosen in the widget: the server plays there. Checked first:
+/// the server and playback the widget showed must still be the current
+/// ones, as for the Watch's picker. Run in the app.
+struct ChooseOutputIntent: AudioPlaybackIntent {
+  static var title: LocalizedStringResource = "Choose where Melody plays"
+  static var isDiscoverable = false
+  @Parameter(title: "Output") var output: String
+  @Parameter(title: "Server") var outputEngine: String
+  @Parameter(title: "Playback") var playbackEngine: String
+  init() {}
+  init(_ output: String, outputEngine: String, playbackEngine: String) {
+    self.output = output
+    self.outputEngine = outputEngine
+    self.playbackEngine = playbackEngine
+  }
+  @MainActor func perform() async throws -> some IntentResult {
+    #if MELODY_APP
+    try await AppModel.shared.selectWatchOutput(output, outputEngine: outputEngine,
+      playbackEngine: playbackEngine)
+    #endif
+    return .result()
+  }
+}

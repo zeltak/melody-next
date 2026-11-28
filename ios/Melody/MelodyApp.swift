@@ -19,6 +19,8 @@ import SwiftUI
         .onOpenURL { url in
           guard url.scheme == "melody" else { return }
           if url.host == "player" { model.showPlayer = true }
+          // The widget's output row: Where it plays.
+          if url.host == "outputs" { model.showOutputs = true }
           if url.host == "search" { model.openSearch() }
         }
         .onChange(of: phase) { _, phase in if phase == .active { model.foreground() } }

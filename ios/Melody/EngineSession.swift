@@ -23,7 +23,10 @@ struct EngineProfile: Codable, Identifiable, Equatable {
   var track: JSON = [:]
   var queue: [JSON] = []
   var requests: [JSON] = []
-  var outputs: [JSON] = []
+  // A change is told: the widget and the Watch list them.
+  var outputs: [JSON] = [] {
+    didSet { if outputs != oldValue { changed?() } }
+  }
   var lists: [JSON] = []
   var coverData: Data?
   var problem: String?
