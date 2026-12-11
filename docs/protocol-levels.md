@@ -10,6 +10,13 @@ client keeps a path for what an older engine lacked.
 
 ## Protocol 1
 
+### Level 44 (2026-12-11)
+
+- `session.ping {}` answers `{}` on an authenticated connection, ahead of
+  the regular request queue. TCP clients ask after 15 seconds without a
+  message and end the connection if nothing arrives in the next 10 seconds.
+  The usual reconnect path then fetches current playback and library state.
+
 ### Level 43 (2026-12-11)
 
 Library artist avatars: instant local/cached lookup, live change events, and batch fetching.
