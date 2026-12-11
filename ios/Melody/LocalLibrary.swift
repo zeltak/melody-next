@@ -216,10 +216,31 @@ struct LocalPlaylists: View {
   }
 }
 
+/// The engine stores ratings in half-star steps on a 0–10 scale.
+struct TrackRatingStars: View {
+  let rating: Int
+
+  var body: some View {
+    let value = min(10, max(0, rating))
+    HStack(spacing: 4) {
+      ForEach(0..<5) { index in
+        let remaining = value - index * 2
+        Image(systemName: remaining >= 2 ? "star.fill" : remaining == 1 ? "star.leadinghalf.filled" : "star")
+          .foregroundStyle(remaining > 0 ? Color.yellow : Color.secondary)
+      }
+    }
+    .font(.subheadline)
+    .accessibilityElement(children: .ignore)
+    .accessibilityLabel(value == 0 ? Text("Unrated") : Text("\(Double(value) / 2, specifier: "%.1f") out of 5 stars"))
+    .accessibilityIdentifier("now-playing-track-rating")
+  }
+}
+
 /// Rating a downloaded track: here at once, on its engine at the next sync.
 struct LocalRatingMenu: View {
   @Environment(AppModel.self) private var model
   let item: LocalItem
+  var showsStars = false
   var body: some View {
     let current = Int(model.track(item)?.item.raw["rating"].intValue ?? 0)
     Menu {
@@ -235,7 +256,11 @@ struct LocalRatingMenu: View {
         }
       }
     } label: {
-      Label(current == 0 ? "Rate" : "\(Double(current) / 2, specifier: "%.1f") stars", systemImage: current == 0 ? "star" : "star.fill")
+      if showsStars {
+        TrackRatingStars(rating: current)
+      } else {
+        Label(current == 0 ? "Rate" : "\(Double(current) / 2, specifier: "%.1f") stars", systemImage: current == 0 ? "star" : "star.fill")
+      }
     }
   }
 }

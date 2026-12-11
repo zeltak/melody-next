@@ -1,4 +1,5 @@
 import AVKit
+import Intents
 import MelodyCore
 // SPDX-License-Identifier: GPL-3.0-only
 import SwiftUI
@@ -273,121 +274,157 @@ struct PlayerView: View {
   @State private var target: Double = 0
   var body: some View {
     @Bindable var model = model
-    ScrollView {
-      VStack(spacing: 25) {
-        HStack {
+    GeometryReader { geometry in
+      let session = model.local ? nil : model.followed
+      // Leave room for the controls and pinned output bar before sizing the cover.
+      let artworkSize = min(geometry.size.width - 40, max(96, geometry.size.height - 385))
+      ScrollView {
+        VStack(spacing: 10) {
+          HStack {
+            VStack(alignment: .leading, spacing: 3) {
+              Text("NOW PLAYING").font(.caption.weight(.semibold)).tracking(2)
+              Text(model.local ? "On this iPhone" : model.followed?.displayName ?? "Melody").font(
+                .caption
+              ).foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button(showLyrics ? "Hide lyrics" : "Lyrics", systemImage: "quote.bubble") {
+              showLyrics.toggle()
+            }.buttonStyle(.bordered).accessibilityIdentifier("lyrics-toggle")
+            Button("Close", systemImage: "chevron.down") { dismiss() }.labelStyle(.iconOnly)
+          }.padding(.top, 8)
+          Group {
+            if let image = model.cover {
+              Image(uiImage: image).resizable().scaledToFit()
+            } else {
+              RoundedRectangle(cornerRadius: 20).fill(.quaternary).overlay {
+                Image(systemName: "opticaldisc").font(.system(size: 90)).foregroundStyle(.tertiary)
+              }
+            }
+          }.overlay {
+            if showLyrics { LyricsOverlay().accessibilityIdentifier("lyrics-overlay") }
+          }.frame(width: artworkSize, height: artworkSize).clipShape(RoundedRectangle(cornerRadius: 20)).shadow(
+            color: .black.opacity(0.16), radius: 12, y: 6)
           VStack(alignment: .leading, spacing: 3) {
-            Text("NOW PLAYING").font(.caption.weight(.semibold)).tracking(2)
-            Text(model.local ? "On this iPhone" : model.followed?.displayName ?? "Melody").font(
-              .caption
-            ).foregroundStyle(.secondary)
-          }
-          Spacer()
-          Button(showLyrics ? "Hide lyrics" : "Lyrics", systemImage: "quote.bubble") {
-            showLyrics.toggle()
-          }.buttonStyle(.bordered).accessibilityIdentifier("lyrics-toggle")
-          Button("Close", systemImage: "chevron.down") { dismiss() }.labelStyle(.iconOnly)
-        }.padding(.top, 20)
-        Group {
-          if let image = model.cover {
-            Image(uiImage: image).resizable().scaledToFit()
-          } else {
-            RoundedRectangle(cornerRadius: 20).fill(.quaternary).overlay {
-              Image(systemName: "opticaldisc").font(.system(size: 90)).foregroundStyle(.tertiary)
+            Text(model.title).font(.title2.bold()).lineLimit(2).textSelection(.enabled)
+            Text(model.artist).font(.subheadline).lineLimit(1).foregroundStyle(.secondary)
+          }.frame(maxWidth: .infinity, alignment: .leading)
+          TimelineView(.periodic(from: .now, by: 0.5)) { _ in
+            VStack(spacing: 6) {
+              Slider(
+                value: Binding(
+                  get: { seeking ? target : min(model.position, max(1, model.duration)) },
+                  set: { target = $0 }), in: 0...max(1, model.duration),
+                onEditingChanged: { editing in
+                  seeking = editing
+                  if !editing { model.seek(target) }
+                }
+              ).accessibilityLabel("Playback position")
+              HStack {
+                Text(time(seeking ? target : model.position))
+                Spacer()
+                Text("−" + time(max(0, model.duration - (seeking ? target : model.position))))
+              }.font(.caption.monospacedDigit()).foregroundStyle(.secondary)
             }
           }
-        }.overlay {
-          if showLyrics { LyricsOverlay().accessibilityIdentifier("lyrics-overlay") }
-        }.aspectRatio(1, contentMode: .fit).clipShape(RoundedRectangle(cornerRadius: 20)).shadow(
-          color: .black.opacity(0.16), radius: 20, y: 12)
-        VStack(alignment: .leading, spacing: 8) {
-          Text(model.title).font(.title2.bold()).textSelection(.enabled)
-          Text(model.artist).font(.title3).foregroundStyle(.secondary)
-        }.frame(maxWidth: .infinity, alignment: .leading)
-        TimelineView(.periodic(from: .now, by: 0.5)) { _ in
-          VStack(spacing: 6) {
-            Slider(
-              value: Binding(
-                get: { seeking ? target : min(model.position, max(1, model.duration)) },
-                set: { target = $0 }), in: 0...max(1, model.duration),
-              onEditingChanged: { editing in
-                seeking = editing
-                if !editing { model.seek(target) }
+          HStack(spacing: 0) {
+            Group {
+              if let session {
+                Menu {
+                  ForEach(["off", "track", "album", "automatic"], id: \.self) { mode in
+                    Button("ReplayGain: " + mode.capitalized) { session.replayGain(mode) }
+                  }
+                } label: {
+                  Text("RG").font(.caption.bold()).frame(minWidth: 44, minHeight: 44)
+                }.accessibilityLabel("ReplayGain")
+              } else {
+                Color.clear.frame(height: 1).accessibilityHidden(true)
               }
-            ).accessibilityLabel("Playback position")
+            }.frame(maxWidth: .infinity)
+            HStack(spacing: 12) {
+              Button("Previous", systemImage: "backward.end.fill") { model.previous() }
+              Button(
+                model.playing ? "Pause" : "Play",
+                systemImage: model.playing ? "pause.fill" : "play.fill"
+              ) { model.toggle() }.font(.system(size: 39))
+              Button("Next", systemImage: "forward.end.fill") { model.next() }
+            }.labelStyle(.iconOnly).font(.title).buttonStyle(.plain)
+            Color.clear.frame(height: 1).frame(maxWidth: .infinity).accessibilityHidden(true)
+          }
+          HStack(spacing: 0) {
+            Group {
+              if let session {
+                Button("Shuffle", systemImage: "shuffle") {
+                  session.perform(
+                    "playback.set_modes", ["random": .bool(!session.state["modes"]["random"].boolValue)]
+                  )
+                }.tint(session.state["modes"]["random"].boolValue ? .accentColor : .secondary)
+              }
+            }.frame(maxWidth: .infinity)
+            if model.local, model.offline, model.localQueue.indices.contains(model.localPosition) {
+              LocalRatingMenu(item: model.localQueue[model.localPosition], showsStars: true)
+                .buttonStyle(.plain)
+            } else if !model.local, let track = model.followed?.track, !track["path"].isNull {
+              TrackRatingStars(rating: Int(track["rating"].intValue))
+            }
+            Group {
+              if let session {
+                Button(
+                  "Repeat",
+                  systemImage: session.state["modes"]["single"].intValue > 0 ? "repeat.1" : "repeat"
+                ) {
+                  session.perform(
+                    "playback.set_modes", ["repeat": .bool(!session.state["modes"]["repeat"].boolValue)]
+                  )
+                }.tint(session.state["modes"]["repeat"].boolValue ? .accentColor : .secondary)
+              }
+            }.frame(maxWidth: .infinity)
+          }.labelStyle(.iconOnly).font(.title3)
+          if let session {
             HStack {
-              Text(time(seeking ? target : model.position))
-              Spacer()
-              Text("−" + time(max(0, model.duration - (seeking ? target : model.position))))
-            }.font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+              Image(systemName: "speaker.fill")
+              Slider(
+                value: Binding(
+                  get: { session.state["volume_percent"].doubleValue },
+                  set: { session.perform("playback.set_volume", ["percent": .int(Int($0))]) }),
+                in: 0...100, step: 1
+              ).accessibilityLabel("Output volume")
+              Image(systemName: "speaker.wave.3.fill")
+            }.foregroundStyle(.secondary)
+          }
+        }.padding(.horizontal, 20)
+      }
+      .safeAreaInset(edge: .bottom, spacing: 0) {
+        HStack(spacing: 8) {
+          AirPlayPicker().frame(width: 44, height: 44)
+          if let session {
+            Button {
+              model.showOutputs = true
+            } label: {
+              Label(
+                session.outputs.first(where: { $0["selected"].boolValue })?["name"].stringValue
+                  ?? "Choose output", systemImage: "hifispeaker"
+              ).lineLimit(1)
+            }
+            .buttonStyle(.bordered)
+            .frame(maxWidth: .infinity)
+            .accessibilityIdentifier("now-playing-output")
+            Color.clear.frame(width: 44, height: 1).accessibilityHidden(true)
+          } else {
+            Text("AirPlay & Bluetooth").font(.caption).foregroundStyle(.secondary)
+            Spacer()
           }
         }
-        HStack(spacing: 42) {
-          Button("Previous", systemImage: "backward.end.fill") { model.previous() }
-          Button(
-            model.playing ? "Pause" : "Play",
-            systemImage: model.playing ? "pause.fill" : "play.fill"
-          ) { model.toggle() }.font(.system(size: 48))
-          Button("Next", systemImage: "forward.end.fill") { model.next() }
-        }.labelStyle(.iconOnly).font(.title).buttonStyle(.plain).padding(.vertical, 5)
-        if model.local, model.offline, model.localQueue.indices.contains(model.localPosition) {
-          LocalRatingMenu(item: model.localQueue[model.localPosition]).buttonStyle(.bordered)
-        }
-        if !model.local, let session = model.followed {
-          HStack {
-            Button("Shuffle", systemImage: "shuffle") {
-              session.perform(
-                "playback.set_modes", ["random": .bool(!session.state["modes"]["random"].boolValue)]
-              )
-            }.tint(session.state["modes"]["random"].boolValue ? .accentColor : .secondary)
-            Spacer()
-            Menu {
-              ForEach(["off", "track", "album", "automatic"], id: \.self) { mode in
-                Button("ReplayGain: " + mode.capitalized) { setGain(mode, session: session) }
-              }
-            } label: {
-              Text("RG").font(.caption.bold())
-            }
-            Spacer()
-            Button(
-              "Repeat",
-              systemImage: session.state["modes"]["single"].intValue > 0 ? "repeat.1" : "repeat"
-            ) {
-              session.perform(
-                "playback.set_modes", ["repeat": .bool(!session.state["modes"]["repeat"].boolValue)]
-              )
-            }.tint(session.state["modes"]["repeat"].boolValue ? .accentColor : .secondary)
-          }.font(.title3)
-          HStack {
-            Image(systemName: "speaker.fill")
-            Slider(
-              value: Binding(
-                get: { session.state["volume_percent"].doubleValue },
-                set: { session.perform("playback.set_volume", ["percent": .int(Int($0))]) }),
-              in: 0...100, step: 1
-            ).accessibilityLabel("Output volume")
-            Image(systemName: "speaker.wave.3.fill")
-          }.foregroundStyle(.secondary)
-          Button {
-            model.showOutputs = true
-          } label: {
-            Label(
-              session.outputs.first(where: { $0["selected"].boolValue })?["name"].stringValue
-                ?? "Choose output", systemImage: "hifispeaker")
-          }.buttonStyle(.bordered).frame(maxWidth: .infinity)
-        }
-        HStack {
-          AirPlayPicker().frame(width: 40, height: 40)
-          Text("AirPlay & Bluetooth").font(.caption).foregroundStyle(.secondary)
-          Spacer()
-        }
-      }.padding(.horizontal, 28).padding(.bottom, 30)
+        .padding(.horizontal, 20)
+        .padding(.vertical, 4)
+        .background(.bar)
+      }
     }.modifier(MelodyBackground()).sheet(isPresented: $model.showOutputs) {
       OutputsView().presentationDetents([.medium, .large])
     }
   }
-  private func setGain(_ mode: String, session: EngineSession) { session.replayGain(mode) }
 }
+
 struct AirPlayPicker: UIViewRepresentable {
   func makeUIView(context: Context) -> AVRoutePickerView {
     let view = AVRoutePickerView()
@@ -526,6 +563,15 @@ struct SettingsView: View {
           Text("To install the companion, open the Watch app on your iPhone and find Melody under Available Apps.")
             .font(.footnote).foregroundStyle(.secondary)
         }
+        #if MELODY_CARPLAY
+          Section("CarPlay") {
+            Button("Allow Siri Playback") {
+              INPreferences.requestSiriAuthorization { _ in }
+            }
+            Text("Ask Siri to play a downloaded playlist, album, artist or track in Melody.")
+              .font(.footnote).foregroundStyle(.secondary)
+          }
+        #endif
         LibraryExportSection()
         Section("Offline albums") {
           Toggle(

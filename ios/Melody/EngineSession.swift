@@ -129,7 +129,7 @@ struct EngineProfile: Codable, Identifiable, Equatable {
     switch message["event"].stringValue {
     case "playback.changed": adopt(message["data"])
     case "outputs.changed": try? await refreshOutputs()
-    case "catalogue.changed", "ratings.changed":
+    case "catalogue.changed", "catalogue.rating_changed", "ratings.changed":
       catalogueRevision += 1
       trackKey = ""
       adopt(state)

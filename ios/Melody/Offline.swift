@@ -4,23 +4,26 @@ import Foundation
 import MelodyCore
 import Observation
 
-struct KeptTrack: Codable, Identifiable {
+struct KeptTrack: Codable, Identifiable, Sendable {
   var item: CatalogueEntry
   var file: String
   var ready = false
   var id: String { item.id }
 }
 /// A downloaded track by where it is kept: its album and place in it.
-struct LocalItem: Codable, Hashable {
+struct LocalItem: Codable, Hashable, Sendable {
   var album: String
   var index: Int
 }
-struct KeptAlbum: Codable, Identifiable {
+struct KeptAlbum: Codable, Identifiable, Sendable {
   var id: String
   var engineID: String
   var album: CatalogueEntry
   var tracks: [KeptTrack]
   var bitrate: Int
+  var readyTracks: [LocalItem] {
+    tracks.indices.filter { tracks[$0].ready }.map { LocalItem(album: id, index: $0) }
+  }
   var complete: Bool { !tracks.isEmpty && tracks.allSatisfy(\.ready) }
 }
 func digest(_ value: String) -> String {
@@ -90,7 +93,15 @@ actor DownloadDisk {
   }
   let disk = DownloadDisk()
   private var task: Task<Void, Never>?
-  init() { Task { albums = await disk.load() } }
+  private var initialLoad: Task<Void, Never>?
+  init() {
+    initialLoad = Task { [weak self] in
+      guard let self else { return }
+      self.albums = await self.disk.load()
+      self.initialLoad = nil
+    }
+  }
+  func waitUntilLoaded() async { await initialLoad?.value }
   func cancel() { task?.cancel() }
   func download(_ album: CatalogueEntry, from session: EngineSession, metered: Bool) {
     guard downloading == nil else {

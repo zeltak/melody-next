@@ -73,7 +73,9 @@ The compact player has full-height artwork at the left edge, centered title and
 artist above larger centered transport controls, and output selection at the
 far right. Album covers fill the artwork area with a proportional crop.
 
-Open the full player and tap **Lyrics** to overlay engine-read embedded lyrics
+The full player shows track ratings in half-star steps beneath the transport.
+**RG** sits to the left of Previous, and the output selector stays at the bottom
+beside AirPlay. Tap **Lyrics** to overlay engine-read embedded lyrics
 or a sidecar over the cover. Timed lines highlight as playback progresses. No
 lyrics are fetched from the internet. Offline downloads do not yet include
 lyrics. Tap **Hide lyrics** to return to the cover.
@@ -193,37 +195,27 @@ Converted files carry their cover in the Opus metadata header, often
 several hundred kilobytes: the decoder accepts a header up to 16 MB while
 keeping audio packets to 64 KB (`testOpusWithACoverSizedMetadataHeaderDecodes`).
 
-## CarPlay (prepared; entitlement pending)
+## CarPlay
 
-The first CarPlay interface lists downloaded albums and their tracks, and opens
-Apple's standard Now Playing screen. Unfinished tracks are disabled; long lists
-page within CarPlay limits. It shares the iPhone player, artwork and transport
-commands. Connecting CarPlay itself does not start music or switch an engine's
-speakers. Download music before leaving home; online library browsing and Siri
-library intents are not included in this increment.
+Browse **Playlists**, **Artists**, **Albums** and **Tracks** from Melody's
+iPhone downloads. Open Playlists in Melody on the phone while connected to
+the engine once to cache its dynamic playlist rules. In the car, the rules
+run against downloaded tracks. Apple provides the Now Playing screen and
+transport controls.
 
-**Before account approval:** start an offline album in Melody on the iPhone,
-connect CarPlay, and try the car's system Now Playing screen. The existing phone
-audio / MediaPlayer integration supplies artwork and transport for this screen.
-There will be no separate Melody browser icon with a Personal Team profile.
-This route still needs testing in the user's vehicle.
+On a CarPlay-enabled build, open **Melody → Settings → CarPlay → Allow Siri
+Playback** before driving. Press the steering-wheel Siri button and ask
+**“Play R three four five in Melody.”** You can also ask for a downloaded album,
+artist or track in Melody. Siri chooses the app when the request omits its name.
 
-**Full CarPlay:** an active paid account also needs a separate approved
-[CarPlay audio entitlement request](https://developer.apple.com/contact/carplay).
-After approval, enable `com.apple.developer.carplay-audio` on
-`org.zeltak.melody.ios` and provision a matching profile as described in
-[Apple's instructions](https://developer.apple.com/documentation/carplay/requesting-carplay-entitlements).
-Use the **Melody CarPlay** scheme / **CarPlay** configuration and select that
-team/profile in Xcode. This configuration needs only the CarPlay entitlement;
-it excludes App Groups and the Home Screen widget, so their provisioning is
-independent. Personal builds remain installable using the existing install script.
-
-The CarPlay configuration is compiled and its app logic can be tested locally;
-that does not qualify the car display. Apple's simulator also requires the app's
-CarPlay entitlement. Test it in the simulator's CarPlay display and then in a
-real wired/wireless vehicle, including locked-phone access, interruptions and
-steering-wheel transport. Those checks remain open; see
-[ADR-0288](../docs/adr/0288-ios-carplay.md).
+To install the full CarPlay build, request [CarPlay Audio approval from Apple](https://developer.apple.com/contact/carplay).
+After approval, enable CarPlay Audio and Siri for `org.zeltak.melody.ios` and
+use an updated provisioning profile with the **Melody CarPlay** scheme.
+The scheme archives in the optimized **CarPlay Release** configuration and
+retains the App Group used by the iPhone widget.
+Regular builds can supply system Now Playing from iPhone playback.
+See [Apple's entitlement instructions](https://developer.apple.com/documentation/carplay/requesting-carplay-entitlements)
+and [ADR-0288](../docs/adr/0288-ios-carplay.md) for validation status.
 
 ## Apple Watch companion (Ultra 3; watchOS 10+)
 

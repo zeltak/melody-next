@@ -96,11 +96,14 @@ struct PlaylistQuery: EntityStringQuery {
     let exact = kept.filter { Self.lookupKey($0.name) == wanted }
     return exact.isEmpty ? kept.filter { Self.lookupKey($0.name).contains(wanted) } : exact
   }
-  private static func lookupKey(_ text: String) -> String {
+  static func lookupKey(_ text: String) -> String {
     let parts = text.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
     let digits = ["zero": "0", "one": "1", "two": "2", "three": "3", "four": "4",
                   "five": "5", "six": "6", "seven": "7", "eight": "8", "nine": "9"]
-    if parts.first == "r" { return "r" + parts.dropFirst().map { digits[$0] ?? $0 }.joined() }
+    if let first = parts.first, first == "r" || first == "are",
+      parts.count > 1, parts.dropFirst().allSatisfy({ digits[$0] != nil || $0.allSatisfy(\.isNumber) }) {
+      return "r" + parts.dropFirst().map { digits[$0] ?? $0 }.joined()
+    }
     return parts.joined()
   }
   func suggestedEntities() async throws -> [PlaylistEntity] { PlaylistEntity.kept }
@@ -173,6 +176,7 @@ struct SwitchLibraryIntent: AppIntent {
     case .downloads:
       model.choose(engine: AppModel.thisIPhone)
     case .engine:
+      guard !model.usingCarPlay else { throw MelodyError("CarPlay plays downloaded music.") }
       guard let engine = model.sessions.first(where: { $0.id == model.lastEngineID }) ?? model.sessions.first else {
         throw MelodyError("Add your Melody engine in the app first.")
       }

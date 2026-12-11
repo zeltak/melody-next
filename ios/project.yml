@@ -9,6 +9,7 @@ configs:
   Release: release
   Personal: debug
   CarPlay: debug
+  CarPlay Release: release
 packages:
   MelodyKit:
     path: .
@@ -48,7 +49,10 @@ targets:
           SWIFT_ACTIVE_COMPILATION_CONDITIONS: '$(inherited) MELODY_APP NO_APP_GROUP'
         CarPlay:
           CODE_SIGN_ENTITLEMENTS: Melody/CarPlay.entitlements
-          SWIFT_ACTIVE_COMPILATION_CONDITIONS: '$(inherited) MELODY_APP NO_APP_GROUP'
+          SWIFT_ACTIVE_COMPILATION_CONDITIONS: '$(inherited) MELODY_APP MELODY_CARPLAY'
+        CarPlay Release:
+          CODE_SIGN_ENTITLEMENTS: Melody/CarPlay.entitlements
+          SWIFT_ACTIVE_COMPILATION_CONDITIONS: '$(inherited) MELODY_APP MELODY_CARPLAY'
     info:
       path: Melody/Info.plist
       properties:
@@ -60,6 +64,9 @@ targets:
         NSLocalNetworkUsageDescription: Melody connects to your music engines and discovers speakers on your local network.
         NSBonjourServices: ['_melody._tcp', '_melody-export._tcp']
         UIBackgroundModes: [audio]
+        INIntentsSupported: [INPlayMediaIntent]
+        INSupportedMediaCategories: [INMediaCategoryMusic]
+        NSSiriUsageDescription: Siri uses playlist and music names to play your Melody downloads.
         NSSupportsLiveActivities: true
         # No encryption beyond Apple's own (HTTPS, Keychain, CryptoKit hashes):
         # App Store Connect then asks no export-compliance question per build.
@@ -99,7 +106,9 @@ targets:
         Personal:
           SWIFT_ACTIVE_COMPILATION_CONDITIONS: '$(inherited) NO_APP_GROUP'
         CarPlay:
-          SWIFT_ACTIVE_COMPILATION_CONDITIONS: '$(inherited) NO_APP_GROUP'
+          CODE_SIGN_ENTITLEMENTS: Melody/Widgets.entitlements
+        CarPlay Release:
+          CODE_SIGN_ENTITLEMENTS: Melody/Widgets.entitlements
     info:
       path: MelodyWidgets/Info.plist
       properties:
@@ -141,7 +150,7 @@ schemes:
     run:
       config: CarPlay
     archive:
-      config: CarPlay
+      config: CarPlay Release
     profile:
       config: CarPlay
     test:

@@ -343,17 +343,17 @@ import Observation
     return report
   }
   func playOffline(_ url: URL) async throws {
-    claim("offline")
     let state = seat("offline")
     state.loadVersion += 1
     let version = state.loadVersion
     let playable = try await files.playable(url)
     try Task.checkCancellation()
-    guard owner == "offline", state.loadVersion == version else { return }
+    guard state.loadVersion == version else { throw CancellationError() }
+    try activate()
+    claim("offline")
     player.removeAllItems()
     player.insert(AVPlayerItem(url: playable), after: nil)
     player.volume = offlineVolume
-    try activate()
     player.play()
   }
 }

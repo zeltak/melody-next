@@ -4,6 +4,7 @@ import MelodyCore
 import SwiftUI
 
 @main struct MelodyApp: App {
+  @UIApplicationDelegateAdaptor(MelodyAppDelegate.self) private var appDelegate
   @State private var model = AppModel.shared
   @Environment(\.scenePhase) private var phase
   init() {

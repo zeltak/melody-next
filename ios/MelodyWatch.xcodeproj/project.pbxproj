@@ -16,6 +16,7 @@
 		204267563FAFD16EB1B8866E /* Profiles.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4B622DE89C9E657926361F89 /* Profiles.swift */; };
 		24539F9A78DF07540F89EE40 /* LibraryExport.swift in Sources */ = {isa = PBXBuildFile; fileRef = D8CDDC8CB6363AB3103F782B /* LibraryExport.swift */; };
 		273CB6959F5AFCB1315A8A43 /* LocalLibrary.swift in Sources */ = {isa = PBXBuildFile; fileRef = D07734B87C246743695418C2 /* LocalLibrary.swift */; };
+		36F64FA4961E890EB2F3C449 /* SiriMedia.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0F4BF339745E7064191B241F /* SiriMedia.swift */; };
 		3BA6D166B934DDBE3B249661 /* PlaybackTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C9DA87A56C3B9D9D61A8D5F4 /* PlaybackTests.swift */; };
 		3BD6A907597960238D1DA589 /* Screens.swift in Sources */ = {isa = PBXBuildFile; fileRef = ADD48173C0FFE5D6E21DB1D2 /* Screens.swift */; };
 		3FEF262E68D726F6FB956F37 /* MelodyWatchComplications.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 9E93A30A3F70A21B37E066C6 /* MelodyWatchComplications.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
@@ -125,6 +126,7 @@
 		0429B40E5B0605244200847F /* AppModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppModel.swift; sourceTree = "<group>"; };
 		056EAA281E66B69738DE1856 /* ios */ = {isa = PBXFileReference; lastKnownFileType = folder; name = ios; path = .; sourceTree = SOURCE_ROOT; };
 		064D9126EFD90C688F3645A1 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		0F4BF339745E7064191B241F /* SiriMedia.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SiriMedia.swift; sourceTree = "<group>"; };
 		265BFDDF680EB7A0FA450D90 /* LyricsOverlay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LyricsOverlay.swift; sourceTree = "<group>"; };
 		2D99E6B6FDD0FC633224AEAE /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		33C1083CCD53E99981AAC68A /* EngineSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EngineSession.swift; sourceTree = "<group>"; };
@@ -239,6 +241,7 @@
 				EACCAA7594025A894CF59B85 /* PrivacyInfo.xcprivacy */,
 				4B622DE89C9E657926361F89 /* Profiles.swift */,
 				ADD48173C0FFE5D6E21DB1D2 /* Screens.swift */,
+				0F4BF339745E7064191B241F /* SiriMedia.swift */,
 				A969D1B8353C1BDA5F85B6BA /* Theme.swift */,
 				47C8BDEA980C97842F01D8CC /* WatchPhoneBridge.swift */,
 				4020ECAC8A65C50B943113B1 /* Widgets.entitlements */,
@@ -573,6 +576,7 @@
 				A3EC37092F673197E7358922 /* PlaybackSurfaces.swift in Sources */,
 				204267563FAFD16EB1B8866E /* Profiles.swift in Sources */,
 				3BD6A907597960238D1DA589 /* Screens.swift in Sources */,
+				36F64FA4961E890EB2F3C449 /* SiriMedia.swift in Sources */,
 				047976D06861262A7ECBBA36 /* Theme.swift in Sources */,
 				95AB1E25C782E43A173E13FD /* WatchPhoneBridge.swift in Sources */,
 				F8E37679DD7E66F4053C5345 /* WatchProtocol.swift in Sources */,
@@ -666,6 +670,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = Melody/Widgets.entitlements;
 				CURRENT_PROJECT_VERSION = 14;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = MelodyWidgets/Info.plist;
@@ -678,7 +683,6 @@
 				PRODUCT_BUNDLE_IDENTIFIER = org.zeltak.melody.ios.widgets;
 				SDKROOT = iphoneos;
 				SKIP_INSTALL = YES;
-				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) NO_APP_GROUP";
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};
 			name = CarPlay;
@@ -768,6 +772,26 @@
 				SWIFT_VERSION = 5.0;
 			};
 			name = CarPlay;
+		};
+		2D2427D54F4E335DE5E09387 /* CarPlay Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = Melody/CarPlay.entitlements;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				CURRENT_PROJECT_VERSION = 14;
+				INFOPLIST_FILE = Melody/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = org.zeltak.melody.ios;
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) MELODY_APP MELODY_CARPLAY";
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = "CarPlay Release";
 		};
 		2DBF4E35C64D5E26DCE89C70 /* Debug */ = {
 			isa = XCBuildConfiguration;
@@ -943,6 +967,64 @@
 			};
 			name = Release;
 		};
+		53968ADDC5065E259C6B66B3 /* CarPlay Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				DEVELOPMENT_TEAM = "";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+			};
+			name = "CarPlay Release";
+		};
 		589D22A331E816967F407535 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
@@ -962,6 +1044,23 @@
 				WATCHOS_DEPLOYMENT_TARGET = 10.0;
 			};
 			name = Debug;
+		};
+		5A1C8BA9CEAC09E975C10E2E /* CarPlay Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = org.zeltak.melody.ios.uitests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_TARGET_NAME = Melody;
+			};
+			name = "CarPlay Release";
 		};
 		5BE987FDAE2A691C5B78DB97 /* Personal */ = {
 			isa = XCBuildConfiguration;
@@ -998,10 +1097,31 @@
 				MARKETING_VERSION = 0.1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = org.zeltak.melody.ios;
 				SDKROOT = iphoneos;
-				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) MELODY_APP NO_APP_GROUP";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) MELODY_APP MELODY_CARPLAY";
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};
 			name = CarPlay;
+		};
+		6BE50B6A81FD430BFDBD623C /* CarPlay Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = Melody/Widgets.entitlements;
+				CURRENT_PROJECT_VERSION = 14;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = MelodyWidgets/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = org.zeltak.melody.ios.widgets;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = "CarPlay Release";
 		};
 		8185444DDF67CE9F73487C70 /* Personal */ = {
 			isa = XCBuildConfiguration;
@@ -1107,6 +1227,23 @@
 			};
 			name = Release;
 		};
+		B4886D14A18FB9026D161F80 /* CarPlay Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = org.zeltak.melody.ios.tests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Melody.app/Melody";
+			};
+			name = "CarPlay Release";
+		};
 		B68A5B82D192E11EAB90D765 /* CarPlay */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
@@ -1192,6 +1329,26 @@
 			};
 			name = Personal;
 		};
+		D060595545433CCE36F7066C /* CarPlay Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CURRENT_PROJECT_VERSION = 14;
+				INFOPLIST_FILE = MelodyWatchComplications/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = org.zeltak.melody.ios.watchkitapp.complications;
+				SDKROOT = watchos;
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = 4;
+				WATCHOS_DEPLOYMENT_TARGET = 10.0;
+			};
+			name = "CarPlay Release";
+		};
 		D80BB25C02D4D16BA82916F1 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
@@ -1228,6 +1385,23 @@
 				TEST_TARGET_NAME = Melody;
 			};
 			name = CarPlay;
+		};
+		E3D0B10516F9FFD0799B71A3 /* CarPlay Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CURRENT_PROJECT_VERSION = 14;
+				INFOPLIST_FILE = MelodyWatch/Info.plist;
+				INFOPLIST_KEY_WKSupportsLiveActivityLaunchAttributeTypes = PlaybackCard;
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = org.zeltak.melody.ios.watchkitapp;
+				SDKROOT = watchos;
+				SKIP_INSTALL = YES;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited)";
+				TARGETED_DEVICE_FAMILY = 4;
+				WATCHOS_DEPLOYMENT_TARGET = 10.0;
+			};
+			name = "CarPlay Release";
 		};
 		E3F648BB6C13606D255EF94B /* Release */ = {
 			isa = XCBuildConfiguration;
@@ -1352,6 +1526,7 @@
 			isa = XCConfigurationList;
 			buildConfigurations = (
 				FA3AE1923F412CD079AD62EA /* CarPlay */,
+				D060595545433CCE36F7066C /* CarPlay Release */,
 				589D22A331E816967F407535 /* Debug */,
 				5BE987FDAE2A691C5B78DB97 /* Personal */,
 				D80BB25C02D4D16BA82916F1 /* Release */,
@@ -1363,6 +1538,7 @@
 			isa = XCConfigurationList;
 			buildConfigurations = (
 				E062286E7F4E6B70FEDE1E51 /* CarPlay */,
+				5A1C8BA9CEAC09E975C10E2E /* CarPlay Release */,
 				490182D5A64B669FD908000C /* Debug */,
 				C77A4505817AB125522FD996 /* Personal */,
 				47A4F6F2168814A435C8B054 /* Release */,
@@ -1374,6 +1550,7 @@
 			isa = XCConfigurationList;
 			buildConfigurations = (
 				B68A5B82D192E11EAB90D765 /* CarPlay */,
+				B4886D14A18FB9026D161F80 /* CarPlay Release */,
 				033ACA899587F3CF4B52446F /* Debug */,
 				C4AFB9AAE4E343D4EA3EAECB /* Personal */,
 				FF6933ACA457494F7119D86A /* Release */,
@@ -1385,6 +1562,7 @@
 			isa = XCConfigurationList;
 			buildConfigurations = (
 				1544958668FD4FDF1B8FE731 /* CarPlay */,
+				6BE50B6A81FD430BFDBD623C /* CarPlay Release */,
 				2DBF4E35C64D5E26DCE89C70 /* Debug */,
 				23E3B5477B791B72AFADD4C2 /* Personal */,
 				E3F648BB6C13606D255EF94B /* Release */,
@@ -1396,6 +1574,7 @@
 			isa = XCConfigurationList;
 			buildConfigurations = (
 				4B61FA3BEEF1934D36B558C0 /* CarPlay */,
+				E3D0B10516F9FFD0799B71A3 /* CarPlay Release */,
 				BD701836CFF8412DB85D990C /* Debug */,
 				C047EC4547D5E6E0C9FE14F4 /* Personal */,
 				51AA93A20BEA77C749E4D425 /* Release */,
@@ -1407,6 +1586,7 @@
 			isa = XCConfigurationList;
 			buildConfigurations = (
 				6AC835C0D33A1BE999149EA9 /* CarPlay */,
+				2D2427D54F4E335DE5E09387 /* CarPlay Release */,
 				4581C414980FCC74CA5712B9 /* Debug */,
 				8185444DDF67CE9F73487C70 /* Personal */,
 				B097F430D78E6A6297E1029C /* Release */,
@@ -1418,6 +1598,7 @@
 			isa = XCConfigurationList;
 			buildConfigurations = (
 				26FB3A5BF9CF73A439C53425 /* CarPlay */,
+				53968ADDC5065E259C6B66B3 /* CarPlay Release */,
 				501B9F290C084679137B59BF /* Debug */,
 				9C617A4EA341E25C1E9E2FFE /* Personal */,
 				F5B19C4438A37F1F72190983 /* Release */,

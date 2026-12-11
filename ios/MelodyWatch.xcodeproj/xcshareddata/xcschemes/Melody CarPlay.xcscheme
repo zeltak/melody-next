@@ -111,7 +111,7 @@
       buildConfiguration = "Debug">
    </AnalyzeAction>
    <ArchiveAction
-      buildConfiguration = "CarPlay"
+      buildConfiguration = "CarPlay Release"
       revealArchiveInOrganizer = "YES">
    </ArchiveAction>
 </Scheme>

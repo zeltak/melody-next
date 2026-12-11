@@ -32,6 +32,10 @@ import WidgetKit
   var showSetup = false
   var showPlayer = false
   var showOutputs = false
+  var carPlayConnected = false
+  var usingCarPlay: Bool {
+    carPlayConnected || AVAudioSession.sharedInstance().currentRoute.outputs.contains { $0.portType == .carAudio }
+  }
   var offlineIndex = 0
   var offlineAlbum: KeptAlbum?
   /// This iPhone's own queue: tracks of any downloaded album -- an album, a
@@ -358,14 +362,20 @@ import WidgetKit
   }
   /// An album from this track on: the queue is the album's downloaded tracks.
   func startOffline(_ album: KeptAlbum, index: Int = 0) async throws {
-    let items = album.tracks.indices.filter { album.tracks[$0].ready }.map { LocalItem(album: album.id, index: $0) }
+    let items = album.readyTracks
     guard let position = items.firstIndex(of: LocalItem(album: album.id, index: index)) else {
       throw MelodyError("This track has not finished downloading.")
     }
+    try await startLocalQueue(items, name: album.album.title, at: position)
+  }
+  func startLocalQueue(_ items: [LocalItem], name: String, at position: Int = 0) async throws {
+    guard items.indices.contains(position),
+      let album = downloads.albums.first(where: { $0.id == items[position].album })
+    else { throw MelodyError("That music is no longer available in Downloads.") }
+    try await startLocal(album, index: items[position].index)
     localQueue = items
-    localQueueName = album.album.title
+    localQueueName = name
     localPosition = position
-    try await startLocal(album, index: index)
   }
   func playLocal(at position: Int) {
     guard localQueue.indices.contains(position) else { return }
@@ -423,15 +433,27 @@ import WidgetKit
     }
   }
   func playRule(_ rule: DynamicRule) {
-    do {
+    run { _ = try await self.startLocalPlaylist(rule.id) }
+  }
+  func startLocalPlaylist(_ id: String, shuffle: Bool = false) async throws -> String {
+    await downloads.waitUntilLoaded()
+    guard let rule = rules.first(where: { $0.id == id }) else {
+      throw MelodyError("That playlist is not saved on this iPhone.")
+    }
+    let items = localItems
+    let picked = try await Task.detached {
       var random = SystemRandomNumberGenerator()
-      let picked = try LocalSelection.choose(rule, from: localItems, facts: { $0.1 }, random: &random)
-      guard !picked.isEmpty else {
-        problem = "No track on this iPhone matches \(rule.name)."
-        return
-      }
-      playLocal(picked.map(\.0), name: rule.name)
-    } catch { problem = error.localizedDescription }
+      var selected = try LocalSelection.choose(rule, from: items, facts: { $0.1 }, random: &random)
+      if shuffle { selected.shuffle(using: &random) }
+      return selected.map(\.0)
+    }.value
+    try Task.checkCancellation()
+    guard !picked.isEmpty else {
+      throw MelodyError("No track on this iPhone matches \(rule.name).")
+    }
+    try await startLocalQueue(picked, name: rule.name)
+    SiriMediaHandler.donatePlaylist(rule.id, name: rule.name)
+    return rule.name
   }
   /// The engine's rules, kept for when the phone is away from it.
   func refreshRules() async {
@@ -605,8 +627,8 @@ import WidgetKit
   }
   func intentToggle() async throws {
     start()
-    if !browsingLocal { followedID = try await connectedEngine().id }
-    _ = try await intentControl(playing ? .pause : .play)
+    if !browsingLocal, !usingCarPlay { followedID = try await connectedEngine().id }
+    _ = try await intentControl((!usingCarPlay || browsingLocal) && playing ? .pause : .play)
   }
   /// Await loading so Shortcuts receives missing-file and decode failures.
   private func intentLocalTrack(at position: Int) async throws {
@@ -620,8 +642,14 @@ import WidgetKit
   }
   /// Play, pause, next or previous, wherever the mode at the top says: this
   /// iPhone's own playback On this iPhone, the engine's otherwise.
-  func intentControl(_ action: PlaybackAction) async throws -> String {
-    start()
+  func intentControl(_ action: PlaybackAction, downloadsOnly: Bool = false) async throws -> String {
+    if !downloadsOnly { start() }
+    if (downloadsOnly || usingCarPlay), !browsingLocal {
+      guard action == .play, offline || localQueue.indices.contains(localPosition) else {
+        throw MelodyError("Choose downloaded music in Melody on CarPlay.")
+      }
+      choose(engine: Self.thisIPhone)
+    }
     if browsingLocal {
       switch action {
       case .play:
@@ -663,17 +691,8 @@ import WidgetKit
     guard let rule = rules.first(where: { $0.id == id }) else {
       throw MelodyError("That playlist is not known yet; open Melody connected to your engine once.")
     }
-    if browsingLocal {
-      var random = SystemRandomNumberGenerator()
-      var picked = try LocalSelection.choose(rule, from: localItems, facts: { $0.1 }, random: &random)
-      if shuffle { picked.shuffle(using: &random) }
-      guard !picked.isEmpty else { throw MelodyError("No track on this iPhone matches \(rule.name).") }
-      localQueue = picked.map(\.0)
-      localQueueName = rule.name
-      localPosition = 0
-      guard let album = downloads.albums.first(where: { $0.id == picked[0].0.album }) else { return rule.name }
-      try await startLocal(album, index: picked[0].0.index)
-      return rule.name
+    if browsingLocal || usingCarPlay {
+      return try await startLocalPlaylist(id, shuffle: shuffle)
     }
     let session = try await connectedEngine()
     followedID = session.id
@@ -687,6 +706,14 @@ import WidgetKit
     start()
     let words = text.lowercased().split(separator: " ").map(String.init)
     guard !words.isEmpty else { throw MelodyError("Say what to play.") }
+    if usingCarPlay {
+      await downloads.waitUntilLoaded()
+      let library = CarPlayLibrary(albums: downloads.albums)
+      guard let target = library.match(text, in: rules).first else {
+        throw MelodyError("Nothing on this iPhone matches “\(text)”.")
+      }
+      return try await playDownloaded(target)
+    }
     if browsingLocal {
       let ready = downloads.albums.filter { $0.tracks.contains(where: \.ready) }
       func matches(_ fields: [String]) -> Bool {
@@ -701,11 +728,7 @@ import WidgetKit
       }
       let tracks = localItems.filter { matches([$0.1.title, $0.1.artist, $0.1.album]) }
       guard let first = tracks.first else { throw MelodyError("Nothing on this iPhone matches “\(text)”.") }
-      localQueue = tracks.prefix(200).map(\.0)
-      localQueueName = text
-      localPosition = 0
-      guard let album = downloads.albums.first(where: { $0.id == first.0.album }) else { return text }
-      try await startLocal(album, index: first.0.index)
+      try await startLocalQueue(tracks.prefix(200).map(\.0), name: text)
       return first.1.title + " by " + first.1.artist
     }
     let session = try await connectedEngine()
@@ -723,6 +746,33 @@ import WidgetKit
     return first.title + " by " + first.artist
   }
 
+  func playDownloaded(_ target: DownloadTarget, shuffle: Bool = false) async throws -> String {
+    await downloads.waitUntilLoaded()
+    switch target {
+    case .playlist(let id):
+      return try await startLocalPlaylist(id, shuffle: shuffle)
+    case .album(let id):
+      guard let album = downloads.albums.first(where: { $0.id == id }) else {
+        throw MelodyError("That album is no longer available in Downloads.")
+      }
+      let tracks = album.readyTracks
+      try await startLocalQueue(shuffle ? tracks.shuffled() : tracks, name: album.album.title)
+      return album.album.title
+    case .artist(let name):
+      let tracks = CarPlayLibrary.albums(downloads.albums).filter { $0.album.artist == name }
+        .flatMap(\.readyTracks)
+      try await startLocalQueue(shuffle ? tracks.shuffled() : tracks, name: name)
+      return name
+    case .track(let item, let file):
+      guard let album = downloads.albums.first(where: { $0.id == item.album }),
+        album.tracks.indices.contains(item.index), album.tracks[item.index].file == file else {
+        throw MelodyError("That track is no longer available in Downloads.")
+      }
+      try await startOffline(album, index: item.index)
+      return album.tracks[item.index].item.title
+    }
+  }
+
   private func startLocal(_ album: KeptAlbum, index: Int) async throws {
     guard album.tracks.indices.contains(index), album.tracks[index].ready else {
       throw MelodyError("This track has not finished downloading.")
@@ -731,14 +781,14 @@ import WidgetKit
     else { throw MelodyError("The downloaded file is missing. Download the album again.") }
     // Playing here -- from Downloads, CarPlay, anywhere -- is On this iPhone:
     // the toggle, the player and the lock screen say so.
-    if !browsingLocal { choose(engine: AppModel.thisIPhone) }
     let data = await downloads.cover(album)
     try Task.checkCancellation()
+    try await speaker.playOffline(url)
+    if !browsingLocal { choose(engine: AppModel.thisIPhone) }
     offlineAlbum = album
     offlineIndex = index
     offlineArtworkData = data
     if let data { artworkCache[album.id] = UIImage(data: data) }
-    try await speaker.playOffline(url)
     updateLockScreen()
   }
   /// Remote controls stay on the same engine and occurrence the user saw.

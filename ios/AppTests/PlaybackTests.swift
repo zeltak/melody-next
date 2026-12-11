@@ -184,20 +184,35 @@ final class PlaybackTests: XCTestCase {
     model.sessions = []
     model.choose(engine: AppModel.thisIPhone)
     model.rules = [DynamicRule(id: "test", name: "Test", query: "ALL", limit: 5, shuffle: false)]
-    model.downloads.albums = [KeptAlbum(
-      id: "test-album", engineID: "test-engine",
+    await model.downloads.waitUntilLoaded()
+    let album = KeptAlbum(
+      id: "playlist-test-" + UUID().uuidString, engineID: "test-engine",
       album: CatalogueEntry(["kind": 1, "label": "Test"]),
       tracks: (0..<10).map { index in
         KeptTrack(item: CatalogueEntry(["key": .string("test-\(index)"), "kind": 2,
                                        "title": .string("Track \(index)")]),
-                  file: "missing-\(index).opus", ready: true)
-      }, bitrate: 128)]
-    // Missing files stop audio, but let us inspect the prepared queue in both modes.
-    await XCTAssertThrowsErrorAsync(try await model.intentPlaylist("test")) { _ in }
-    let membership = Set(model.localQueue.map(\.index))
-    await XCTAssertThrowsErrorAsync(try await model.intentPlaylist("test", shuffle: true)) { _ in }
-    XCTAssertEqual(Set(model.localQueue.map(\.index)), membership)
-    XCTAssertEqual(model.localQueue.count, 5)
+                  file: "sample.opus", ready: true)
+      }, bitrate: 128)
+    let disk = model.downloads.disk
+    try await disk.save(album)
+    do {
+      let temporary = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".opus")
+      let fixture = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "sine", withExtension: "opus"))
+      try FileManager.default.copyItem(at: fixture, to: temporary)
+      try await disk.publish(temporary, album: album.id, file: "sample.opus")
+      model.downloads.albums = [album]
+      _ = try await model.intentPlaylist("test")
+      let membership = Set(model.localQueue.map(\.index))
+      _ = try await model.intentPlaylist("test", shuffle: true)
+      XCTAssertEqual(Set(model.localQueue.map(\.index)), membership)
+      XCTAssertEqual(model.localQueue.count, 5)
+      model.clearLocalQueue()
+      try await disk.remove(album.id)
+    } catch {
+      model.clearLocalQueue()
+      try? await disk.remove(album.id)
+      throw error
+    }
     XCTAssertFalse(model.rules[0].shuffle)
     XCTAssertTrue(model.browsingLocal)
   }
