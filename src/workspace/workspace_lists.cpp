@@ -186,6 +186,9 @@ void Workspace::adoptEngineList(const persistence::ListDocument& document) {
     tab->document.name = document.name;
     tab->document.kind = document.kind;
     tab->document.dirty = false;
+    if (transport_ && transport_->state().list == document_text(document.id)) {
+        attachSharedList(transport_->state().list, false);
+    }
     view_->refreshTabChrome(*tab);
     enqueueUnprobedRows(*tab);
     describeEngineRows(*tab);
@@ -428,6 +431,10 @@ std::vector<persistence::ListDocumentWrite> Workspace::collectWrites() {
     const auto shown = view_->listsInOrder();
     writes.reserve(shown.size());
     for (auto* tab : shown) {
+        // Queue views are rebuilt from the player, never restored as ordinary playlists.
+        if (tab->queue_view) {
+            continue;
+        }
         // Unchanged since it was last saved: its header only. A save costs
         // what changed, not the size of every list.
         if (tab->saved && *tab->saved == savedStateOf(*tab)) {
@@ -443,6 +450,9 @@ std::vector<persistence::TrackViewPreset> Workspace::collectTrackViewLayouts() {
     std::vector<persistence::TrackViewPreset> layouts;
     layouts.reserve(list_tabs_.size());
     for (const auto& tab : list_tabs_) {
+        if (tab->queue_view) {
+            continue;
+        }
         const auto id = QString::fromStdString(tab->document.id.to_string());
         const auto bytes = tab->view_layout_persistence_protected
                                ? tab->preserved_view_layout
@@ -488,13 +498,17 @@ void Workspace::persistNow(const bool wait) {
     const auto shown = view_->listsInOrder();
     state.tabs.reserve(shown.size());
     for (const auto* tab : shown) {
+        if (tab->queue_view) {
+            continue;
+        }
         TabStore::Tab kept{.id = tab->document.id,
                            .engine = tab->document.engine,
                            .name = tab->document.name,
                            .kind = tab->document.kind,
                            .pinned = tab->document.pinned,
                            .dirty = tab->document.dirty,
-                           .layout = {}};
+                           .layout = {},
+                           .revision = list_sync_->revisionOf(tab->document.id)};
         const auto binding = utf8Bytes(
             QStringLiteral("local:%1").arg(QString::fromStdString(tab->document.id.to_string())));
         for (const auto& layout : layouts) {
@@ -505,7 +519,7 @@ void Workspace::persistNow(const bool wait) {
         }
         state.tabs.push_back(std::move(kept));
     }
-    if (const auto* current = view_->currentList(); current != nullptr) {
+    if (const auto* current = view_->currentList(); current != nullptr && !current->queue_view) {
         state.active = current->document.id;
     }
     for (auto& write : writes) {
@@ -600,7 +614,8 @@ bool Workspace::openLocalPathsInList(const QString& name, std::vector<std::strin
     }
     const auto wanted = name.trimmed().toStdString();
     const auto found = std::ranges::find_if(list_tabs_, [&wanted](const auto& candidate) {
-        return EngineKey::of(candidate->document).isLocal() && candidate->document.name == wanted;
+        return !candidate->queue_view && EngineKey::of(candidate->document).isLocal() &&
+               candidate->document.name == wanted;
     });
     auto* tab =
         found != list_tabs_.end() ? found->get() : addScratchList(wanted, EngineKey::local(), true);
@@ -702,7 +717,11 @@ bool Workspace::replayCrossTabMove(const bool undo) {
 }
 
 void Workspace::takeEngineChange(ListTab& tab) {
+    if (tab.queue_view) {
+        return;
+    }
     tab.document.dirty = true;
+    list_sync_->edited(tab.document.id);
     view_->refreshTabChrome(tab);
     schedulePersist();
 }
@@ -726,6 +745,7 @@ void Workspace::setActiveLocalList(const QString& id) {
 }
 
 void Workspace::closeList(ListTab& tab) {
+    view_->removeListView(tab);
     if (playback_.requests.active() && tab.document.id == playback_.anchors.document) {
         if (detached_playback_)
             detached_playback_->model->deleteLater();
@@ -880,11 +900,12 @@ ListTab* Workspace::createList(const QString& name) {
     auto* tab = addList(
         persistence::ListDocument{
             .id = core::StableId::random(),
-            .kind = persistence::ListKind::saved,
+            .kind = persistence::ListKind::scratch,
             .name = utf8Bytes(name.trimmed()),
             .pinned = false,
-            .dirty = false,
+            .dirty = true,
             .items = {},
+            .engine = libraryKey().stored(),
         },
         true);
     schedulePersist();
@@ -895,6 +916,10 @@ ListTab* Workspace::duplicateList(const ListTab& tab) {
     auto duplicate = documentOf(tab);
     duplicate.id = core::StableId::random();
     duplicate.name = utf8Bytes(QStringLiteral("%1 copy").arg(displayText(tab.document.name)));
+    duplicate.kind = persistence::ListKind::scratch;
+    for (auto& item : duplicate.items) {
+        item.entry_id = core::StableId::random();
+    }
     duplicate.pinned = false;
     duplicate.dirty = true;
     const auto layout = view_->captureTrackViewLayout(tab);
@@ -907,6 +932,7 @@ ListTab* Workspace::duplicateList(const ListTab& tab) {
 }
 
 void Workspace::togglePinned(ListTab& tab) {
+    tab.queue_view = false;
     tab.document.pinned = !tab.document.pinned;
     view_->refreshTabChrome(tab);
     schedulePersist();
@@ -917,12 +943,11 @@ void Workspace::saveList(ListTab& tab, const QString& name) {
         if (name.trimmed().isEmpty()) {
             return;
         }
+        tab.queue_view = false;
         tab.document.name = utf8Bytes(name.trimmed());
         tab.document.kind = persistence::ListKind::saved;
     }
-    tab.document.dirty = false;
-    view_->refreshTabChrome(tab);
-    schedulePersist();
+    takeEngineChange(tab);
 }
 
 void Workspace::renameList(ListTab& tab, const QString& name) {
@@ -930,8 +955,9 @@ void Workspace::renameList(ListTab& tab, const QString& name) {
     if (trimmed.isEmpty() || trimmed == displayText(tab.document.name)) {
         return;
     }
+    tab.queue_view = false;
     tab.document.name = utf8Bytes(trimmed);
-    markTabDirty(tab);
+    takeEngineChange(tab);
 }
 
 ListTab* Workspace::transferRowsToNewList(ListTab* source_tab, LocalListModel* source_model,

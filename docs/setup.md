@@ -63,15 +63,10 @@ network ([how](melody.md#a-nas-that-cant-run-the-engine)).
 
 ## Speakers and the phone
 
-Open the speaker menu beside the volume control. Choose a speaker's name
-to move your music there. To play something else in another room, choose
-**Control** beside that room and start an album. The check mark shows
-which queue you're controlling.
-
-On Android, open **Speakers** and choose **⋮ → Control this output** beside
-your phone. You can now listen on headphones while the living room keeps
-playing. [Independent playback](independent-playback.md) explains what
-happens when you move music to a busy speaker.
+On desktop, open the speaker menu beside the volume control. On Android,
+tap the speaker at the top of the screen. [Choose a speaker](outputs.md) to
+move the music there. The engine keeps playing the same queue and every
+client controls it.
 
 ### Adding speakers
 

@@ -198,6 +198,7 @@ Json to_json(const Player::State& state) {
     rendered["position_ms"] = state.position_ms;
     rendered["duration_ms"] = state.duration_ms;
     rendered["queue_size"] = state.queue_size;
+    rendered["list"] = state.queue_list.empty() ? Json(nullptr) : Json(state.queue_list);
     // The dynamic playlist rule the queue is the selection of.
     rendered["dynamic_rule"] = state.queue_rule.empty() ? Json(nullptr) : Json(state.queue_rule);
     rendered["requests"] = state.requests;
@@ -282,11 +283,7 @@ void register_playback_methods(protocol::Dispatcher& dispatcher, Player& player,
         if (!list.empty() && !core::StableId::parse(list)) {
             return std::unexpected(bad_params("a list is named by its identity", "list"));
         }
-        if (!player.replace_queue(std::move(*queue), std::move(list), {},
-                                  params.value("require_empty", false)))
-            return core::fail(
-                core::ErrorCode::conflict,
-                "Another controller started a queue here. Check it before replacing it.");
+        player.replace_queue(std::move(*queue), std::move(list));
         return to_json(player.state());
     });
 

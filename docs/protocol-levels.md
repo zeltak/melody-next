@@ -17,9 +17,38 @@ client keeps a path for what an older engine lacked.
   message and end the connection if nothing arrives in the next 10 seconds.
   The usual reconnect path then fetches current playback and library state.
 
+### Level 46 (2026-12-21)
+
+[One output per engine](outputs.md). All clients address the same player.
+
+- `outputs.select {id}` switches that player to the chosen speaker.
+  `outputs.control`, playback IDs and swap confirmations are removed.
+  Output listings report the selected speaker and availability.
+- `playback.state` and `playback.changed` identify the active playlist
+  with `list`. Queue revisions and sequence numbers belong to the engine.
+- Working and saved playlists keep the level 45 editing methods.
+  `require_empty` applies to `list.play` only.
+
+### Level 45 (2026-12-21)
+
+[Shared playlists](playback-library-conversion.md#lists) and independent playback.
+
+- `list.save` with `kind: "working"` creates a playlist without a file.
+  Its expected revision is zero. Items can carry artist, album, album
+  artist and date under `group` as in queue entries.
+- `list.all`, `list.get`, `list.changed` and the revision-checked editing
+  methods cover both kinds. `list.edit` with `kind: "saved"` promotes a
+  working playlist in place. A saved playlist cannot be demoted.
+- `list.play` accepts `start: false` to load a playlist without playing.
+  A missing requested entry fails before replacing the current queue.
+- `playback.state`, `playback.changed` and each output in `outputs.list`
+  and `outputs.changed` include `list`, the playlist ID or null. Edits
+  update every player following that ID. `list.delete` detaches those
+  players and leaves their queues intact.
+
 ### Level 44 (2026-12-21)
 
-[Independent playback](independent-playback.md) on one engine.
+Independent playback on one engine, superseded by level 46.
 
 - `playback.*`, `list.play`, `dynamic.play`, `favorites.toggle`, `lastfm.love`,
   `listenbrainz.love`, `together.host` and `together.join` accept a string

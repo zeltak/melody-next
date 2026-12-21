@@ -88,6 +88,8 @@ class Player final {
     [[nodiscard]] std::vector<QueueEntry> queue() const;
     // The list the queue came from; empty when not known.
     [[nodiscard]] std::string queue_list() const;
+    // A deleted playlist leaves the speaker's current playback intact.
+    void forget_queue_list(const std::string& list);
     // The dynamic playlist rule the queue is the selection of;
     // empty when it is not one.
     [[nodiscard]] std::string queue_rule() const;
@@ -186,7 +188,7 @@ class Player final {
     // keeps playing if it was: the music moves rooms rather than restarting.
     [[nodiscard]] audio::LocalAuditionService* local_output() const noexcept;
     // Null chooses no output: the queue stays, nothing plays.
-    [[nodiscard]] core::Result<void> set_output(audio::Audition* output, bool pause = false);
+    [[nodiscard]] core::Result<void> set_output(audio::Audition* output);
     [[nodiscard]] audio::Audition* current_output() const;
     // Whether a path is in the queue or among the asks: what the engine will
     // stream to an agent, and nothing else.
@@ -264,6 +266,7 @@ class Player final {
         std::int64_t position_ms{0};
         std::int64_t duration_ms{-1};
         std::size_t queue_size{0};
+        std::string queue_list{};
         // The dynamic playlist rule the queue is the selection of,
         // or empty -- so a client can tell its own selection, paused, from a
         // queue another client has put there since.
@@ -429,9 +432,6 @@ class Player final {
     void follow_gapless_locked(const audio::LocalAuditionSnapshot& snapshot);
 
     mutable std::mutex mutex_;
-    // A playthrough belongs to the queue. An output's decoder can
-    // restart or use the same instance number as another device.
-    std::uint64_t playthrough_{0};
     mutable std::uint64_t state_sequence_{0};
     // What this engine told its output and the output has not yet shown:
     // an output applies a command on its own thread -- an agent, over the

@@ -39,6 +39,8 @@ class LibraryBrowser;
 
 struct ListTab {
     persistence::ListDocument document;
+    // A live view of a queue with no associated playlist.
+    bool queue_view{false};
     LocalListModel* model{nullptr};
     QTableView* view{nullptr};
     ui::TrackViewLayout view_layout;

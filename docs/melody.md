@@ -3,21 +3,20 @@
 ```
   Melody ──┐                         ┌──► its own speakers
   phone app  ──┼──►  melodyd (engine)  ──┼──► agent: another computer, a Pi
-  melody-cli ──┘     library, queues,    ├──► agent: the phone
+  melody-cli ──┘     library, queue,     ├──► agent: the phone
                      history, Last.fm    └──► UPnP network speaker
 ```
 
-- **The engine**, `melodyd`, owns the library and playback: the queues,
+- **The engine**, `melodyd`, owns the library and playback: the queue,
   Up Next, ratings, listening history and scrobbling. It runs whether or not
   anything is connected to it.
 - **Clients** such as Melody, the Android app and `melody-cli` control
-  playback. Clients controlling the same queue see each other's changes.
+  playback. All clients of an engine see the same queue.
   [Melody Tagger](standalone-tagger.md) also uses the engine to read and
   edit files.
 - **Outputs** are where the sound comes out: the engine's own speakers, an
-  *agent* on a machine or phone, or an optional UPnP network renderer. Click a
-  speaker to move your music there mid-track. Choose **Control** beside it to play
-  [different music on each speaker](independent-playback.md).
+  *agent* on a machine or phone, or an optional UPnP network renderer. [Choose a
+  speaker](outputs.md) to move the music there mid-track.
 
 ## Finding each other
 
@@ -159,34 +158,40 @@ usable events are tracked by polling.
 
 ## The phone app
 
-The phone is a remote control for the engine it is set to, a speaker for
-it, and a player of its own for albums kept on it. It is one screen: the
-library, with search at its head and what plays docked at its foot; Now
-Playing opens over it, and the queue over Now Playing.
+The phone can control an engine, play through its own speaker or play
+albums stored on the phone. Four tabs stay within reach, even in Settings
+and Now Playing. Turn the phone sideways to move them to the left.
 
-- **Library**: Artists, Newest, Played (the albums played last, from the
-  engine's listening history), Lists (dynamic playlists, which play at once,
-  and every engine's saved lists) and On this phone. An artist's page plays
-  or shuffles everything of theirs.
-- **Search**, the field at the top, finds artists, albums and tracks; a
-  track plays in its album. Back from what it found returns to the results.
-- **Every row's ⋮** (or a long press) plays, adds to Up Next or the queue,
-  adds to a saved list or a new one, makes a favourite, goes to the album
-  or artist, and takes the row out of its list or the queue.
-- **Queue**, opened from Now Playing: drag a row by its handle to move it,
-  swipe it away to remove it; the header saves the queue as a list or
-  clears it. Replacing or
-  clearing the queue, or removing from it, can be undone from the message
-  that follows.
-- **Now Playing**: pull down to close, swipe the cover to skip; the artist
-  and album lead to the library, the line under them to the queue. The words
-  button shows the track's lyrics, lit line by line when they are synced.
-  The options button names Single, Consume, ReplayGain and the sleep timer.
-- In **Speakers**, tap a name to move playback. Use **⋮ → Control this
-  output** to [switch queues](independent-playback.md) without moving music.
-- **Volume keys** adjust the phone's media volume while the phone itself
-  plays, even if you're controlling another room. When the phone is only
-  a remote, they adjust the selected speaker with a track loaded.
+- **Library** opens Artists, Newest, Played and Offline. An artist's page
+  lets you play or shuffle all their music. Offline holds albums kept on
+  this phone.
+- **Search** finds artists, albums and tracks by name, title or year.
+  Tap a track to play it in its album. Back returns to the results.
+- **Playlists** opens shared working and saved playlists across your
+  engines. Create a playlist or use its menu to rename it, save it as a
+  file or delete it for everyone. Long-press a track to move or remove
+  it. Choose **Dynamic** to play a selection from a rule.
+- **Queue** shows the current queue and Up Next, even when stopped.
+  Tap the playlist name to edit the playlist or an album heading to
+  visit that album in the main library. When the header says **Shared
+  playlist**, dragging or swiping a track edits that playlist for
+  everyone. Clearing the queue leaves the playlist in Playlists. Undo
+  a replacement, clear or removal from the message that follows.
+
+Library and Playlists remember the page you left. Tap the selected tab
+again to return to its top level. Back retraces links, including links
+from the player and queue. Tap **⋮** or long-press a track for more
+actions such as adding it to a playlist, Up Next or favourites.
+
+- **Now Playing** opens from the mini-player. Swipe the cover to skip,
+  tap the artist or album to browse, or tap the next track to open Queue.
+  The lyrics button switches between cover and words. Stop leaves the
+  queue intact. Pull down or tap the down arrow to close the player.
+- Tap the [speaker](outputs.md#on-android) to move playback. The gear
+  opens Settings, where **Playback options** gives access to Single,
+  Consume, ReplayGain and the sleep timer even while stopped.
+- **Volume keys** adjust the selected speaker when a track is loaded.
+  When the phone is the speaker they adjust its media volume.
 - **Outside the app**: a home-screen widget and a quick settings tile play,
   pause and skip.
 
@@ -210,13 +215,18 @@ melody-cli play album doors 1967      # every word must match
 melody-cli insert track riders storm  # plays after the current track
 melody-cli lists                      # the engine's lists, saved and working
 melody-cli lists road trip            # one list's tracks
+melody-cli list create Sunday         # a new working playlist
+melody-cli --keys lists               # playlist IDs for editing
+melody-cli list add ID /music/a.flac  # path on the engine
+melody-cli list rename ID Sunday mix
+melody-cli list save ID               # give the playlist a file
 melody-cli queue                      # the queue, what plays marked
 melody-cli upnext                     # Up Next, in the order it plays
 melody-cli play list road trip        # one of them, by name or its words
 melody-cli dynamic                    # the engine's dynamic playlists
 melody-cli play dynamic random album  # one, picked and played by the engine
 melody-cli outputs                    # list speakers
-melody-cli --control Office status    # check the Office queue
+melody-cli status                     # check the engine’s queue
 melody-cli output "Pixel 10 Pro"      # move the current queue to the phone
 melody-cli rating 8                   # what plays, 1-10; 0 clears
 melody-cli albumrating 9              # its album

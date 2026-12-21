@@ -43,7 +43,7 @@ private class FakeEngine(private val password: String = "", port: Int = 0, priva
     var requests = JSONArray()
     /** What `playback.now_playing` answers. */
     var nowPlaying: JSONObject? = null
-    /** Saved lists by id, as `list.get` answers them. */
+    /** Playlists by id, as `list.get` answers them. */
     val lists = mutableMapOf<String, JSONObject>()
     /** `playback.play` plays, rather than finding no such entry. */
     var plays = false
@@ -98,10 +98,10 @@ private class FakeEngine(private val password: String = "", port: Int = 0, priva
                     ),
                 )
                 method == "playback.now_playing" -> answer.put("result", JSONObject().put("track", nowPlaying ?: JSONObject.NULL))
-                method == "outputs.control" -> answer.put("result", JSONObject().put("playback", "office"))
                 method == "outputs.list" -> answer.put("result", JSONObject().put("outputs", JSONArray()))
                 method == "playback.play" && plays -> answer.put("result", state)
                 method == "playback.play" -> answer.put("error", JSONObject().put("code", "not_found").put("message", "no such entry"))
+                method == "list.save" -> answer.put("result", JSONObject().put("id", "new").put("revision", 1))
                 method == "list.get" -> lists[params.optString("id")]?.let { answer.put("result", it) }
                     ?: answer.put("error", JSONObject().put("code", "not_found").put("message", "no such list"))
                 method == "catalogue.artwork" -> answer.put("result", JSONObject().put("image", JSONObject.NULL))
@@ -146,31 +146,6 @@ class EngineClientTest {
             }
         } catch (_: Throwable) {
             fail("never: $what (last ${read()})"); throw IllegalStateException()
-        }
-    }
-
-    @Test
-    fun switchingSpeakersIsolatesTransportAndKeepsTheOriginalTimerTarget() = runBlocking {
-        FakeEngine(engineId = "E1").use { engine ->
-            val client = EngineClient(scope, clock = { 0L })
-            client.connect(engine.endpoint)
-            eventually("connected", { client.connection.value }) { it is ConnectionState.Connected }
-            val pause = client.pauseAtExpiry()
-            engine.state = JSONObject().put("status", "paused").put("playback", "office").put("sequence", 1)
-            engine.queue = JSONArray().put(FakeEngine.entry("b", "Beta"))
-            client.selectOutput(Output("agent:Office", "Office", false, true, false), null, true)
-            eventually("office queue", { client.queue.value.firstOrNull()?.title }) { it == "Beta" }
-            assertEquals("office", client.playback)
-            engine.push("playback.changed", JSONObject().put("status", "playing").put("playback", "main").put("sequence", 200))
-            client.next()
-            pause()
-            fun target(method: String) = engine.asked.lastOrNull { it.optString("method") == method }
-                ?.optJSONObject("params")?.optString("playback")
-            eventually("transport targets office", { target("playback.next") }) { it == "office" }
-            eventually("timer targets original", { target("playback.pause") }) { it == "main" }
-            assertEquals("paused", client.state.value.status)
-            assertFalse(engine.asked.any { it.optString("method") == "outputs.select" })
-            client.disconnect()
         }
     }
 
@@ -416,6 +391,55 @@ class EngineClientTest {
     }
 
     private fun asked(engine: FakeEngine, method: String) = engine.asked.filter { it.getString("method") == method }
+
+    @Test
+    fun playingASelectionCreatesAWorkingPlaylistAtTheTappedEntry() = runBlocking {
+        FakeEngine().use { engine ->
+            val client = EngineClient(scope, clock = { 0L })
+            client.connect(engine.endpoint)
+            eventually("connected", { client.connection.value }) { it is ConnectionState.Connected }
+            client.play(listOf(QueueEntry(FakeEngine.entry("a", "Alpha")), QueueEntry(FakeEngine.entry("b", "Beta"))), 1)
+            val play = eventually("play working playlist", { asked(engine, "list.play").firstOrNull() }) { it != null }!!
+            val save = asked(engine, "list.save").single().getJSONObject("params")
+            assertEquals("working", save.getString("kind"))
+            assertEquals(2, save.getJSONArray("items").length())
+            assertEquals("new", play.getJSONObject("params").getString("id"))
+            assertEquals(save.getJSONArray("items").getJSONObject(1).getString("entry"), play.getJSONObject("params").getString("entry"))
+            assertTrue(asked(engine, "playback.replace_queue").isEmpty())
+            client.disconnect()
+        }
+    }
+
+    @Test
+    fun reorderingAfterConsumeKeepsHiddenEntriesForOtherSpeakers() {
+        val a = QueueEntry(FakeEngine.entry("a", "Alpha"))
+        val b = QueueEntry(FakeEngine.entry("b", "Beta"))
+        val edits = playlistEdits(listOf(a.entry, b.entry), listOf(b, a), listOf("earlier", a.entry, "consumed", b.entry))
+        val move = edits.getJSONObject(0).getJSONArray("move")
+        assertEquals(listOf("earlier", b.entry, "consumed", a.entry), (0 until move.length()).map(move::getString))
+    }
+
+    @Test
+    fun editingThePlayingPlaylistUsesItsRevisionAndKeepsEntryIds() = runBlocking {
+        FakeEngine().use { engine ->
+            engine.queue = JSONArray().put(FakeEngine.entry("a", "Alpha")).put(FakeEngine.entry("b", "Beta"))
+            engine.state.put("list", "shared").put("queue_size", 2)
+            engine.lists["shared"] = JSONObject().put("id", "shared").put("revision", 7).put("items", engine.queue)
+            val client = EngineClient(scope, clock = { 0L })
+            client.connect(engine.endpoint)
+            eventually("playlist loaded", { client.queue.value }) { it.size == 2 }
+            client.moveInQueue(1, 0)
+            val sent = eventually("checked edit", { asked(engine, "list.edit").firstOrNull() }) { it != null }!!
+            val params = sent.getJSONObject("params")
+            assertEquals("shared", params.getString("id"))
+            assertEquals(7, params.getLong("revision"))
+            val moved = params.getJSONArray("edits").getJSONObject(0).getJSONArray("move")
+            assertEquals(engine.queue.getJSONObject(1).getString("entry"), moved.getString(0))
+            assertEquals(engine.queue.getJSONObject(0).getString("entry"), moved.getString(1))
+            assertTrue(asked(engine, "playback.replace_queue").isEmpty())
+            client.disconnect()
+        }
+    }
 
     @Test
     fun tracksAddedToAListGoAfterItsLastWithFreshIdentities() = runBlocking {

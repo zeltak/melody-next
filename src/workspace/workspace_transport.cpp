@@ -154,16 +154,15 @@ void Workspace::followEngineState(const EnginePlayback::State& state) {
         saveLocalPlaybackModes();
         view_->refreshLocalPlaybackControls();
     }
-    if (!state.consumed.isEmpty() && state.consumed != engine_consumed_) {
+    // Consume shortens the remaining queue without editing a shared playlist.
+    if (state.list.isEmpty() && !state.consumed.isEmpty() && state.consumed != engine_consumed_) {
         engine_consumed_ = state.consumed;
         // The engine dropped it from its queue; the list it came from drops it
         // too. Told rather than deduced, so the two cannot disagree.
         if (const auto dropped = core::StableId::parse(state.consumed.toStdString())) {
-            for (const auto& tab : list_tabs_) {
-                const auto row = tab->model->rowOfEntry(*dropped, -1);
-                if (row < 0) {
-                    continue;
-                }
+            auto* tab = tabForDocument(playback_.anchors.document);
+            const auto row = tab && tab->queue_view ? tab->model->rowOfEntry(*dropped, -1) : -1;
+            if (row >= 0) {
                 consuming_row_ = true;
                 tab->model->removeRowIndexes({row}, false);
                 consuming_row_ = false;
@@ -175,11 +174,11 @@ void Workspace::followEngineState(const EnginePlayback::State& state) {
                                   [&dropped](const auto& held) { return held.entry == *dropped; });
                 }
                 schedulePersist();
-                break;
             }
         }
     }
-    if (state.entry != engine_entry_) {
+    const bool entry_changed = state.entry != engine_entry_;
+    if (entry_changed) {
         engine_entry_ = state.entry;
         // The engine consumes a request by playing it, so the panel has to let
         // go of it too or it would be re-stated on the next sync and play
@@ -222,9 +221,22 @@ void Workspace::followEngineState(const EnginePlayback::State& state) {
     // revision is left unread so the check runs once they are answered.
     if (state.queue_revision != engine_queue_revision_ && !transport_->settling()) {
         engine_queue_revision_ = state.queue_revision;
-        if (tabForDocument(playback_.anchors.document) != nullptr) {
+        if (!state.list.isEmpty()) {
+            // Shared playlists are updated by list.changed, not by copying a
+            // speaker's remaining queue over the list in the window.
+            if (state.list != document_text(playback_.anchors.document)) {
+                const auto* previous = tabForDocument(playback_.anchors.document);
+                attachSharedList(state.list, !previous || previous == view_->currentList());
+            }
+        } else if (tabForDocument(playback_.anchors.document) != nullptr) {
             adoptEngineQueue();
+        } else if (state.queue_size && lists_restored_) {
+            reattachToEngine();
         }
+    } else if (entry_changed && !state.entry.isEmpty() && playback_.anchors.document.is_nil() &&
+               lists_restored_ && !transport_->settling()) {
+        // Another client can fill a stopped queue and start it in separate reports.
+        reattachToEngine();
     }
     // Up Next is the engine's. When it moves -- another client, or
     // a request played -- what the engine holds is shown; this window's own
