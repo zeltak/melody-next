@@ -2,11 +2,11 @@
 
 #pragma once
 
-#include "bench/catalogue_source.hpp"
 #include "bench/dynamic_playlist_definition.hpp"
 #include "bench/local_list_model.hpp"
 #include "trackknife/audio/local_playback.hpp"
 #include "trackknife/audio/playback_modes.hpp"
+#include "trackknife/audio/request_queue.hpp"
 #include "trackknife/core/cancellation.hpp"
 #include "trackknife/formats/decoder.hpp"
 #include "trackknife/protocol/client.hpp"
@@ -31,6 +31,11 @@
 #include <vector>
 
 namespace trackknife::bench {
+
+class CatalogueSource;
+
+// Only a CUE sheet's REM values override what the engine reads for itself.
+[[nodiscard]] std::optional<formats::ReplayGainInfo> cueReplayGain(const LocalTrackRow& row);
 
 // The workspace driving an engine's playback.
 //
@@ -141,6 +146,11 @@ class EnginePlayback final : public QObject {
             bool selected{false};
             // The icon chosen for it, or empty.
             std::string icon;
+            std::string playback{};
+            std::string stamp{};
+            std::string track{};
+            std::string status{};
+            bool occupied{false};
             friend bool operator==(const Output&, const Output&) = default;
         };
         std::vector<Output> outputs;
@@ -159,30 +169,24 @@ class EnginePlayback final : public QObject {
     // from `list` -- in parts within a line for an engine of level 15, each
     // after the first inserted after the last (playback.edit_queue).
     [[nodiscard]] std::vector<std::pair<QString, protocol::Json>>
-    queueCalls(const std::vector<LocalTrackRow>& rows,
-               const std::vector<std::optional<formats::ReplayGainInfo>>& overrides,
-               const QString& list) const;
+    queueCalls(const std::vector<LocalTrackRow>& rows, const QString& list) const;
     // What of an entry the engine plays by -- its file and the part
     // of it -- for the queue it holds and a tab's rows to be compared alike.
     [[nodiscard]] static std::size_t queuePrint(const LocalTrackRow& row);
+    [[nodiscard]] static std::vector<persistence::ListEntryPrint>
+    queuePrints(const std::vector<LocalTrackRow>& rows);
     // The calls that turn the queue the engine holds, `before`, into `rows`
     // by edits (playback.edit_queue), within its line: what was removed,
     // what is new or moved, and what changed under the same identity. None
     // when nothing changed.
     [[nodiscard]] std::vector<std::pair<QString, protocol::Json>>
     editQueueCalls(const std::vector<persistence::ListEntryPrint>& before,
-                   const std::vector<LocalTrackRow>& rows,
-                   const std::vector<std::optional<formats::ReplayGainInfo>>& overrides,
-                   const QString& list) const;
+                   const std::vector<LocalTrackRow>& rows, const QString& list) const;
     void editQueue(const std::vector<persistence::ListEntryPrint>& before,
-                   const std::vector<LocalTrackRow>& rows,
-                   const std::vector<std::optional<formats::ReplayGainInfo>>& overrides,
-                   const QString& list);
+                   const std::vector<LocalTrackRow>& rows, const QString& list);
     // The protocol level the engine said it speaks (0 until it has).
     [[nodiscard]] int engineLevel() const { return engine_level_.load(); }
-    void replaceQueue(const std::vector<LocalTrackRow>& rows,
-                      const std::vector<std::optional<formats::ReplayGainInfo>>& overrides,
-                      const QString& list = {});
+    void replaceQueue(const std::vector<LocalTrackRow>& rows, const QString& list = {});
 
     // The lists that continue on this engine, and with what rule,
     // as it tells it. Asked for on connecting and told again whenever any
@@ -238,13 +242,8 @@ class EnginePlayback final : public QObject {
     // Hands the engine a queue and starts one of its entries. The rows carry
     // their own identities, so the engine's queue and the model
     // agree about which entry is which without a second mapping.
-    // `overrides` is one entry per row, in the same order: the explicit
-    // ReplayGain override where the client has one -- a CUE sheet's REM
-    // lines -- and nothing otherwise. The engine reads the file's tags and its
-    // sidecar for itself.
-    void play(const std::vector<LocalTrackRow>& rows,
-              const std::vector<std::optional<formats::ReplayGainInfo>>& overrides,
-              const core::StableId& entry, const QString& list = {});
+    void play(const std::vector<LocalTrackRow>& rows, const core::StableId& entry,
+              const QString& list = {});
 
     // Plays `entry` of the engine's own copy of `list`, which
     // becomes the queue -- nothing of the list is sent. The list's edits must
@@ -255,8 +254,7 @@ class EnginePlayback final : public QObject {
     // Entries not already in the engine's queue are added to it: an engine
     // only plays what it holds, and up-next can carry a track that was never
     // in the playing list.
-    void setRequests(const std::vector<LocalTrackRow>& rows,
-                     const std::vector<std::optional<formats::ReplayGainInfo>>& gains);
+    void setRequests(const audio::RequestQueue<LocalTrackRow>& requests);
 
     void resume();
     void pause();
@@ -280,7 +278,8 @@ class EnginePlayback final : public QObject {
     void refreshOutputs();
     // Plays on another of the engine's outputs, taking the music
     // there where it is.
-    void selectOutput(const std::string& id);
+    void selectOutput(const std::string& id, bool control = false, const std::string& source = {},
+                      const std::string& destination = {});
     // Any other request -- one whose answer is not a state document: sent in
     // order with the commands, and answered on this object's thread. With no
     // connection it is answered at once, with the error.
@@ -304,6 +303,7 @@ class EnginePlayback final : public QObject {
   signals:
     // The engine's state changed. Emitted on this object's thread.
     void changed();
+    void playbackSwitched();
     // A connection was established -- at startup, or again after the engine
     // was restarted. Whoever owns this hands over the settings the engine
     // cannot know and attaches to whatever it is already playing.
@@ -369,15 +369,15 @@ class EnginePlayback final : public QObject {
     // Drops a dead connection and tries again. Cheap when connected.
     void maintain();
 
-    [[nodiscard]] static protocol::Json
-    entryJson(const LocalTrackRow& row, const std::optional<formats::ReplayGainInfo>& gain);
     // One worker, so commands reach the socket in the order they were made.
     // Two threads racing would let playback.play arrive before the queue it
     // names -- and the engine, serving one connection in order, would faithfully
     // execute the wrong sequence.
     void send(std::vector<std::pair<QString, protocol::Json>> calls);
     void send(const QString& method, protocol::Json params);
-    void adopt(const protocol::Json& payload);
+    void adopt(const protocol::Json& payload, bool switching = false);
+    std::string playback_{"main"};
+    bool switching_{false};
     void adoptOutputs(const protocol::Json& payload);
 
     protocol::Endpoint endpoint_;

@@ -9,6 +9,7 @@
 #include "test_checks.hpp"
 #include "trackknife/audio/audition.hpp"
 #include "trackknife/core/local_sources.hpp"
+#include "trackknife/engine/list_methods.hpp"
 #include "trackknife/engine/playback_methods.hpp"
 #include "trackknife/engine/playback_store.hpp"
 #include "trackknife/engine/player.hpp"
@@ -22,6 +23,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -305,6 +307,13 @@ void changes_are_pushed_without_asking(engine::Player& player) {
     player.set_modes(modes);
     require(wait_for_an_event(), "a mode change is pushed");
     watcher.stop();
+    watcher.stop();
+    seen.clear();
+    watcher.start();
+    watcher.start();
+    require(wait_for_an_event(), "a restart publishes the same current state again");
+    watcher.stop();
+    require(seen.size() == 1U, "starting an active watcher does not start a second worker");
 }
 
 // These have to exist in the engine before playback can move, or
@@ -565,6 +574,36 @@ void a_selection_and_segment_survive_the_wire(engine::Player& player) {
     require(listed.result.has_value(), "the queue reads back");
     require(listed.result->at("entries")[0].at("segment").at("start_sample") == 441'000,
             "and reports the segment, so a second client sees the same track");
+
+    auto compact = one;
+    compact["selection"] = {{"stream_index", 0}};
+    compact["segment"] = {{"start_sample", 0}};
+    compact["replay_gain"] = {{"album_gain_db", 0.0}};
+    const auto item = engine::list_item_from_json(compact);
+    const auto queued = engine::queue_entry_from_json(compact);
+    require(item && queued && item->segment && item->segment == queued->source.segment &&
+                item->source_selection == queued->source.selection && item->replay_gain &&
+                item->replay_gain == queued->replay_gain,
+            "compact queue and list edits name the same audio");
+    const auto full = engine::to_json(*queued);
+    require(full.at("selection").at("stream_index") == 0 &&
+                full.at("selection").at("subsong_index").is_null() &&
+                full.at("segment").at("end_sample").is_null() &&
+                full.at("replay_gain").at("album_gain_db") == 0.0,
+            "an explicit zero survives beside absent fields");
+    for (const auto* key : {"stream_index", "subsong_index"}) {
+        auto wrong = one;
+        wrong["selection"][key] = std::uint64_t{1} << 32;
+        require(!engine::list_item_from_json(wrong) && !engine::queue_entry_from_json(wrong),
+                "an oversized stream or subsong cannot wrap to zero");
+    }
+    auto wrong = one;
+    wrong["segment"]["end_sample"] = std::numeric_limits<std::uint64_t>::max();
+    for (const auto* method : {"playback.enqueue", "playback.replace_queue"}) {
+        const auto refused = invoke(dispatcher, method, {{"entries", {one, wrong}}});
+        require(refused.error && player.queue() == held,
+                "a malformed batch leaves the queue unchanged");
+    }
 
     player.replace_queue({});
 }
@@ -1044,20 +1083,105 @@ void an_agents_sink_is_not_kept_as_this_machines(const std::filesystem::path& di
     std::filesystem::remove(database, ignored);
 }
 
+void requests_follow_the_same_entries_after_a_handover() {
+    for (const bool gapless : {false, true}) {
+        RecordingAudition output;
+        auto player = engine::Player::create_without_audio();
+        const auto first = entry("/music/a.flac");
+        const auto next = entry("/music/b.flac");
+        const auto ask = entry("/music/request.flac");
+        player->replace_queue({first, next});
+        require(player->set_output(&output) && player->play_entry(first.entry_id),
+                "the first plays");
+        player->enqueue({ask});
+        require(player->set_requests({ask.entry_id}).has_value(), "an outside request is queued");
+        const auto waiting = player->state();
+        require(waiting.gapless_entry == ask.entry_id, "the request is armed");
+        if (gapless) {
+            output.handover_to(ask.source.raw_path);
+            static_cast<void>(player->advance_if_ended());
+        } else {
+            require(player->step(1).has_value(), "the user advances into the request");
+        }
+        const auto playing = player->state();
+        require(playing.entry == ask.entry_id && playing.requests == 0 &&
+                    playing.requests_revision != waiting.requests_revision,
+                "every client learns that the request has played");
+        player->replace_queue({next, first});
+        require(player->step(1) && player->state().entry == next.entry_id,
+                "the return point follows its identity across a reorder");
+        require(player->request(first.entry_id).has_value(), "another entry is requested");
+        const auto before = player->state().requests_revision;
+        player->replace_queue({next});
+        require(player->requests().empty() && player->state().requests_revision != before,
+                "removing a pending entry updates Up Next");
+        player->append_to_queue({first});
+        require(player->request(first.entry_id).has_value(),
+                "an appended track is addressable again");
+        const auto appended = player->state().requests_revision;
+        require(player->play_entry(first.entry_id) && player->requests().empty() &&
+                    player->state().requests_revision != appended,
+                "playing the requested entry directly updates Up Next");
+    }
+}
+
+void saving_a_position_only_copies_a_changed_queue(const std::filesystem::path& directory) {
+    auto workspace = engine::Workspace::open(directory / "positions.sqlite3");
+    require(workspace.has_value(), "the workspace opens");
+    RecordingAudition output;
+    auto player = engine::Player::create_without_audio();
+    require(player->set_output(&output).has_value(), "a speaker connects");
+    engine::PlaybackStore store{*player, *workspace};
+    const auto track = entry("/music/long.flac");
+    player->replace_queue({track});
+    require(player->play_entry(track.entry_id).has_value(), "the track plays");
+    const auto first = player->checkpoint();
+    require(first.contents && first.contents->queue.size() == 1,
+            "the first save includes the queue");
+    store.persist();
+
+    output.advance_to(83'000);
+    const auto tick = player->checkpoint(first.revision);
+    require(!tick.contents && tick.position.entry == track.entry_id &&
+                tick.position.position_ms == 83'000,
+            "a tick only needs the new position");
+    store.persist();
+    const auto where = workspace->load_engine_state(engine::PlaybackStore::position_key);
+    require(where && *where &&
+                trackknife::protocol::Json::parse(**where).at("position_ms") == 83'000,
+            "the new position reaches the database without a queue edit");
+
+    player->append_to_queue({entry("/music/another.flac")});
+    const auto edit = player->checkpoint(first.revision);
+    require(edit.contents && edit.contents->queue.size() == 2,
+            "an edit needs the whole queue again");
+    store.persist();
+    require(player->stop().has_value(), "the user stops playback");
+    store.persist();
+
+    auto restarted = engine::Player::create_without_audio();
+    engine::PlaybackStore reader{*restarted, *workspace};
+    require(reader.restore() && restarted->queue().size() == 2 && restarted->state().entry.is_nil(),
+            "a restart keeps the edit and leaves the stopped track unloaded");
+}
+
 // A restart restores the queue paused where it was. An output chosen before
 // the one restored to has the track -- the server's own audio still opening
 // the file on a NAS when its UPnP speaker is found, or no output at all yet
 // -- takes it up there, not at the beginning of the song.
 void a_restored_place_survives_the_output_chosen_after_it() {
     const std::vector<engine::QueueEntry> entries{entry("/music/long.flac")};
-    engine::Player::Persisted state;
+    engine::Player::SavedQueue state;
+    engine::Player::Position place;
     state.queue = entries;
-    state.entry = entries[0].entry_id;
-    state.position_ms = 345'000;
-    state.revision = core::LocalSourceRevision{.device = 1U, .inode = 2U, .size = 3U};
+    place.entry = entries[0].entry_id;
+    place.position_ms = 345'000;
+    place.revision = core::LocalSourceRevision{.device = 1U, .inode = 2U, .size = 3U};
     {
         auto player = engine::Player::create_without_audio();
-        require(!player->restore(state), "with no output, nothing is restored to");
+        require(!player->restore(state, place), "with no output, nothing is restored to");
+        require(player->checkpoint().position == place,
+                "a save before a speaker connects retains the position and file revision");
         RecordingAudition speaker;
         require(player->set_output(&speaker).has_value(), "a speaker is chosen later");
         require(speaker.snapshot().raw_path == "/music/long.flac" &&
@@ -1069,7 +1193,7 @@ void a_restored_place_survives_the_output_chosen_after_it() {
         RecordingAudition own;
         own.defer_loads(true);
         require(player->set_output(&own).has_value(), "this machine's own audio");
-        require(player->restore(state), "is restored to, and opens the file meanwhile");
+        require(player->restore(state, place), "is restored to, and opens the file meanwhile");
         RecordingAudition speaker;
         require(player->set_output(&speaker).has_value(), "a speaker found meanwhile is chosen");
         require(speaker.snapshot().position_sample == 345'000 &&
@@ -1088,8 +1212,10 @@ void a_restored_place_survives_the_output_chosen_after_it() {
         RecordingAudition own;
         own.defer_loads(true);
         require(player->set_output(&own).has_value(), "this machine's own audio, again");
-        require(player->restore(state), "restored to, still opening the file");
+        require(player->restore(state, place), "restored to, still opening the file");
         require(player->seek_ms(400'000).has_value(), "sought meanwhile");
+        require(player->checkpoint().position.position_ms == 400'000,
+                "a save while opening keeps the seek");
         RecordingAudition speaker;
         require(player->set_output(&speaker).has_value(), "and a speaker chosen");
         require(speaker.snapshot().position_sample == 400'000,
@@ -1101,7 +1227,7 @@ void a_restored_place_survives_the_output_chosen_after_it() {
         RecordingAudition own;
         own.defer_loads(true);
         require(player->set_output(&own).has_value(), "this machine's own audio, once more");
-        require(player->restore(state), "restored to, opening the file");
+        require(player->restore(state, place), "restored to, opening the file");
         require(player->stop().has_value(), "stopped");
         require(player->play_entry(entries[0].entry_id).has_value(), "and the entry played again");
         RecordingAudition speaker;
@@ -1109,6 +1235,22 @@ void a_restored_place_survives_the_output_chosen_after_it() {
         require(speaker.snapshot().position_sample == 0,
                 "takes it up from the beginning it was started at");
     }
+}
+
+void play_reloads_a_failed_track() {
+    RecordingAudition output;
+    auto player = engine::Player::create_without_audio();
+    const auto track = entry("/music/one.flac");
+    player->replace_queue({track, entry("/music/two.flac")});
+    require(player->set_output(&output) && player->play_entry(track.entry_id), "playing");
+    output.advance_to(42'123);
+    output.fail_playback();
+    require(player->resume().has_value(), "Play reloads a failed decoder");
+    const auto resumed = output.snapshot();
+    require(resumed.state == audio::LocalAuditionState::playing &&
+                resumed.raw_path == track.source.raw_path && resumed.position_sample == 42'123 &&
+                player->state().entry == track.entry_id,
+            "same entry and audible position");
 }
 
 // An output takes a volume or a seek on its own thread -- an agent over the
@@ -1313,7 +1455,10 @@ int main(int argc, char** argv) {
 
     // Needs no audio device, so it runs before the check for one.
     the_player_plays_on_the_output_it_is_given();
+    play_reloads_a_failed_track();
     what_the_output_was_told_shows_until_it_catches_up();
+    requests_follow_the_same_entries_after_a_handover();
+    saving_a_position_only_copies_a_changed_queue(directory);
     a_restored_place_survives_the_output_chosen_after_it();
     a_failure_to_play_says_why();
     clearing_the_queue_ends_what_plays();

@@ -20,15 +20,19 @@ qt_add_library(
     workspace.cpp
     workspace.hpp
     workspace_types.hpp
+    file_work_types.hpp
+    tagger_services.hpp
+    settings_page.hpp
     workspace_connections.cpp
     workspace_continuation.cpp
     workspace_discovery.cpp
-    workspace_drops.cpp
     workspace_engines.cpp
     workspace_file_work.cpp
     workspace_ingest.cpp
     workspace_library.cpp
     workspace_lists.cpp
+    preset_service.cpp
+    preset_service.hpp
     tab_store.cpp
     workspace_playback.cpp
     workspace_ratings.cpp
@@ -75,6 +79,8 @@ qt_add_library(
     script_session.hpp
     engine_folder_session.cpp
     engine_folder_session.hpp
+    scrobbling_settings.cpp
+    scrobbling_settings.hpp
     lastfm_settings_session.cpp
     lastfm_settings_session.hpp
     listenbrainz_settings_session.cpp
@@ -107,13 +113,17 @@ qt_add_library(
     plugins.hpp
     plugin_host.cpp
     plugin_host.hpp
+    plugin_triggers.cpp
+    plugin_triggers.hpp
     startup.cpp
     startup.hpp
     preparation_planning.cpp
     preparation_planning.hpp
     tagger_session.cpp
+    tagger_session_apply.cpp
     tagger_session_convert.cpp
     tagger_session.hpp
+    apply_progress.hpp
     keep_awake.cpp
     keep_awake.hpp
     ../bench/artwork_fitting.cpp
@@ -140,6 +150,8 @@ qt_add_library(
     ../bench/engine_launcher.hpp
     ../bench/engine_list_sync.cpp
     ../bench/engine_list_sync.hpp
+    ../bench/list_requests.cpp
+    ../bench/list_requests.hpp
     ../bench/engine_playback.cpp
     ../bench/engine_playback.hpp
     ../bench/file_work_tools.cpp
@@ -171,8 +183,6 @@ qt_add_library(
     ../uicommon/debug_log.cpp
     ../uicommon/debug_log.hpp
     ../uicommon/engine_key.hpp
-    ../uicommon/list_persistence_service.cpp
-    ../uicommon/list_persistence_service.hpp
     ../uicommon/local_artwork.cpp
     ../uicommon/local_artwork.hpp
     ../uicommon/local_files_mime_data.hpp

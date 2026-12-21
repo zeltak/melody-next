@@ -5,9 +5,11 @@
 #include "trackknife/core/cancellation.hpp"
 #include "trackknife/core/error.hpp"
 #include "trackknife/core/listen_accounting.hpp"
+#include "trackknife/core/local_file.hpp"
 #include "trackknife/core/local_sources.hpp"
 #include "trackknife/core/posix.hpp"
 #include "trackknife/core/progress.hpp"
+#include "trackknife/core/result.hpp"
 #include "trackknife/core/revision.hpp"
 #include "trackknife/core/stable_id.hpp"
 #include "trackknife/core/unicode.hpp"
@@ -22,6 +24,7 @@
 #include <iostream>
 #include <ranges>
 #include <string_view>
+#include <utility>
 
 namespace {
 
@@ -73,6 +76,14 @@ void errorsRetainStructuredContext() {
                      .with_context("operation", "rename");
     CHECK(error.context.size() == 2U);
     CHECK(error.context.front().key == "source_id");
+
+    namespace core = trackknife::core;
+    const core::Result<int> failed =
+        core::fail(core::ErrorCode::conflict, "source revision changed",
+                   {{"source_id", "abc"}, {"operation", "rename"}});
+    CHECK(!failed && failed.error() == error);
+    const core::Result<void> stopped = core::fail(core::ErrorCode::cancelled, "cancelled");
+    CHECK(!stopped && stopped.error().context.empty());
 }
 
 void unicodeSimpleCaseComparisonIsDeterministic() {
@@ -547,7 +558,46 @@ void aRenumberedFileIsTheSameWhereInodesAreUnstable() {
     std::filesystem::remove(path);
 }
 
+void socketWritesPreserveBinaryData() {
+    using namespace trackknife::core;
+    std::array<int, 2> sockets{-1, -1};
+    CHECK(socketpair_cloexec(AF_UNIX, SOCK_STREAM, 0, sockets.data()) == 0);
+    FileDescriptor writer{sockets[0]}, reader{sockets[1]};
+    constexpr std::string_view payload{"a\0b", 3};
+    CHECK(send_all(writer.get(), {}));
+    CHECK(send_all(writer.get(), payload));
+    CHECK(writer.close());
+    std::array<char, payload.size()> received{};
+    CHECK(::recv(reader.get(), received.data(), received.size(), MSG_WAITALL) == 3);
+    CHECK((std::string_view{received.data(), received.size()} == payload));
+    CHECK(!send_all(-1, payload));
+}
+
+void fileDescriptorsHaveOneOwner() {
+    using trackknife::core::FileDescriptor;
+    FileDescriptor other{::open("/dev/null", O_RDONLY | O_CLOEXEC)};
+    const int replaced = other.get();
+    int original = -1;
+    {
+        FileDescriptor file{::open("/dev/null", O_RDONLY | O_CLOEXEC)};
+        CHECK(file.valid() && other.valid());
+        original = file.get();
+        FileDescriptor moved{std::move(file)};
+        CHECK(moved.get() == original);
+        other = std::move(moved);
+        CHECK(other.get() == original);
+        CHECK(::fcntl(replaced, F_GETFD) == -1 && errno == EBADF);
+    }
+    // Both previous owners have been destroyed. Only other can close it.
+    CHECK(::fcntl(original, F_GETFD) >= 0);
+    CHECK(other.close());
+    CHECK(!other.valid() && ::fcntl(original, F_GETFD) == -1 && errno == EBADF);
+    CHECK(other.close());
+}
+
 int main() {
+    socketWritesPreserveBinaryData();
+    fileDescriptorsHaveOneOwner();
     aRenumberedFileIsTheSameWhereInodesAreUnstable();
     modesTheFilesystemRefusesAreKept();
     stableIdsRoundTrip();

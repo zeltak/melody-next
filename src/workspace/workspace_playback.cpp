@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
+#include "bench/engine_list_sync.hpp"
+#include "trackknife/engine/catalogue.hpp"
 #include "workspace/library_browser.hpp"
+#include "workspace/plugins.hpp"
 #include "workspace/workspace.hpp"
 
 #include "bench/bench_main_window_helpers.hpp"
@@ -18,100 +21,24 @@
 #include <vector>
 
 namespace trackknife::bench {
-namespace {
-
-// Reads the row's projected ReplayGain values at one provenance layer:
-// the last value wins, mirroring the CUE remark policy.
-[[nodiscard]] std::optional<formats::ReplayGainInfo>
-projected_replay_gain(const LocalTrackRow& row, const metadata::FieldProvenance provenance) {
-    const auto last_value =
-        [&row, provenance](const std::string_view name) -> std::optional<std::string> {
-        const auto canonical = metadata::canonicalize_field_name(name);
-        std::optional<std::string> value;
-        for (const auto& field : row.metadata.fields) {
-            if (field.provenance == provenance && field.canonical_name == canonical &&
-                !field.values.empty()) {
-                value = field.values.back();
-            }
-        }
-        return value;
-    };
-    formats::ReplayGainInfo info;
-    if (const auto text = last_value("REPLAYGAIN_TRACK_GAIN")) {
-        info.track_gain_db = formats::parse_replay_gain_decibels(*text);
-    }
-    if (const auto text = last_value("REPLAYGAIN_TRACK_PEAK")) {
-        info.track_peak = formats::parse_replay_gain_peak(*text);
-    }
-    if (const auto text = last_value("REPLAYGAIN_ALBUM_GAIN")) {
-        info.album_gain_db = formats::parse_replay_gain_decibels(*text);
-    }
-    if (const auto text = last_value("REPLAYGAIN_ALBUM_PEAK")) {
-        info.album_peak = formats::parse_replay_gain_peak(*text);
-    }
-    if (!info.track_gain_db && !info.album_gain_db) {
-        return std::nullopt;
-    }
-    return info;
-}
-
-// The playback override only the window knows: a CUE track's sheet-carried
-// REM values. The engine reads the file's own tags and its `.tkmeta` sidecar
-// for itself.
-[[nodiscard]] std::optional<formats::ReplayGainInfo>
-local_replay_gain_override(const LocalTrackRow& row) {
-    if (row.logical_reference && row.logical_reference->starts_with("cue-v1")) {
-        return projected_replay_gain(row, metadata::FieldProvenance::segment);
-    }
-    return std::nullopt;
-}
-
-} // namespace
-
 std::vector<persistence::EngineListItem> Workspace::engineItemsOf(const ListTab& tab) {
     std::vector<persistence::EngineListItem> items;
     items.reserve(tab.model->rows().size());
     for (const auto& row : tab.model->rows()) {
-        persistence::EngineListItem item;
-        item.entry_id = row.entry_id;
-        item.raw_path = row.raw_path;
-        item.logical_reference = row.logical_reference;
-        if (row.segment) {
-            item.segment = persistence::ListItemSegment{.start_sample = row.segment->start_sample,
-                                                        .end_sample = row.segment->end_sample};
-        }
-        if (row.selection.stream_index || row.selection.subsong_index) {
-            item.source_selection = persistence::ListItemSourceSelection{
-                .audio_stream_index = row.selection.stream_index,
-                .subsong_index = row.selection.subsong_index};
-        }
-        item.duration_ms = row.duration_ms;
-        item.title = row.title;
-        item.artist = row.artist;
-        item.album = row.album;
-        item.album_artist = row.album_artist;
-        item.date = row.date;
-        if (const auto gain = local_replay_gain_override(row)) {
-            item.replay_gain = persistence::ListItemReplayGain{.track_gain_db = gain->track_gain_db,
-                                                               .track_peak = gain->track_peak,
-                                                               .album_gain_db = gain->album_gain_db,
-                                                               .album_peak = gain->album_peak};
-        }
-        items.push_back(std::move(item));
+        items.push_back({.entry_id = row.entry_id,
+                         .raw_path = row.raw_path,
+                         .logical_reference = row.logical_reference,
+                         .segment = row.segment,
+                         .source_selection = persistence::explicit_selection(row.selection),
+                         .duration_ms = row.duration_ms,
+                         .title = row.title,
+                         .artist = row.artist,
+                         .album = row.album,
+                         .album_artist = row.album_artist,
+                         .date = row.date,
+                         .replay_gain = cueReplayGain(row)});
     }
     return items;
-}
-
-EngineListSync::ItemsOf Workspace::engineItems() {
-    return
-        [this](
-            const core::StableId& id) -> std::optional<std::vector<persistence::EngineListItem>> {
-            const auto* tab = tabForDocument(id);
-            if (tab == nullptr) {
-                return std::nullopt;
-            }
-            return engineItemsOf(*tab);
-        };
 }
 
 namespace {
@@ -217,60 +144,6 @@ void Workspace::applyLocalPlaybackModes() {
     view_->refreshLocalPlaybackControls();
 }
 
-void Workspace::syncEngineRequests() {
-    // Asks go to the engine whose files they are, and only while it is the
-    // one playing: the other would be asked for paths it does not have. No
-    // asks at all are stated to whichever engine plays -- it may hold some
-    // from before, saved across its own restart, and would play them.
-    const auto* playing = linkOf(transport_);
-    if (!playingOnEngine() || playing == nullptr) {
-        return;
-    }
-    // Not before the engine's own Up Next is known -- what another
-    // client asked for while this window was away is not overwritten.
-    if (!engine_requests_known_) {
-        return;
-    }
-    if (playing->key != up_next_engine_ && !playback_.requests.pending().empty()) {
-        return;
-    }
-    std::vector<LocalTrackRow> rows;
-    std::vector<std::optional<formats::ReplayGainInfo>> gains;
-    QString stated;
-    for (const auto& entry : playback_.requests.pending()) {
-        stated += QString::fromStdString(entry.source.entry_id.to_string());
-        gains.push_back(local_replay_gain_override(entry.source));
-        rows.push_back(entry.source);
-    }
-    if (engine_requests_ == stated) {
-        return;
-    }
-    engine_requests_ = stated;
-    transport_->setRequests(rows, gains);
-}
-
-namespace {
-
-// A queue as the window knows the engine holds it.
-[[nodiscard]] std::vector<persistence::ListEntryPrint>
-queue_prints(const std::vector<LocalTrackRow>& rows) {
-    std::vector<persistence::ListEntryPrint> prints;
-    prints.reserve(rows.size());
-    for (const auto& row : rows) {
-        prints.push_back({.entry = row.entry_id, .print = EnginePlayback::queuePrint(row)});
-    }
-    return prints;
-}
-
-[[nodiscard]] bool same_queue(const std::optional<std::vector<persistence::ListEntryPrint>>& held,
-                              const std::vector<persistence::ListEntryPrint>& wanted) {
-    return held && std::ranges::equal(*held, wanted, [](const auto& a, const auto& b) {
-               return a.entry == b.entry && a.print == b.print;
-           });
-}
-
-} // namespace
-
 void Workspace::syncEngineQueue() {
     if (!playingOnEngine()) {
         return;
@@ -280,8 +153,8 @@ void Workspace::syncEngineQueue() {
         return;
     }
     const auto& rows = tab->model->rows();
-    auto stated = queue_prints(rows);
-    if (same_queue(engine_queue_, stated)) {
+    auto stated = EnginePlayback::queuePrints(rows);
+    if (engine_queue_ == stated) {
         return;
     }
     // What the engine held before this, for the edits from it to what shows.
@@ -305,21 +178,14 @@ void Workspace::syncEngineQueue() {
         // an entry it no longer holds (consumed meanwhile) not brought back;
         // whole, in parts, when that is not known or the engine is older.
         const auto& shown = playing->model->rows();
-        std::vector<std::optional<formats::ReplayGainInfo>> overrides;
-        overrides.reserve(shown.size());
-        for (const auto& row : shown) {
-            overrides.push_back(local_replay_gain_override(row));
-        }
         if (before) {
-            playback->editQueue(*before, shown, overrides, document_text(id));
+            playback->editQueue(*before, shown, document_text(id));
         } else {
-            playback->replaceQueue(shown, overrides, document_text(id));
+            playback->replaceQueue(shown, document_text(id));
         }
     };
     if (list_sync_ != nullptr) {
-        list_sync_->sendNow(
-            persistence::ListDocumentWrite{.document = headerOf(*tab), .items = true},
-            engineItems(), replace);
+        list_sync_->sendNow(tab->document, replace);
     } else {
         replace(false);
     }
@@ -366,8 +232,8 @@ void Workspace::adoptEngineQueue(std::vector<LocalTrackRow> held) {
         }
         merged.push_back(std::move(fresh));
     }
-    auto stated = queue_prints(merged);
-    if (same_queue(engine_queue_, stated)) {
+    auto stated = EnginePlayback::queuePrints(merged);
+    if (engine_queue_ == stated) {
         return;
     }
     engine_queue_ = std::move(stated);
@@ -448,7 +314,7 @@ void Workspace::reattachToQueue(std::vector<LocalTrackRow> rows) {
                 core::display_raw_path(row.raw_path.substr(row.raw_path.find_last_of('/') + 1));
         }
     }
-    auto stated = queue_prints(rows);
+    auto stated = EnginePlayback::queuePrints(rows);
     const auto* playing_engine = linkOf(transport_);
     auto* tab = playingTab(playing_engine != nullptr ? playing_engine->key : EngineKey::local());
     if (tab == nullptr) {
@@ -503,6 +369,15 @@ void Workspace::followPlayback(EnginePlayback* playback, const bool stop_other) 
         }
     }
     transport_ = playback;
+    resetPlaybackTracking();
+    view_->refreshTransport();
+    // The modes and ReplayGain are offered by the engine that plays: drawn
+    // for this one, not left as they were drawn for the last -- or for none,
+    // before any was connected, which left them greyed out.
+    view_->refreshLocalPlaybackControls();
+}
+
+void Workspace::resetPlaybackTracking() {
     // What the window knew about the other engine says nothing about this one.
     playback_.anchors = {};
     playback_.row = -1;
@@ -513,12 +388,6 @@ void Workspace::followPlayback(EnginePlayback* playback, const bool stop_other) 
     engine_consumed_.clear();
     engine_queue_revision_ = 0;
     engine_requests_revision_.reset();
-    engine_requests_known_ = false;
-    view_->refreshTransport();
-    // The modes and ReplayGain are offered by the engine that plays: drawn
-    // for this one, not left as they were drawn for the last -- or for none,
-    // before any was connected, which left them greyed out.
-    view_->refreshLocalPlaybackControls();
 }
 
 void Workspace::rememberEngineState(EnginePlayback* playback) {
@@ -581,8 +450,7 @@ int Workspace::resolvePlaybackRow(const ListTab* tab) const {
     if (tab == nullptr) {
         return -1;
     }
-    const LocalListPlaybackView list{*tab->model};
-    return playback_.resolveRow(list);
+    return playback_.resolveRow(*tab->model);
 }
 
 void Workspace::playRow(ListTab& tab, const int row) {
@@ -621,18 +489,10 @@ void Workspace::playRow(ListTab& tab, const int row) {
         }
         // Not on the engine as it is shown here -- a saved list's unsaved
         // edits, a conflict -- so its rows are the queue.
-        const auto& shown = playing->model->rows();
-        std::vector<std::optional<formats::ReplayGainInfo>> overrides;
-        overrides.reserve(shown.size());
-        for (const auto& source_row : shown) {
-            overrides.push_back(local_replay_gain_override(source_row));
-        }
-        playback->play(shown, overrides, entry, document_text(id));
+        playback->play(playing->model->rows(), entry, document_text(id));
     };
     if (list_sync_ != nullptr) {
-        list_sync_->sendNow(
-            persistence::ListDocumentWrite{.document = headerOf(tab), .items = true}, engineItems(),
-            play);
+        list_sync_->sendNow(tab.document, play);
     } else {
         play(false);
     }
@@ -733,14 +593,7 @@ ListTab* Workspace::playingTab(const EngineKey& engine) {
             return tab.get();
         }
     }
-    auto* tab = addList(persistence::ListDocument{.id = core::StableId::random(),
-                                                  .kind = persistence::ListKind::scratch,
-                                                  .name = name,
-                                                  .pinned = false,
-                                                  .dirty = false,
-                                                  .items = {},
-                                                  .engine = engine.stored()},
-                        true);
+    auto* tab = addScratchList(name, engine, true);
     schedulePersist();
     return tab;
 }
@@ -758,14 +611,7 @@ ListTab* Workspace::engineTab(EngineLink& engine) {
     }
     // Opened on first connection, named after the engine so it reads as a
     // place rather than a list.
-    auto* tab = addList(persistence::ListDocument{.id = core::StableId::random(),
-                                                  .kind = persistence::ListKind::scratch,
-                                                  .name = utf8Bytes(engine.catalogue->name()),
-                                                  .pinned = false,
-                                                  .dirty = false,
-                                                  .items = {},
-                                                  .engine = engine.key.stored()},
-                        false);
+    auto* tab = addScratchList(utf8Bytes(engine.catalogue->name()), engine.key, false);
     schedulePersist();
     return tab;
 }
@@ -786,10 +632,31 @@ Workspace::lyricsOfPlaying(const EnginePlayback::State& state) {
     if (raw_path.empty()) {
         return std::nullopt;
     }
-    std::shared_ptr<engine::Catalogue> catalogue{source->openDeferred()};
+    auto catalogue = source->openDeferred();
     return QtConcurrent::run([catalogue = std::move(catalogue), raw_path = std::move(raw_path)] {
         return catalogue->lyrics(raw_path);
     });
+}
+
+PluginEngine Workspace::pluginEngine(const EngineLink& source) const {
+    return {.name = engineName(source.key),
+            .address = source.key.isLocal() ? QString{} : source.setting.address,
+            .here = source.key.isLocal()};
+}
+
+PluginLibrary Workspace::pluginLibrary(const EngineKey& engine) const {
+    const auto* source = link(engine);
+    if (source == nullptr) {
+        return {.engine = {.name = engineName(engine), .address = {}}, .music_folders = {}};
+    }
+    PluginLibrary library{.engine = pluginEngine(*source), .music_folders = {}};
+    if (source->browser) {
+        library.music_folders = source->browser->rootPaths();
+    }
+    if (source->catalogue != nullptr) {
+        library.engine.name = source->catalogue->name();
+    }
+    return library;
 }
 
 std::optional<QFuture<PluginPanelLibrary>> Workspace::pluginLibraryOf(const std::string& raw_path,
@@ -800,13 +667,13 @@ std::optional<QFuture<PluginPanelLibrary>> Workspace::pluginLibraryOf(const std:
     if (!playingOnEngine() || source == nullptr || raw_path.empty()) {
         return std::nullopt;
     }
-    std::shared_ptr<engine::Catalogue> catalogue{source->openDeferred()};
+    auto catalogue = source->openDeferred();
     // The artist's albums are the library's, wherever the file plays.
     std::shared_ptr<engine::Catalogue> library;
     std::vector<std::string> folders;
     if (const auto* holder = this->link(libraryKey()); artist_albums && holder != nullptr) {
         if (auto* held = catalogueOf(holder->key)) {
-            library = std::shared_ptr<engine::Catalogue>{held->openDeferred()};
+            library = held->openDeferred();
         }
         if (holder->browser) {
             folders = holder->browser->rootPaths();

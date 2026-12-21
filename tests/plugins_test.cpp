@@ -37,6 +37,7 @@ class PluginsTest final : public QObject {
     void settingsAreReadKeptAndHandedOn();
     void richerSettingsAndDirectoriesAreHandedOn();
     void pluginHostCachesAndBoundsActions();
+    void providerSearchStopsWithItsCaller();
     void panelsAreReadAndTheirAnswersToo();
     void panelsAreToldTheLibrary();
     void panelsHaveControls();
@@ -78,24 +79,13 @@ void writeFile(const QString& path, const QByteArray& content, const bool execut
     }
 }
 
-[[nodiscard]] PluginOutcome run(const Plugin& plugin, const PluginAction& action,
+[[nodiscard]] PluginOutcome run(const Plugin& plugin, const auto& command,
                                 const QByteArray& input) {
     std::optional<PluginOutcome> outcome;
     QObject context;
-    runPluginAction(plugin, action, input, &context,
-                    [&outcome](PluginOutcome done) { outcome = std::move(done); });
-    if (!QTest::qWaitFor([&outcome] { return outcome.has_value(); }, 10'000)) {
-        return PluginOutcome{.succeeded = false, .text = QStringLiteral("never answered")};
-    }
-    return *outcome;
-}
-
-[[nodiscard]] PluginOutcome runTrigger(const Plugin& plugin, const PluginTrigger& trigger,
-                                       const QByteArray& input) {
-    std::optional<PluginOutcome> outcome;
-    QObject context;
-    runPluginTrigger(plugin, trigger, input, &context,
-                     [&outcome](PluginOutcome done) { outcome = std::move(done); });
+    pluginProgram(plugin, command).start(input, context, [&outcome](PluginOutcome done) {
+        outcome = std::move(done);
+    });
     if (!QTest::qWaitFor([&outcome] { return outcome.has_value(); }, 10'000)) {
         return PluginOutcome{.succeeded = false, .text = QStringLiteral("never answered")};
     }
@@ -419,14 +409,7 @@ void PluginsTest::theExamplePluginReads() {
                                 std::nullopt, {}, pluginSettings(*about_panel), library, action);
     };
     const auto ask_about = [&](const QByteArray& input) {
-        return run(*about_panel,
-                   PluginAction{.id = QStringLiteral("about"),
-                                .label = QStringLiteral("About"),
-                                .scope = PluginAction::Scope::tracks,
-                                .run = about_panel->panels.front().run,
-                                .result = PluginAction::Result::none,
-                                .timeout_seconds = 30},
-                   input);
+        return run(*about_panel, about_panel->panels.front(), input);
     };
     // What the missing section shows: its badges, then its albums.
     const auto shown_after = [&](std::optional<PluginPanelAction> action) {
@@ -895,6 +878,7 @@ void PluginsTest::settingsAreReadKeptAndHandedOn() {
     QFile::remove(pluginSecretsFile());
     auto told = pluginSettings(*plugin);
     QCOMPARE(told.value(QStringLiteral("url")).toString(), QStringLiteral("http://localhost:8080"));
+    QVERIFY(told.value(QStringLiteral("token")).isString());
     QCOMPARE(told.value(QStringLiteral("token")).toString(), QString{});
     QCOMPARE(told.value(QStringLiteral("verbose")).toBool(false), true);
     QCOMPARE(told.value(QStringLiteral("mode")).toString(), QStringLiteral("b"));
@@ -923,6 +907,15 @@ void PluginsTest::settingsAreReadKeptAndHandedOn() {
     QCOMPARE(told.value(QStringLiteral("token")).toString(), QStringLiteral("s3cret"));
     QCOMPARE(told.value(QStringLiteral("verbose")).toBool(true), false);
     QCOMPARE(told.value(QStringLiteral("mode")).toString(), QStringLiteral("b"));
+
+    // A reload reads all plugins at once. A setting with the same key
+    // in the next plugin has its own value, including secrets.
+    auto other = *plugin;
+    other.name = QStringLiteral("another");
+    const auto batch = pluginSettings(std::vector<Plugin>{*plugin, other});
+    QCOMPARE(batch.at(plugin->name), told);
+    QCOMPARE(batch.at(other.name), pluginSettings(other));
+    QCOMPARE(batch.at(other.name).value(QStringLiteral("token")).toString(), QString{});
 
     // Handed to a run with the rest.
     const auto input =
@@ -990,10 +983,17 @@ void PluginsTest::richerSettingsAndDirectoriesAreHandedOn() {
     QCOMPARE(told.value(QStringLiteral("notes")).toString(), QStringLiteral("line1\nline2"));
     QCOMPARE(told.value(QStringLiteral("export_dir")).toString(), QStringLiteral("/tmp/out"));
 
+    const auto every = QStringLiteral("every");
+    QSettings{}.setValue(pluginSettingKey(plugin->name, every), QStringLiteral("invalid"));
+    QCOMPARE(pluginSettingValues(*plugin).value(every).toInt(), 45);
+    QCOMPARE(pluginSettings(*plugin).value(every).toInt(), 45);
+    QCOMPARE(pluginTriggerMinutes(*plugin, plugin->triggers.front()), 45);
+
     // Stored number is clamped to [min, max] and reflected in trigger interval.
     QSettings{}.setValue(pluginSettingKey(QStringLiteral("richer"), QStringLiteral("every")),
                          99999);
-    QCOMPARE(pluginSettings(*plugin).value(QStringLiteral("every")).toInt(), 10080);
+    QCOMPARE(pluginSettingValues(*plugin).value(every).toInt(), 10080);
+    QCOMPARE(pluginSettings(*plugin).value(every).toInt(), 10080);
     QCOMPARE(pluginTriggerMinutes(*plugin, plugin->triggers.front()), 10080);
     QSettings{}.setValue(pluginSettingKey(QStringLiteral("richer"), QStringLiteral("every")), 0);
     QCOMPARE(pluginTriggerMinutes(*plugin, plugin->triggers.front()), 0);
@@ -1113,8 +1113,8 @@ wait
                             .timeout_seconds = 30};
     auto context = std::make_unique<QObject>();
     bool called = false;
-    runPluginAction(p, hang, pluginInput(hang, PluginEngine{}, {}, {}, {}), context.get(),
-                    [&called](PluginOutcome) { called = true; });
+    pluginProgram(p, hang).start(pluginInput(hang, PluginEngine{}, {}, {}, {}), *context,
+                                 [&called](PluginOutcome) { called = true; });
     QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(pid_file) && QFileInfo{pid_file}.size() > 0, 5'000);
     QFile pid_in{pid_file};
     QVERIFY(pid_in.open(QIODevice::ReadOnly));
@@ -1206,7 +1206,7 @@ echo ok
     const auto& action = host.plugin(QStringLiteral("bounded"))->actions.front();
     for (int i = 0; i < 5; ++i) {
         host.enqueueAction(*host.plugin(QStringLiteral("bounded")), action,
-                           pluginInput(action, PluginEngine{}, {}, {}, {}), &context,
+                           pluginInput(action, PluginEngine{}, {}, {}, {}), context,
                            [&finished](PluginOutcome outcome) {
                                QVERIFY2(outcome.succeeded, qPrintable(outcome.text));
                                ++finished;
@@ -1226,12 +1226,75 @@ echo ok
     }
     QVERIFY2(max_seen <= 2 && max_seen >= 1, qPrintable(QString::number(max_seen)));
 
+    // Cancellation frees occupied slots immediately and skips queued work for
+    // the same context. The next live request still gets its answer.
+    {
+        QObject cancelled;
+        for (int i = 0; i < 3; ++i) {
+            host.enqueueAction(*plugin, action, {}, cancelled,
+                               [](PluginOutcome) { QFAIL("cancelled action answered"); });
+        }
+        host.enqueueAction(*plugin, action, {}, context, [&finished](PluginOutcome answer) {
+            QVERIFY(answer.succeeded);
+            ++finished;
+        });
+        QCOMPARE(host.queuedActionCount(), 2);
+    }
+    QCOMPARE(host.activeActionCount(), 1);
+    QCOMPARE(host.queuedActionCount(), 0);
+    QTRY_COMPARE(finished, 6);
+    QCOMPARE(host.activeActionCount(), 0);
+
     QSettings{}.remove(QStringLiteral("plugins"));
     if (previous_path.isEmpty()) {
         qunsetenv("MELODY_PLUGIN_PATH");
     } else {
         qputenv("MELODY_PLUGIN_PATH", previous_path);
     }
+}
+
+void PluginsTest::providerSearchStopsWithItsCaller() {
+    QTemporaryDir folder;
+    QVERIFY(folder.isValid());
+    writeFile(folder.filePath(QStringLiteral("empty")), "#!/bin/sh\ncat >/dev/null\necho '{}'\n",
+              true);
+    QString problem;
+    const auto plugin = parsePluginManifest(
+        R"({"schema":1,"name":"Search","providers":[
+          {"id":"one","provides":"discography","run":["./empty"]},
+          {"id":"two","provides":"discography","run":["./empty"]}]})",
+        folder.path(), &problem);
+    QVERIFY2(plugin, qPrintable(problem));
+    std::deque<PluginHost::Provided> providers;
+    for (const auto& provider : plugin->providers) {
+        providers.push_back({.plugin = *plugin, .provider = provider});
+    }
+    PluginHost host;
+    auto context = std::make_unique<QObject>();
+    QStringList asked;
+    bool exhausted = false;
+    PluginHost::ProviderQuery query;
+    query.input = [&asked](const PluginHost::Provided& provider, const QJsonObject&) {
+        asked << provider.provider.id;
+        return QByteArray("{}");
+    };
+    query.accept = [](const QString&, const PluginOutcome&) { return false; };
+    query.exhausted = [&exhausted] { exhausted = true; };
+    host.askProviders(providers, *context, query);
+    QTRY_VERIFY(exhausted);
+    QCOMPARE(asked, (QStringList{QStringLiteral("one"), QStringLiteral("two")}));
+
+    // The first reply can close the panel before the next provider starts.
+    asked.clear();
+    exhausted = false;
+    query.accept = [&context](const QString&, const PluginOutcome&) {
+        context.reset();
+        return false;
+    };
+    host.askProviders(providers, *context, query);
+    QTRY_VERIFY(!context);
+    QCOMPARE(asked, QStringList{QStringLiteral("one")});
+    QVERIFY(!exhausted);
 }
 
 // A panel in a manifest, the answer it gives, and what it is told.
@@ -1418,13 +1481,7 @@ void PluginsTest::providersAreReadAndTheirLyricsToo() {
     writeFile(kept + QLatin1Char('/') + QString::fromLatin1(key),
               R"({"lyrics": "[00:12.00]You are my sweetest downfall"})");
     qputenv("XDG_CACHE_HOME", QFile::encodeName(cache.path()));
-    const auto answered = run(*official,
-                              PluginAction{.id = QStringLiteral("lyrics"),
-                                           .label = QStringLiteral("Lyrics"),
-                                           .scope = PluginAction::Scope::tracks,
-                                           .run = official->providers.front().run,
-                                           .result = PluginAction::Result::none,
-                                           .timeout_seconds = 30},
+    const auto answered = run(*official, official->providers.front(),
                               pluginProviderInput(official->providers.front(), PluginEngine{},
                                                   PluginTrack{.path = "/srv/music/A/01.flac",
                                                               .title = "Samson",
@@ -1933,6 +1990,15 @@ void PluginsTest::triggersAreReadAndTold() {
     const auto refused = [&read, &problem](const QString& triggers) {
         return !read(triggers).has_value() && !problem.isEmpty();
     };
+    const auto schedule =
+        QStringLiteral(R"({"id":"weekly","on":"every","every":%1,"run":["./x"],"timeout":%2})");
+    const auto weekly = read(schedule.arg(10080).arg(21600));
+    QVERIFY2(weekly.has_value(), qPrintable(problem));
+    QCOMPARE(weekly->triggers.front().timeout_seconds, 21600);
+    QCOMPARE(pluginTriggerMinutes(*weekly, weekly->triggers.front()), 10080);
+    QVERIFY(refused(schedule.arg(10081).arg(21600)));
+    QVERIFY(refused(schedule.arg(10080).arg(21601)));
+    QVERIFY(refused(QStringLiteral(R"({"id":"x","on":"start","run":["./x",12]})")));
     QVERIFY(refused(QStringLiteral(R"({"on": "start", "run": ["./x"]})")));
     QVERIFY(refused(QStringLiteral(R"({"id": "x", "on": "sometimes", "run": ["./x"]})")));
     QVERIFY(refused(QStringLiteral(R"({"id": "x", "on": [], "run": ["./x"]})")));
@@ -2031,13 +2097,7 @@ esac
                                {QStringLiteral("name"), QStringLiteral("Bo")},
                                {QStringLiteral("server_password"), QString{}}};
     const auto show = [&](const std::optional<PluginPanelAction>& action) {
-        const auto shown = run(*together,
-                               PluginAction{.id = QStringLiteral("room"),
-                                            .label = QStringLiteral("Room"),
-                                            .scope = PluginAction::Scope::tracks,
-                                            .run = room_panel.run,
-                                            .result = PluginAction::Result::none,
-                                            .timeout_seconds = 15},
+        const auto shown = run(*together, room_panel,
                                pluginPanelInput(room_panel, nas, std::nullopt, std::nullopt, {},
                                                 settings, {}, action));
         QString why;
@@ -2149,10 +2209,10 @@ void PluginsTest::theScriptsPluginRunsTheCommandsSet() {
                                                   .date = "2001",
                                                   .track_number = {}}},
                                      {"/srv/music"});
-    const auto added = runTrigger(
-        *scripts, trigger(QStringLiteral("albums")),
-        pluginTriggerInput(trigger(QStringLiteral("albums")), PluginTrigger::When::albums_added,
-                           PluginEngine{}, albums, {"/srv/music"}, pluginSettings(*scripts)));
+    const auto added =
+        run(*scripts, trigger(QStringLiteral("albums")),
+            pluginTriggerInput(trigger(QStringLiteral("albums")), PluginTrigger::When::albums_added,
+                               PluginEngine{}, albums, {"/srv/music"}, pluginSettings(*scripts)));
     QVERIFY2(added.succeeded, qPrintable(added.text));
     QFile lines{said};
     QVERIFY(lines.open(QIODevice::ReadOnly));
@@ -2161,21 +2221,21 @@ void PluginsTest::theScriptsPluginRunsTheCommandsSet() {
                             "/srv/music/C/D|D|albums-added\n"));
 
     // A command that fails says so, with what it printed.
-    const auto changed = runTrigger(
-        *scripts, trigger(QStringLiteral("library")),
-        pluginTriggerInput(trigger(QStringLiteral("library")), PluginTrigger::When::library_changed,
-                           PluginEngine{}, {}, {}, pluginSettings(*scripts)));
+    const auto changed = run(*scripts, trigger(QStringLiteral("library")),
+                             pluginTriggerInput(trigger(QStringLiteral("library")),
+                                                PluginTrigger::When::library_changed,
+                                                PluginEngine{}, {}, {}, pluginSettings(*scripts)));
     QVERIFY(!changed.succeeded);
     // None set: nothing runs -- but asked by hand, it says what to set.
     const auto started =
-        runTrigger(*scripts, trigger(QStringLiteral("start")),
-                   pluginTriggerInput(trigger(QStringLiteral("start")), PluginTrigger::When::start,
-                                      PluginEngine{}, {}, {}, pluginSettings(*scripts)));
+        run(*scripts, trigger(QStringLiteral("start")),
+            pluginTriggerInput(trigger(QStringLiteral("start")), PluginTrigger::When::start,
+                               PluginEngine{}, {}, {}, pluginSettings(*scripts)));
     QVERIFY2(started.succeeded, qPrintable(started.text));
     const auto by_hand =
-        runTrigger(*scripts, trigger(QStringLiteral("hand")),
-                   pluginTriggerInput(trigger(QStringLiteral("hand")), PluginTrigger::When::hand,
-                                      PluginEngine{}, {}, {}, pluginSettings(*scripts)));
+        run(*scripts, trigger(QStringLiteral("hand")),
+            pluginTriggerInput(trigger(QStringLiteral("hand")), PluginTrigger::When::hand,
+                               PluginEngine{}, {}, {}, pluginSettings(*scripts)));
     QVERIFY(!by_hand.succeeded);
     QVERIFY2(by_hand.text.contains(QStringLiteral("No command is set")), qPrintable(by_hand.text));
     QSettings{}.remove(QStringLiteral("plugins"));

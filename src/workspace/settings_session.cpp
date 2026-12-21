@@ -127,14 +127,6 @@ SettingsSession::SettingsSession(QObject* parent) : QObject(parent) {
 
 SettingsSession::~SettingsSession() = default;
 
-QStringList SettingsSession::pageTitles() {
-    return {QStringLiteral("General"),           QStringLiteral("Playback"),
-            QStringLiteral("Engines"),           QStringLiteral("File operations"),
-            QStringLiteral("Ratings"),           QStringLiteral("Covers"),
-            QStringLiteral("Metadata services"), QStringLiteral("Plugins"),
-            QStringLiteral("Scrobbling"),        QStringLiteral("Shortcuts")};
-}
-
 QString SettingsSession::saveNote(const Page page) {
     if (page == Page::engine) {
         return QStringLiteral("Music folder changes save immediately. Cancel does not undo "
@@ -243,14 +235,6 @@ bool SettingsSession::bufferCustom() const {
 
 // The engines elsewhere.
 
-QStringList SettingsSession::engineLabels() const {
-    QStringList labels;
-    for (const auto& engine : engines_) {
-        labels.push_back(engine.address.isEmpty() ? QStringLiteral("New engine") : engine.label());
-    }
-    return labels;
-}
-
 RemoteEngineSetting SettingsSession::engine() const {
     return engine_current_ >= 0 && engine_current_ < static_cast<int>(engines_.size())
                ? engines_[static_cast<std::size_t>(engine_current_)]
@@ -275,27 +259,16 @@ void SettingsSession::selectEngine(const int row) {
 }
 
 bool SettingsSession::addEngineAt(const QString& typed) {
-    auto address = typed.trimmed();
-    if (address.isEmpty() || address.contains(QLatin1Char(' ')) ||
-        address.startsWith(QLatin1Char(':'))) {
+    const auto address = typedEngineAddress(typed);
+    if (address.isEmpty()) {
         return false;
     }
-    // An engine's port, when none is said.
-    if (const auto colon = address.lastIndexOf(QLatin1Char(':')); colon < 0) {
-        address += QStringLiteral(":6600");
-    } else {
-        bool number = false;
-        const auto port = address.mid(colon + 1).toInt(&number);
-        if (!number || port < 1 || port > 65535) {
-            return false;
-        }
-    }
     const auto known = std::ranges::find(engines_, address, &RemoteEngineSetting::address);
+    const auto index = static_cast<int>(known - engines_.begin());
     if (known == engines_.end()) {
         engines_.push_back(RemoteEngineSetting{.address = address, .id = {}, .name = {}});
     }
-    selectEngine(static_cast<int>(
-        std::ranges::find(engines_, address, &RemoteEngineSetting::address) - engines_.begin()));
+    selectEngine(index);
     emit changed();
     return true;
 }
@@ -314,6 +287,18 @@ void SettingsSession::removeEngine() {
 }
 
 // Saving.
+
+void SettingsSession::saveChanges(const QVariantMap& before) {
+    QSettings settings;
+    for (auto entry = values_.cbegin(); entry != values_.cend(); ++entry) {
+        if (entry.value() == before.value(entry.key()))
+            continue;
+        const auto& value = entry.value();
+        settings.setValue(entry.key(), value.typeId() == QMetaType::QString
+                                           ? QVariant(value.toString().trimmed())
+                                           : value);
+    }
+}
 
 std::optional<SettingsSession::Page> SettingsSession::save() {
     QSettings settings;

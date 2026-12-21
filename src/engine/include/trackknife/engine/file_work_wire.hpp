@@ -3,8 +3,8 @@
 #pragma once
 
 #include "trackknife/core/error.hpp"
-#include "trackknife/core/local_sources.hpp"
 #include "trackknife/core/result.hpp"
+#include "trackknife/engine/revision_wire.hpp"
 #include "trackknife/formats/decoder.hpp"
 #include "trackknife/loudness/scan.hpp"
 #include "trackknife/metadata/artwork.hpp"
@@ -19,7 +19,7 @@
 #include "trackknife/operations/output_path_preflight.hpp"
 #include "trackknife/operations/preparation_plan.hpp"
 #include "trackknife/operations/undo.hpp"
-#include "trackknife/persistence/saved_presets.hpp"
+#include "trackknife/persistence/saved_profiles.hpp"
 #include "trackknife/protocol/message.hpp"
 
 #include <span>
@@ -41,15 +41,6 @@ using protocol::Json;
 
 [[nodiscard]] Json encode(const core::Error& error);
 [[nodiscard]] core::Result<core::Error> decode_error(const Json& value);
-
-[[nodiscard]] Json encode(const core::LocalSourceRevision& revision);
-[[nodiscard]] core::Result<core::LocalSourceRevision> decode_revision(const Json& value);
-
-[[nodiscard]] Json encode(const formats::AudioSourceSelection& selection);
-[[nodiscard]] core::Result<formats::AudioSourceSelection> decode_selection(const Json& value);
-
-[[nodiscard]] Json encode(const formats::SampleRange& range);
-[[nodiscard]] core::Result<formats::SampleRange> decode_range(const Json& value);
 
 [[nodiscard]] Json encode(const loudness::LoudnessScanItem& item);
 [[nodiscard]] core::Result<loudness::LoudnessScanItem> decode_scan_item(const Json& value);
@@ -74,8 +65,25 @@ using protocol::Json;
 [[nodiscard]] Json encode(const metadata::LocalMetadataRead& read);
 [[nodiscard]] core::Result<metadata::LocalMetadataRead> decode_metadata_read(const Json& value);
 
-// The plan a client previewed and the engine writes. A plan carrying artwork
-// is refused on decoding: artwork is written by the engine from stage 4.
+// A job carries whole files in plan order. Consume the reviewed plan a
+// batch at a time without making a second copy of all its changes.
+class WritePlanParts {
+  public:
+    explicit WritePlanParts(const metadata::MetadataWritePlan& plan)
+        : sources_(plan.sources), sheets_(plan.cue_sheets), sidecars_(plan.sidecars),
+          patch_count_(plan.patch_count) {}
+    [[nodiscard]] bool empty() const {
+        return sources_.empty() && sheets_.empty() && sidecars_.empty();
+    }
+    [[nodiscard]] Json next(std::size_t budget);
+
+  private:
+    std::span<const metadata::MetadataWritePlanSource> sources_;
+    std::span<const metadata::MetadataWritePlanCueSheet> sheets_;
+    std::span<const metadata::MetadataWritePlanSidecar> sidecars_;
+    std::size_t patch_count_;
+};
+
 [[nodiscard]] Json encode(const metadata::MetadataWritePlan& plan);
 [[nodiscard]] core::Result<metadata::MetadataWritePlan> decode_write_plan(const Json& value);
 
@@ -108,10 +116,6 @@ decode_artwork_source(const Json& value);
 [[nodiscard]] Json encode(const operations::ArtworkApplyResult& result);
 [[nodiscard]] core::Result<operations::ArtworkApplyResult>
 decode_artwork_apply_result(const Json& value);
-
-[[nodiscard]] Json encode(const operations::ArtworkApplyProgress& progress);
-[[nodiscard]] core::Result<operations::ArtworkApplyProgress>
-decode_artwork_apply_progress(const Json& value);
 
 // Moves and renames. The path plan is built by the client
 // from the saved layout and destination; the engine observes its filesystem

@@ -121,7 +121,7 @@ struct LastFmAsk {
 // The queue replaced with `paths`, playing from the first.
 [[nodiscard]] core::Result<Json> play_paths(const Catalogue& catalogue, Player& player,
                                             const std::vector<std::string>& paths,
-                                            const std::string& id) {
+                                            const std::string& id, bool require_empty) {
     if (paths.empty()) {
         return std::unexpected(finds_nothing(id));
     }
@@ -136,7 +136,9 @@ struct LastFmAsk {
     const auto count = entries->size();
     // The queue is this rule's selection until it is replaced or
     // edited.
-    player.replace_queue(std::move(*entries), {}, id);
+    if (!player.replace_queue(std::move(*entries), {}, id, require_empty))
+        return core::fail(core::ErrorCode::conflict,
+                          "Another controller started a queue here. Check it before replacing it.");
     if (auto played = player.play_entry(start); !played) {
         return std::unexpected(std::move(played.error()));
     }
@@ -390,9 +392,8 @@ core::Result<void> DynamicRules::remove(const std::string& id) {
         const auto removed =
             std::erase_if(saved_, [&id](const auto& rule) { return rule.id == id; });
         if (removed == 0U) {
-            return std::unexpected(core::Error{.code = core::ErrorCode::not_found,
-                                               .message = "there is no such rule",
-                                               .context = {{.key = "id", .value = id}}});
+            return core::fail(core::ErrorCode::not_found, "there is no such rule",
+                              {{.key = "id", .value = id}});
         }
         store_locked();
     }
@@ -444,18 +445,18 @@ void register_dynamic_rule_methods(protocol::Dispatcher& dispatcher, DynamicRule
         "dynamic.play",
         [&rules, &picker, &catalogue, &player, &jobs](const Json& params) -> core::Result<Json> {
             const auto id = params.value("id", std::string{});
+            const bool require_empty = params.value("require_empty", false);
             auto rule = rules.find(id);
             if (!rule) {
-                return std::unexpected(core::Error{.code = core::ErrorCode::not_found,
-                                                   .message = "there is no such rule",
-                                                   .context = {{.key = "id", .value = id}}});
+                return core::fail(core::ErrorCode::not_found, "there is no such rule",
+                                  {{.key = "id", .value = id}});
             }
             if (rule->from_library()) {
                 auto picked = picker.pick(*rule);
                 if (!picked) {
                     return std::unexpected(std::move(picked.error()));
                 }
-                return play_paths(catalogue, player, picked->paths, id);
+                return play_paths(catalogue, player, picked->paths, id, require_empty);
             }
             // Last.fm takes seconds to answer.
             if (auto ask = lastfm_ask(*rule); !ask) {
@@ -463,12 +464,13 @@ void register_dynamic_rule_methods(protocol::Dispatcher& dispatcher, DynamicRule
             }
             const auto job =
                 jobs.submit("dynamic.play",
-                            [&picker, &catalogue, &player,
+                            [&picker, &catalogue, &player, require_empty,
                              rule = std::move(*rule)](const core::CancellationToken& cancellation,
                                                       const JobRegistry::Reporter&) -> Json {
                                 auto picked = picker.pick(rule, cancellation);
                                 auto played =
-                                    picked ? play_paths(catalogue, player, picked->paths, rule.id)
+                                    picked ? play_paths(catalogue, player, picked->paths, rule.id,
+                                                        require_empty)
                                            : core::Result<Json>{std::unexpected(picked.error())};
                                 if (!played) {
                                     return Json{{"error", played.error().message}};
@@ -557,9 +559,7 @@ DynamicPicker::suggested(const DynamicRule& rule, const core::CancellationToken&
         return std::unexpected(std::move(ask.error()));
     }
     if (!suggest_) {
-        return std::unexpected(core::Error{.code = core::ErrorCode::unsupported,
-                                           .message = "this engine does not ask Last.fm",
-                                           .context = {}});
+        return core::fail(core::ErrorCode::unsupported, "this engine does not ask Last.fm");
     }
     auto suggestions = suggest_(ask->method, ask->params, dynamic_selection_limit);
     if (!suggestions) {

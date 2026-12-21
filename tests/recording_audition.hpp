@@ -35,57 +35,49 @@ class RecordingAudition final : public audio::Audition {
         current.replay_gain_mode = gain_mode_;
         current.output_target = target_;
         current.playback_instance = instance_;
+        current.chain_transitions = transitions_;
         current.error = error_;
         current.volume_percent = volume_;
         return current;
     }
     [[nodiscard]] core::Result<void>
-    load_selected_and_play(std::string raw_path, trackknife::formats::AudioSourceSelection,
-                           std::optional<trackknife::formats::ReplayGainInfo> gain) override {
+    load_and_play(audio::TrackSource track,
+                  std::optional<trackknife::formats::ReplayGainInfo> gain) override {
         const std::lock_guard guard{mutex_};
         gain_ = gain;
         if (deferred_) {
-            pending_ = std::move(raw_path);
+            pending_ = std::move(track.raw_path);
             return {};
         }
-        load_locked(std::move(raw_path));
+        load_locked(std::move(track.raw_path));
         return {};
     }
     [[nodiscard]] core::Result<void>
-    load_selected_segment_and_play(std::string raw_path, trackknife::formats::AudioSourceSelection,
-                                   trackknife::formats::SampleRange,
-                                   std::optional<trackknife::formats::ReplayGainInfo>) override {
-        return load_selected_and_play(std::move(raw_path), {}, {});
-    }
-    [[nodiscard]] core::Result<void>
-    restore_paused(std::string raw_path, core::LocalSourceRevision,
-                   trackknife::formats::AudioSourceSelection,
-                   std::optional<trackknife::formats::SampleRange>, const std::int64_t position_ms,
+    restore_paused(audio::TrackSource track, core::LocalSourceRevision,
+                   const std::int64_t position_ms,
                    std::optional<trackknife::formats::ReplayGainInfo>) override {
         const std::lock_guard guard{mutex_};
         if (deferred_) {
-            pending_restore_ = std::pair{std::move(raw_path), position_ms};
+            pending_restore_ = std::pair{std::move(track.raw_path), position_ms};
             return {};
         }
-        loaded_ = std::move(raw_path);
+        loaded_ = std::move(track.raw_path);
         position_ms_ = position_ms;
         state_ = audio::LocalAuditionState::paused;
         return {};
     }
     [[nodiscard]] core::Result<void>
-    queue_gapless_next_selected(std::string, trackknife::formats::AudioSourceSelection,
-                                std::optional<trackknife::formats::ReplayGainInfo>,
-                                std::uint64_t) override {
-        return {};
-    }
-    [[nodiscard]] core::Result<void> queue_gapless_next_selected_segment(
-        std::string, trackknife::formats::AudioSourceSelection, trackknife::formats::SampleRange,
-        std::optional<trackknife::formats::ReplayGainInfo>, std::uint64_t) override {
+    queue_gapless_next(audio::TrackSource, std::optional<trackknife::formats::ReplayGainInfo>,
+                       std::uint64_t) override {
         return {};
     }
     [[nodiscard]] core::Result<void> clear_gapless_next() override { return {}; }
     [[nodiscard]] core::Result<void> play() override {
         const std::lock_guard guard{mutex_};
+        if (state_ == audio::LocalAuditionState::failed) {
+            return std::unexpected(core::Error{
+                .code = core::ErrorCode::conflict, .message = "reload required", .context = {}});
+        }
         state_ = audio::LocalAuditionState::playing;
         return {};
     }
@@ -147,6 +139,17 @@ class RecordingAudition final : public audio::Audition {
         return gain_;
     }
 
+    void fail_playback() {
+        const std::lock_guard guard{mutex_};
+        state_ = audio::LocalAuditionState::failed;
+    }
+
+    void handover_to(std::string path) {
+        const std::lock_guard guard{mutex_};
+        load_locked(std::move(path));
+        ++transitions_;
+    }
+
     void advance_to(const std::int64_t position_ms) {
         const std::lock_guard guard{mutex_};
         position_ms_ = position_ms;
@@ -201,6 +204,7 @@ class RecordingAudition final : public audio::Audition {
     std::optional<std::string> failing_;
     std::optional<core::Error> error_;
     std::uint64_t instance_{0U};
+    std::uint64_t transitions_{0U};
     audio::LocalAuditionState state_{audio::LocalAuditionState::empty};
     std::string loaded_;
     std::optional<trackknife::formats::ReplayGainInfo> gain_;

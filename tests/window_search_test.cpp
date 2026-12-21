@@ -4,7 +4,11 @@
 
 #include "window_test.hpp"
 
+#include "trackknife/engine/remote_catalogue.hpp"
 #include "trackknife/persistence/local_library.hpp"
+#include "workspace/quick_pick_session.hpp"
+
+#include <QSemaphore>
 
 namespace trackknife::bench {
 
@@ -13,10 +17,180 @@ class BenchMainWindowTest::Search final : public window_test::Fixture {
 
   private slots:
     void quickAlbumFindsByWords();
+    void closeDuringLibrarySearch();
+    void closeDuringTabSearch();
+    void replacedSearchUsesOneSnapshotAndOpensEveryMatch();
     void commandPaletteTracksAvailabilityAndLifetime();
     void commandPaletteHidesWhatAGreyedMenuHolds();
     void searchDialogSearchesTheTabsRows();
+    void savedSearchesSurviveTheDialogAndRejectStaleEdits();
+    void presetsReportOpenFailureToQueuedRequests();
 };
+
+namespace {
+
+// Hold a real catalogue's first connection until the window has gone away.
+// The timeout only keeps a regression from hanging the suite.
+struct DelayedConnection {
+    QSemaphore started;
+    QSemaphore resume;
+    QSemaphore resumed;
+};
+
+auto delayedCatalogue(const std::shared_ptr<DelayedConnection>& delay) {
+    return std::make_shared<engine::RemoteCatalogue>(
+        [delay]() -> engine::RemoteCatalogue::Connection {
+            delay->started.release();
+            if (delay->resume.tryAcquire(1, 5000)) {
+                delay->resumed.release();
+            }
+            return core::fail(core::ErrorCode::backend, "old search");
+        });
+}
+
+} // namespace
+
+void BenchMainWindowTest::Search::closeDuringLibrarySearch() {
+    auto delay = std::make_shared<DelayedConnection>();
+    {
+        QuickPickSession picker{QuickPickKind::track, delayedCatalogue(delay), {}};
+        picker.search();
+        QTRY_VERIFY(delay->started.available() > 0);
+    }
+    delay->resume.release();
+    QTRY_VERIFY(delay->resumed.available() > 0);
+}
+
+void BenchMainWindowTest::Search::closeDuringTabSearch() {
+    QTemporaryDir directory;
+    CatalogueSource catalogue;
+    PresetService presets{directory.filePath(QStringLiteral("presets.sqlite")).toStdString()};
+    auto delay = std::make_shared<DelayedConnection>();
+    {
+        SearchSession session{catalogue, presets, EngineKey::local(), [&] {
+                                  return SearchSession::TabSnapshot{{},
+                                                                    {LocalTrackRow{}},
+                                                                    EngineKey::local(),
+                                                                    delayedCatalogue(delay)};
+                              }};
+        session.setScope(1);
+        session.setQueryMode(true);
+        session.setText(QStringLiteral("HISTORY(playcount) EQUAL 0"));
+        QTRY_VERIFY(delay->started.available() > 0);
+    }
+    delay->resume.release();
+    QTRY_VERIFY(delay->resumed.available() > 0);
+}
+
+void BenchMainWindowTest::Search::replacedSearchUsesOneSnapshotAndOpensEveryMatch() {
+    QTemporaryDir directory;
+    CatalogueSource catalogue;
+    PresetService presets{directory.filePath(QStringLiteral("presets.sqlite")).toStdString()};
+    const auto engine = EngineKey::fromText(QStringLiteral("other"));
+    auto delay = std::make_shared<DelayedConnection>();
+    int snapshots = 0;
+    SearchSession session{catalogue, presets, EngineKey::local(), [&] {
+                              ++snapshots;
+                              SearchSession::TabSnapshot tab{
+                                  {}, {LocalTrackRow{}}, engine, delayedCatalogue(delay)};
+                              if (snapshots == 2) {
+                                  tab.rows.resize(20'001);
+                                  tab.rows.front().title = "First";
+                                  tab.rows.back().title = "Last";
+                              } else if (snapshots == 3) {
+                                  tab.rows.resize(2);
+                                  tab.rows.front().title = "Zebra";
+                                  tab.rows.back().title = "Ant";
+                              }
+                              return tab;
+                          }};
+    session.setScope(1);
+    session.setQueryMode(true);
+    session.setText(QStringLiteral("HISTORY(playcount) EQUAL 0"));
+    QTRY_VERIFY(delay->started.available() > 0);
+    QCOMPARE(snapshots, 1);
+    session.setText(QStringLiteral("ALL"));
+    delay->resume.release();
+    QTRY_VERIFY(session.canOpen());
+    QCOMPARE(snapshots, 2);
+    QCOMPARE(session.results().size(), 20'000U);
+    QVERIFY(session.results().front().label.endsWith(QStringLiteral("First")));
+    bool opened = false;
+    connect(&session, &SearchSession::rowsRequested, this,
+            [&](const QString&, const std::vector<LocalTrackRow>& rows, LocalLibraryAction,
+                const EngineKey& source) {
+                QCOMPARE(source, engine);
+                QCOMPARE(rows.size(), 20'001U);
+                QCOMPARE(rows.back().title, std::string{"Last"});
+                opened = true;
+            });
+    session.openAll(LocalLibraryAction::append);
+    QVERIFY(opened);
+
+    session.setText(QStringLiteral("ALL SORT BY %title%"));
+    QTRY_COMPARE(session.results().size(), 2U);
+    QVERIFY(session.results().front().label.endsWith(QStringLiteral("Ant")));
+    QCOMPARE(snapshots, 3);
+}
+
+void BenchMainWindowTest::Search::savedSearchesSurviveTheDialogAndRejectStaleEdits() {
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const auto path = directory.filePath(QStringLiteral("new/presets.sqlite")).toStdString();
+    CatalogueSource catalogue;
+    {
+        PresetService presets{path};
+        {
+            SearchSession first{catalogue, presets, EngineKey::local(), {}};
+            QTRY_VERIFY(first.savedAvailable());
+            first.setText(QStringLiteral("album"));
+            first.saveAs(QStringLiteral("Albums"));
+            // Close before the worker replies. The queued save must still run.
+        }
+        SearchSession editor{catalogue, presets, EngineKey::local(), {}};
+        SearchSession stale{catalogue, presets, EngineKey::local(), {}};
+        QTRY_VERIFY(editor.savedAvailable() && stale.savedAvailable());
+        QCOMPARE(editor.savedNames().last(), QStringLiteral("Albums"));
+        editor.selectSaved(1);
+        stale.selectSaved(1);
+        editor.rename(QStringLiteral("My albums"));
+        QTRY_COMPARE(editor.selectedName(), QStringLiteral("My albums"));
+        stale.remove();
+        QTRY_VERIFY(stale.savedStatus().contains(QStringLiteral("changed or was deleted")));
+    }
+    PresetService reopened{path};
+    SearchSession current{catalogue, reopened, EngineKey::local(), {}};
+    QTRY_VERIFY(current.savedAvailable());
+    QCOMPARE(current.savedNames().last(), QStringLiteral("My albums"));
+    current.selectSaved(1);
+    current.remove();
+    QTRY_COMPARE(current.savedNames().size(), 1);
+}
+
+void BenchMainWindowTest::Search::presetsReportOpenFailureToQueuedRequests() {
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    // SQLite cannot open the directory itself as a file.
+    QString opening;
+    QString loading;
+    QString removing;
+    const auto path = directory.filePath(QStringLiteral("presets.sqlite"));
+    QVERIFY(QDir{}.mkdir(path));
+    PresetService presets{path.toStdString(), nullptr, [&](QString error) { opening = error; }};
+    presets.loadEncoderPresets([&](const auto& items, QString error) {
+        QVERIFY(items.empty());
+        loading = error;
+    });
+    presets.removeEncoderPreset(core::StableId::random(), [&](QString error) { removing = error; });
+    QTRY_VERIFY(!opening.isEmpty() && !loading.isEmpty() && !removing.isEmpty());
+    QCOMPARE(loading, opening);
+    QCOMPARE(removing, opening);
+
+    QVERIFY(QDir{}.rmdir(path));
+    CatalogueSource catalogue;
+    SearchSession retry{catalogue, presets, EngineKey::local(), {}};
+    QTRY_VERIFY(retry.savedAvailable());
+}
 
 void BenchMainWindowTest::Search::quickAlbumFindsByWords() {
     QTemporaryDir media;
@@ -155,8 +329,11 @@ void BenchMainWindowTest::Search::searchDialogSearchesTheTabsRows() {
         LocalTrackTechnicals{.codec = "flac", .sample_rate = 44'100, .bits = 16, .channels = 2};
     row.probed = true;
 
-    CatalogueSource catalogues{std::filesystem::path{}};
-    SearchDialog dialog{catalogues, EngineKey::local(),
+    CatalogueSource catalogues;
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    PresetService presets{directory.filePath(QStringLiteral("presets.sqlite")).toStdString()};
+    SearchDialog dialog{catalogues, presets, EngineKey::local(),
                         [&row]() -> std::optional<SearchDialog::TabSnapshot> {
                             return SearchDialog::TabSnapshot{
                                 QStringLiteral("Fixture"), {row}, EngineKey::local(), {}};

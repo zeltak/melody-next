@@ -4,6 +4,7 @@
 #include "trackknife/convert/scan.hpp"
 #include "trackknife/engine/convert_wire.hpp"
 #include "trackknife/engine/job_methods.hpp"
+#include "trackknife/engine/local_catalogue.hpp"
 #include "trackknife/engine/workspace.hpp"
 #include "trackknife/metadata/local_reader.hpp"
 #include "trackknife/operations/output_path_plan.hpp"
@@ -146,11 +147,10 @@ struct ConvertRequest {
         return std::unexpected(bad_params("there is no such preset (convert.presets)", "preset"));
     }
     if (const auto here = convert::probe_encoder_preset(*preset); !here.available) {
-        return std::unexpected(
-            core::Error{.code = core::ErrorCode::unsupported,
-                        .message = preset->display_name +
-                                   " cannot be made by this engine's FFmpeg: " + here.detail,
-                        .context = {{.key = "param", .value = "preset"}}});
+        return core::fail(core::ErrorCode::unsupported,
+                          preset->display_name +
+                              " cannot be made by this engine's FFmpeg: " + here.detail,
+                          {{.key = "param", .value = "preset"}});
     }
     request.preset = *preset;
     const auto gain = params.value("gain", std::string{"none"});

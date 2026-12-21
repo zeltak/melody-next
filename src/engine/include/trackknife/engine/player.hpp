@@ -83,8 +83,8 @@ class Player final {
     // `rule` names the dynamic playlist rule whose selection this
     // queue is; empty, none. Any other replacement or edit of the queue
     // forgets it.
-    void replace_queue(std::vector<QueueEntry> entries, std::string list = {},
-                       std::string rule = {});
+    bool replace_queue(std::vector<QueueEntry> entries, std::string list = {},
+                       std::string rule = {}, bool require_empty = false);
     [[nodiscard]] std::vector<QueueEntry> queue() const;
     // The list the queue came from; empty when not known.
     [[nodiscard]] std::string queue_list() const;
@@ -186,11 +186,12 @@ class Player final {
     // keeps playing if it was: the music moves rooms rather than restarting.
     [[nodiscard]] audio::LocalAuditionService* local_output() const noexcept;
     // Null chooses no output: the queue stays, nothing plays.
-    [[nodiscard]] core::Result<void> set_output(audio::Audition* output);
+    [[nodiscard]] core::Result<void> set_output(audio::Audition* output, bool pause = false);
     [[nodiscard]] audio::Audition* current_output() const;
     // Whether a path is in the queue or among the asks: what the engine will
     // stream to an agent, and nothing else.
-    [[nodiscard]] bool holds(const std::string& raw_path) const;
+    [[nodiscard]] bool holds(const std::string& raw_path,
+                             const audio::Audition* on = nullptr) const;
     // Takes up the playing entry again on the current output: an agent that
     // dropped and came back. Without a position, where it was waiting to
     // resume -- a restore that failed because the output was not there yet.
@@ -326,10 +327,7 @@ class Player final {
     };
     [[nodiscard]] State state() const;
 
-    // The queue is the engine's, so the engine remembers it. This is
-    // everything that has to survive a restart -- not the wire's State, which
-    // is what a client renders and includes derived things like the status.
-    struct Persisted final {
+    struct SavedQueue final {
         std::vector<QueueEntry> queue;
         // The list the queue was played from.
         std::string queue_list;
@@ -337,7 +335,6 @@ class Player final {
         std::string queue_rule;
         // Requested tracks that are not in the list.
         std::vector<QueueEntry> asks;
-        core::StableId entry;
         core::StableId request_return;
         bool playing_request{false};
         std::vector<core::StableId> requests;
@@ -346,18 +343,28 @@ class Player final {
         // is kept by Outputs and given back when it plays.
         audio::ReplayGainMode replay_gain_mode{audio::ReplayGainMode::album};
         audio::ReplayGainPreamps replay_gain_preamps;
+    };
+    struct Position final {
+        core::StableId entry;
         std::int64_t position_ms{0};
-        // What the file looked like when the position was taken. Resuming
-        // into a file that has changed underneath would seek to a position
+        // Resuming into a file that has changed would seek to a position
         // that no longer means anything.
         std::optional<core::LocalSourceRevision> revision;
+        bool operator==(const Position&) const = default;
     };
-    [[nodiscard]] Persisted persisted() const;
+    struct Checkpoint final {
+        std::uint64_t revision;
+        Position position;
+        std::optional<SavedQueue> contents;
+    };
+    // Sample both records under one lock. Copy the lists only when the
+    // writer has yet to store this revision.
+    [[nodiscard]] Checkpoint checkpoint(std::optional<std::uint64_t> written = {}) const;
 
     // Comes back holding the queue, paused where it left off. Answers whether
     // the audio was restored: the queue and the modes are restored either way,
     // because a queue whose file has changed is still a queue.
-    bool restore(Persisted state);
+    bool restore(SavedQueue state, const Position& position);
 
     // Bumped whenever something worth remembering changes -- the queue, the
     // modes, the asks, which entry is playing. A writer polls this rather than
@@ -383,8 +390,6 @@ class Player final {
     [[nodiscard]] bool armed_continuation() const;
 
   private:
-    class QueueView;
-
     explicit Player(std::unique_ptr<audio::LocalAuditionService> local);
     // Loads the anchored entry on the current output at `position_ms`, and
     // plays it if asked.
@@ -392,17 +397,14 @@ class Player final {
     take_up_locked(std::int64_t position_ms, bool playing,
                    std::optional<core::LocalSourceRevision> revision);
 
-    // Callers already hold the lock. `from_request` records where ordinary
-    // list playback was interrupted, so playback returns there afterwards
-    // instead of continuing from wherever the request happened to sit.
-    [[nodiscard]] core::Result<void> start_locked(std::size_t row, bool from_request = false);
-    // The same for any entry the engine holds, in the list or asked for from
-    // outside it. Takes a copy: starting consumes, which moves rows.
-    [[nodiscard]] core::Result<void> start_entry_locked(QueueEntry entry, bool from_request);
+    [[nodiscard]] core::Result<void> start_locked(const QueueEntry& entry,
+                                                  bool from_request = false);
+    // Both an explicit load and a gapless handover move the anchors, order
+    // and pending requests together. Consuming can invalidate the entry.
+    void anchor_playback_locked(const QueueEntry& entry, bool from_request);
     // Plays the first request that still names something held; false when
     // none does, having dropped the ones that do not.
     [[nodiscard]] std::optional<core::Result<void>> start_next_request_locked();
-    // An entry by identity, in the list or among the asks; null when neither.
     void replace_queue_locked(std::vector<QueueEntry> entries, std::string list, std::string rule);
     [[nodiscard]] const QueueEntry* find_locked(const core::StableId& entry_id) const;
     // Drops asks nothing refers to any more: not requested, not playing.
@@ -427,6 +429,9 @@ class Player final {
     void follow_gapless_locked(const audio::LocalAuditionSnapshot& snapshot);
 
     mutable std::mutex mutex_;
+    // A playthrough belongs to the queue. An output's decoder can
+    // restart or use the same instance number as another device.
+    std::uint64_t playthrough_{0};
     mutable std::uint64_t state_sequence_{0};
     // What this engine told its output and the output has not yet shown:
     // an output applies a command on its own thread -- an agent, over the
@@ -463,13 +468,10 @@ class Player final {
     // output restores in the background (a file on a NAS takes a moment to
     // open), and one chosen meanwhile -- a speaker found on the network just
     // after the restart -- takes it up there, not at its beginning.
-    struct RestoredPosition final {
-        core::StableId entry;
-        std::int64_t position_ms{0};
-    };
-    std::optional<RestoredPosition> restored_position_;
+    std::optional<Position> restored_position_;
     core::ListenAccounting listening_;
     std::vector<QueueEntry> queue_;
+    audio::EntryRows<QueueEntry> rows_{queue_};
     std::string queue_list_;
     std::string queue_rule_;
     audio::PlaybackAnchors anchors_;

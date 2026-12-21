@@ -5,6 +5,8 @@
 #include "bench/engine_key.hpp"
 
 #include "bench/local_list_model.hpp"
+#include "trackknife/core/cancellation.hpp"
+#include "trackknife/core/result.hpp"
 #include "trackknife/formats/cue_sheet.hpp"
 #include "trackknife/persistence/library_types.hpp"
 
@@ -15,10 +17,12 @@
 #include <QStringList>
 
 #include <array>
-#include <initializer_list>
 #include <optional>
 #include <string>
-#include <string_view>
+
+namespace trackknife::engine {
+class Catalogue;
+}
 
 namespace trackknife::bench {
 
@@ -93,15 +97,15 @@ inline constexpr std::array<TrackColumnSpec, local_column_count> track_column_sp
 [[nodiscard]] QStringList trackColumnIds();
 [[nodiscard]] QString displayText(const std::string& utf8);
 [[nodiscard]] std::string utf8Bytes(const QString& text);
-[[nodiscard]] QString formatTime(qint64 milliseconds);
 void remove_shadowed_probed_metadata(metadata::MetadataDocument& document);
-[[nodiscard]] std::string metadata_value(const metadata::MetadataDocument& document,
-                                         std::initializer_list<std::string_view> candidate_names);
-void project_display_metadata(LocalTrackRow& row);
 [[nodiscard]] LocalTrackRow cached_library_row(persistence::LibraryTrackSnapshot snapshot);
 
+// Resolve a list of paths in one catalogue request on the calling worker.
+[[nodiscard]] core::Result<std::vector<LocalTrackRow>>
+cached_library_rows(const engine::Catalogue& catalogue, const std::vector<std::string>& paths,
+                    const core::CancellationToken& cancellation = {});
+
 // The stable CUE logical identity, as formats writes it.
-using formats::cue_track_logical_reference;
 
 using formats::CueLogicalReferenceParts;
 using formats::parse_cue_logical_reference;

@@ -2,19 +2,18 @@
 
 #pragma once
 
-#include "trackknife/engine/catalogue.hpp"
-#include "trackknife/engine/interruptible_pause.hpp"
+#include "trackknife/engine/periodic_worker.hpp"
 
 #include "trackknife/engine/job_registry.hpp"
 #include "trackknife/engine/player.hpp"
 #include "trackknife/protocol/dispatch.hpp"
 
-#include <atomic>
 #include <chrono>
 #include <functional>
-#include <thread>
 
 namespace trackknife::engine {
+
+class Catalogue;
 
 // The player's state as a client sees it. Raw paths are base64, because a
 // path is bytes and a JSON string must be valid UTF-8.
@@ -25,6 +24,9 @@ namespace trackknife::engine {
 // the wire carries, and a second encoding of the same thing is a second thing
 // to keep in step.
 [[nodiscard]] protocol::Json to_json(const QueueEntry& entry);
+[[nodiscard]] protocol::Json queue_json(const std::vector<QueueEntry>& entries);
+[[nodiscard]] protocol::Json gain_settings_json(audio::ReplayGainMode mode,
+                                                audio::ReplayGainPreamps preamps);
 [[nodiscard]] core::Result<QueueEntry> queue_entry_from_json(const protocol::Json& value);
 [[nodiscard]] protocol::Json to_json(const audio::PlaybackModes& modes);
 [[nodiscard]] audio::PlaybackModes modes_from_json(const protocol::Json& value);
@@ -48,27 +50,20 @@ class PlaybackWatcher final {
   public:
     PlaybackWatcher(Player& player, EventSink sink,
                     std::chrono::milliseconds interval = std::chrono::milliseconds{250});
-    PlaybackWatcher(const PlaybackWatcher&) = delete;
-    PlaybackWatcher(PlaybackWatcher&&) = delete;
-    PlaybackWatcher& operator=(const PlaybackWatcher&) = delete;
-    PlaybackWatcher& operator=(PlaybackWatcher&&) = delete;
-    ~PlaybackWatcher();
 
     // Called on every tick after the player has advanced -- the list
     // continuation's chance to look. Set before start().
     void set_tick(std::function<void()> tick) { tick_ = std::move(tick); }
 
     void start();
-    void stop();
+    void stop() { worker_.stop(); }
 
   private:
     std::function<void()> tick_;
     Player* player_;
     EventSink sink_;
     std::chrono::milliseconds interval_;
-    std::atomic_bool running_{false};
-    InterruptiblePause pause_;
-    std::thread worker_;
+    PeriodicWorker worker_;
 };
 
 } // namespace trackknife::engine

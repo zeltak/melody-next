@@ -2,9 +2,7 @@
 
 #include "trackknife/persistence/operation_journal.hpp"
 
-#include "trackknife/persistence/list_repository.hpp"
-
-#include <sqlite3.h>
+#include "journal.hpp"
 
 #include <algorithm>
 #include <array>
@@ -25,6 +23,16 @@
 namespace trackknife::persistence {
 namespace {
 
+using sql::bind_blob;
+using sql::bind_index;
+using sql::bind_optional_revision;
+using sql::bind_revision;
+using sql::column_blob;
+using sql::database_error;
+using sql::optional_blob;
+using sql::Statement;
+using sql::step_done;
+
 constexpr std::size_t maximum_occurrences = 100'000U;
 constexpr std::size_t maximum_changes = 4'096U;
 constexpr std::size_t maximum_values_per_change = 16'384U;
@@ -36,17 +44,8 @@ constexpr std::size_t maximum_incomplete_records = 10'000U;
 // memory, not for how much is tagged at once.
 constexpr std::size_t maximum_backup_records = 1'000'000U;
 constexpr std::size_t maximum_artwork_items = 64U;
-constexpr std::size_t maximum_text_bytes = 64U * 1024U * 1024U;
+constexpr auto maximum_text_bytes = StateDatabase::journal_limit;
 
-struct StatementDeleter {
-    void operator()(sqlite3_stmt* statement) const noexcept {
-        if (statement != nullptr) {
-            sqlite3_finalize(statement);
-        }
-    }
-};
-
-using Statement = std::unique_ptr<sqlite3_stmt, StatementDeleter>;
 using State = operations::MetadataOperationJournalState;
 using Record = operations::MetadataOperationJournalRecord;
 using Transition = operations::MetadataOperationJournalTransition;
@@ -54,18 +53,6 @@ using BackupState = operations::MetadataOperationBackupState;
 using BackupRecord = operations::MetadataOperationBackupRecord;
 using BackupTransition = operations::MetadataOperationBackupTransition;
 using ContentKind = operations::MetadataOperationContentKind;
-
-[[nodiscard]] core::Error database_error(sqlite3* database, std::string message) {
-    if (database != nullptr) {
-        message += ": ";
-        message += sqlite3_errmsg(database);
-    }
-    return core::Error{
-        .code = core::ErrorCode::database,
-        .message = std::move(message),
-        .context = {},
-    };
-}
 
 [[nodiscard]] core::Error invalid_record(std::string message) {
     return core::Error{
@@ -75,30 +62,8 @@ using ContentKind = operations::MetadataOperationContentKind;
     };
 }
 
-[[nodiscard]] core::Result<void> execute(sqlite3* database, const char* sql) {
-    char* message = nullptr;
-    const auto result = sqlite3_exec(database, sql, nullptr, nullptr, &message);
-    if (result == SQLITE_OK) {
-        return {};
-    }
-    auto error = database_error(database, message == nullptr ? "SQLite statement failed"
-                                                             : std::string{message});
-    sqlite3_free(message);
-    return std::unexpected(std::move(error));
-}
-
 [[nodiscard]] core::Result<Statement> prepare(sqlite3* database, const char* sql) {
-    sqlite3_stmt* raw = nullptr;
-    if (sqlite3_prepare_v2(database, sql, -1, &raw, nullptr) != SQLITE_OK) {
-        return std::unexpected(database_error(database, "Could not prepare journal statement"));
-    }
-    return Statement{raw};
-}
-
-[[nodiscard]] bool bind_blob(sqlite3_stmt* statement, const int index,
-                             const std::string_view value) {
-    return sqlite3_bind_blob64(statement, index, value.data(), value.size(), SQLITE_TRANSIENT) ==
-           SQLITE_OK;
+    return sql::prepare(database, sql, "Could not prepare journal statement");
 }
 
 [[nodiscard]] bool bind_fingerprint(sqlite3_stmt* statement, const int index,
@@ -118,18 +83,6 @@ bind_optional_fingerprint(sqlite3_stmt* statement, const int index,
                                       const std::optional<std::string>& value) {
     return value ? bind_blob(statement, index, *value)
                  : sqlite3_bind_null(statement, index) == SQLITE_OK;
-}
-
-[[nodiscard]] std::string column_blob(sqlite3_stmt* statement, const int column) {
-    const auto size = sqlite3_column_bytes(statement, column);
-    const auto* data = static_cast<const char*>(sqlite3_column_blob(statement, column));
-    return data == nullptr || size <= 0 ? std::string{} : std::string{data, data + size};
-}
-
-[[nodiscard]] std::optional<std::string> optional_blob(sqlite3_stmt* statement, const int column) {
-    return sqlite3_column_type(statement, column) == SQLITE_NULL
-               ? std::nullopt
-               : std::optional<std::string>{column_blob(statement, column)};
 }
 
 [[nodiscard]] core::Result<core::ContentFingerprint> read_fingerprint(sqlite3_stmt* statement,
@@ -158,133 +111,27 @@ read_optional_fingerprint(sqlite3_stmt* statement, const int column) {
     return std::optional{*fingerprint};
 }
 
-[[nodiscard]] std::string encode_unsigned(const std::uint64_t value) {
-    std::string bytes(8U, '\0');
-    for (std::size_t index = 0U; index < bytes.size(); ++index) {
-        const auto shift = static_cast<unsigned>((bytes.size() - index - 1U) * 8U);
-        bytes[index] = static_cast<char>((value >> shift) & 0xFFU);
-    }
-    return bytes;
-}
-
-[[nodiscard]] std::optional<std::uint64_t> decode_unsigned(const std::string_view bytes) {
-    if (bytes.size() != 8U) {
-        return std::nullopt;
-    }
-    std::uint64_t value = 0U;
-    for (const auto character : bytes) {
-        value = (value << 8U) | static_cast<unsigned char>(character);
-    }
-    return value;
-}
-
-[[nodiscard]] std::string encode_signed(const std::int64_t value) {
-    return encode_unsigned(std::bit_cast<std::uint64_t>(value));
-}
-
-[[nodiscard]] std::optional<std::int64_t> decode_signed(const std::string_view bytes) {
-    const auto value = decode_unsigned(bytes);
-    return value ? std::optional{std::bit_cast<std::int64_t>(*value)} : std::nullopt;
-}
-
-[[nodiscard]] bool bind_revision(sqlite3_stmt* statement, const int first,
-                                 const core::LocalSourceRevision& revision) {
-    const std::array values{
-        encode_unsigned(revision.device),
-        encode_unsigned(revision.inode),
-        encode_unsigned(revision.size),
-        encode_signed(revision.modification_time_seconds),
-        encode_signed(revision.modification_time_nanoseconds),
-    };
-    for (std::size_t index = 0U; index < values.size(); ++index) {
-        if (!bind_blob(statement, first + static_cast<int>(index), values[index])) {
-            return false;
-        }
-    }
-    return true;
-}
-
-[[nodiscard]] bool
-bind_optional_revision(sqlite3_stmt* statement, const int first,
-                       const std::optional<core::LocalSourceRevision>& revision) {
-    if (revision) {
-        return bind_revision(statement, first, *revision);
-    }
-    for (int index = 0; index < 5; ++index) {
-        if (sqlite3_bind_null(statement, first + index) != SQLITE_OK) {
-            return false;
-        }
-    }
-    return true;
-}
-
 [[nodiscard]] core::Result<core::LocalSourceRevision> read_revision(sqlite3_stmt* statement,
                                                                     const int first) {
-    const auto device = decode_unsigned(column_blob(statement, first));
-    const auto inode = decode_unsigned(column_blob(statement, first + 1));
-    const auto size = decode_unsigned(column_blob(statement, first + 2));
-    const auto seconds = decode_signed(column_blob(statement, first + 3));
-    const auto nanoseconds = decode_signed(column_blob(statement, first + 4));
-    if (!device || !inode || !size || !seconds || !nanoseconds) {
-        return std::unexpected(core::Error{
-            .code = core::ErrorCode::database,
-            .message = "Operation journal contains an invalid source revision",
-            .context = {},
-        });
+    auto revision = sql::decode_revision(statement, first);
+    if (!revision) {
+        return core::fail(core::ErrorCode::database,
+                          "Operation journal contains an invalid source revision");
     }
-    return core::LocalSourceRevision{
-        .device = *device,
-        .inode = *inode,
-        .size = *size,
-        .modification_time_seconds = *seconds,
-        .modification_time_nanoseconds = *nanoseconds,
-    };
+    return *revision;
 }
 
 [[nodiscard]] core::Result<std::optional<core::LocalSourceRevision>>
 read_optional_revision(sqlite3_stmt* statement, const int first) {
-    bool any_null = false;
-    bool any_value = false;
-    for (int index = 0; index < 5; ++index) {
-        if (sqlite3_column_type(statement, first + index) == SQLITE_NULL) {
-            any_null = true;
-        } else {
-            any_value = true;
-        }
-    }
-    if (!any_value) {
-        return std::optional<core::LocalSourceRevision>{};
-    }
-    if (any_null) {
-        return std::unexpected(core::Error{
-            .code = core::ErrorCode::database,
-            .message = "Operation journal contains a partial source revision",
-            .context = {},
-        });
-    }
-    auto revision = read_revision(statement, first);
-    if (!revision) {
-        return std::unexpected(std::move(revision.error()));
-    }
-    return std::optional{*revision};
-}
-
-[[nodiscard]] bool bind_index(sqlite3_stmt* statement, const int column, const std::size_t value) {
-    if (value > static_cast<std::size_t>(std::numeric_limits<sqlite3_int64>::max())) {
-        return false;
-    }
-    return sqlite3_bind_int64(statement, column, static_cast<sqlite3_int64>(value)) == SQLITE_OK;
+    return journal::optional_revision(statement, first, read_revision,
+                                      "Operation journal contains a partial source revision");
 }
 
 [[nodiscard]] core::Result<std::size_t> read_index(sqlite3_stmt* statement, const int column) {
     const auto value = sqlite3_column_int64(statement, column);
-    if (value < 0 || static_cast<std::uint64_t>(value) >
-                         static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
-        return std::unexpected(core::Error{
-            .code = core::ErrorCode::database,
-            .message = "Operation journal contains an invalid item index",
-            .context = {},
-        });
+    if (!std::in_range<std::size_t>(value)) {
+        return core::fail(core::ErrorCode::database,
+                          "Operation journal contains an invalid item index");
     }
     return static_cast<std::size_t>(value);
 }
@@ -589,16 +436,6 @@ read_optional_revision(sqlite3_stmt* statement, const int first) {
     return false;
 }
 
-[[nodiscard]] core::Result<void> step_done(sqlite3* database, sqlite3_stmt* statement,
-                                           const std::string_view operation) {
-    if (sqlite3_step(statement) != SQLITE_DONE) {
-        return std::unexpected(database_error(database, std::string{operation}));
-    }
-    sqlite3_reset(statement);
-    sqlite3_clear_bindings(statement);
-    return {};
-}
-
 [[nodiscard]] core::Result<void> load_children(sqlite3* database, Record& record) {
     std::size_t text_bytes = 0U;
     if (!add_text(text_bytes, record.source_raw_path.size()) ||
@@ -655,11 +492,8 @@ read_optional_revision(sqlite3_stmt* statement, const int first) {
             !account_column_blob(text_bytes, changes->get(), 3) ||
             (sqlite3_column_type(changes->get(), 4) != SQLITE_NULL &&
              !account_column_blob(text_bytes, changes->get(), 4))) {
-            return std::unexpected(core::Error{
-                .code = core::ErrorCode::database,
-                .message = "Operation journal contains an invalid change",
-                .context = {},
-            });
+            return core::fail(core::ErrorCode::database,
+                              "Operation journal contains an invalid change");
         }
         record.changes.push_back(operations::MetadataOperationJournalChange{
             .field_index = *field_index,
@@ -695,11 +529,8 @@ read_optional_revision(sqlite3_stmt* statement, const int first) {
         const auto value_kind = sqlite3_column_int(values->get(), 1);
         if (!change_position || *change_position >= record.changes.size() || value_kind < 0 ||
             value_kind > 1 || !account_column_blob(text_bytes, values->get(), 2)) {
-            return std::unexpected(core::Error{
-                .code = core::ErrorCode::database,
-                .message = "Operation journal contains an invalid field value",
-                .context = {},
-            });
+            return core::fail(core::ErrorCode::database,
+                              "Operation journal contains an invalid field value");
         }
         auto& destination = value_kind == 0 ? record.changes[*change_position].original_values
                                             : record.changes[*change_position].planned_values;
@@ -727,11 +558,8 @@ read_optional_revision(sqlite3_stmt* statement, const int first) {
         auto change_position = read_index(intents->get(), 0);
         auto item_index = read_index(intents->get(), 1);
         if (!change_position || !item_index || *change_position >= record.changes.size()) {
-            return std::unexpected(core::Error{
-                .code = core::ErrorCode::database,
-                .message = "Operation journal contains an invalid logical intent",
-                .context = {},
-            });
+            return core::fail(core::ErrorCode::database,
+                              "Operation journal contains an invalid logical intent");
         }
         record.changes[*change_position].item_indexes.push_back(*item_index);
         ++total_intents;
@@ -820,11 +648,9 @@ load_records(sqlite3* database, const char* sql, const std::string_view id = {},
         auto backup_revision = read_optional_revision(statement->get(), 23);
         if (!parsed_id || !valid_state(state_value) || !valid_content_kind(content_kind) ||
             !expected || !prepared_revision || !published_revision || !backup_revision) {
-            return std::unexpected(core::Error{
-                .code = core::ErrorCode::database,
-                .message = "Operation journal contains an invalid record",
-                .context = {{.key = "journal_id", .value = id_text}},
-            });
+            return core::fail(core::ErrorCode::database,
+                              "Operation journal contains an invalid record",
+                              {{.key = "journal_id", .value = id_text}});
         }
         std::optional<core::Error> failure;
         const auto error_type = sqlite3_column_type(statement->get(), 20);
@@ -833,11 +659,9 @@ load_records(sqlite3* database, const char* sql, const std::string_view id = {},
             const auto code = sqlite3_column_int(statement->get(), 20);
             if (error_type == SQLITE_NULL || message_type == SQLITE_NULL || code < 0 ||
                 code > static_cast<int>(core::ErrorCode::invariant)) {
-                return std::unexpected(core::Error{
-                    .code = core::ErrorCode::database,
-                    .message = "Operation journal contains invalid failure evidence",
-                    .context = {{.key = "journal_id", .value = id_text}},
-                });
+                return core::fail(core::ErrorCode::database,
+                                  "Operation journal contains invalid failure evidence",
+                                  {{.key = "journal_id", .value = id_text}});
             }
             failure = core::Error{
                 .code = static_cast<core::ErrorCode>(code),
@@ -850,11 +674,8 @@ load_records(sqlite3* database, const char* sql, const std::string_view id = {},
             !account_column_blob(main_text_bytes, statement->get(), 3) ||
             !account_column_blob(main_text_bytes, statement->get(), 4) ||
             (failure && !account_column_blob(main_text_bytes, statement->get(), 21))) {
-            return std::unexpected(core::Error{
-                .code = core::ErrorCode::database,
-                .message = "Operation journal text exceeds its limit",
-                .context = {{.key = "journal_id", .value = id_text}},
-            });
+            return core::fail(core::ErrorCode::database, "Operation journal text exceeds its limit",
+                              {{.key = "journal_id", .value = id_text}});
         }
         records.push_back(Record{
             .id = *parsed_id,
@@ -904,12 +725,41 @@ load_records(sqlite3* database, const char* sql, const std::string_view id = {},
                 mark_damaged();
                 continue;
             }
-            return std::unexpected(core::Error{
-                .code = core::ErrorCode::database,
-                .message = "Operation journal contains inconsistent recovery evidence",
-                .context = {{.key = "journal_id", .value = record.id.to_string()}},
-            });
+            return core::fail(core::ErrorCode::database,
+                              "Operation journal contains inconsistent recovery evidence",
+                              {{.key = "journal_id", .value = record.id.to_string()}});
         }
+    }
+    return records;
+}
+
+constexpr auto select_records =
+    "SELECT id, state, source_path, prepared_path, backup_path, expected_device, "
+    "expected_inode, expected_size, expected_mtime_seconds, expected_mtime_nanoseconds, "
+    "prepared_device, prepared_inode, prepared_size, prepared_mtime_seconds, "
+    "prepared_mtime_nanoseconds, published_device, published_inode, published_size, "
+    "published_mtime_seconds, published_mtime_nanoseconds, error_code, error_message, "
+    "content_kind, backup_device, backup_inode, backup_size, backup_mtime_seconds, "
+    "backup_mtime_nanoseconds, in_place "
+    "FROM operation_journal ";
+
+[[nodiscard]] core::Result<std::vector<Record>>
+load_by_id(sqlite3* database, std::string_view id,
+           DamagedEvidence damaged = DamagedEvidence::refuse) {
+    static const auto query = std::string{select_records} + "WHERE id = ?";
+    return load_records(database, query.c_str(), id, damaged);
+}
+
+[[nodiscard]] core::Result<std::vector<Record>>
+incomplete_records(sqlite3* database, std::optional<std::string_view> source = std::nullopt) {
+    const auto query = std::string{select_records} + "WHERE " +
+                       (source ? "source_path = ? AND " : "") +
+                       "state NOT IN (3, 4) ORDER BY rowid LIMIT " +
+                       std::to_string(maximum_incomplete_records + 1);
+    auto records =
+        load_records(database, query.c_str(), source.value_or(""), DamagedEvidence::reconcile);
+    if (records && records->size() > maximum_incomplete_records) {
+        return std::unexpected(database_error(database, "Too many incomplete operation journals"));
     }
     return records;
 }
@@ -998,19 +848,10 @@ load_backup_records(sqlite3* database, const char* sql, const std::string_view i
         return std::unexpected(database_error(database, "Could not read metadata backups"));
     }
 
-    constexpr auto operation_sql =
-        "SELECT id, state, source_path, prepared_path, backup_path, expected_device, "
-        "expected_inode, expected_size, expected_mtime_seconds, expected_mtime_nanoseconds, "
-        "prepared_device, prepared_inode, prepared_size, prepared_mtime_seconds, "
-        "prepared_mtime_nanoseconds, published_device, published_inode, published_size, "
-        "published_mtime_seconds, published_mtime_nanoseconds, error_code, error_message, "
-        "content_kind, backup_device, backup_inode, backup_size, backup_mtime_seconds, "
-        "backup_mtime_nanoseconds, in_place "
-        "FROM operation_journal WHERE id = ?";
     std::vector<BackupRecord> backups;
     backups.reserve(rows.size());
     for (auto& row : rows) {
-        auto operations = load_records(database, operation_sql, row.journal_id, damaged);
+        auto operations = load_by_id(database, row.journal_id, damaged);
         if (!operations || operations->size() != 1U) {
             return std::unexpected(
                 operations ? database_error(database, "Metadata backup lost its journal")
@@ -1045,19 +886,9 @@ load_backup_records(sqlite3* database, const char* sql, const std::string_view i
 
 } // namespace
 
-struct SqliteMetadataOperationJournal::Impl {
-    sqlite3* database{nullptr};
-    mutable std::mutex mutex;
-
-    ~Impl() {
-        if (database != nullptr) {
-            sqlite3_close(database);
-        }
-    }
-};
-
-SqliteMetadataOperationJournal::SqliteMetadataOperationJournal(std::unique_ptr<Impl> implementation)
-    : implementation_(std::move(implementation)) {}
+SqliteMetadataOperationJournal::SqliteMetadataOperationJournal(
+    std::unique_ptr<StateDatabase> connection)
+    : connection_(std::move(connection)) {}
 
 SqliteMetadataOperationJournal::SqliteMetadataOperationJournal(
     SqliteMetadataOperationJournal&&) noexcept = default;
@@ -1067,30 +898,9 @@ SqliteMetadataOperationJournal::~SqliteMetadataOperationJournal() = default;
 
 core::Result<SqliteMetadataOperationJournal>
 SqliteMetadataOperationJournal::open(const std::filesystem::path& path) {
-    {
-        auto migrated = ListRepository::open(path);
-        if (!migrated) {
-            return std::unexpected(std::move(migrated.error()));
-        }
-    }
-
-    auto implementation = std::make_unique<Impl>();
-    const auto& encoded = path.native();
-    if (sqlite3_open_v2(encoded.c_str(), &implementation->database,
-                        SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nullptr) != SQLITE_OK) {
-        return std::unexpected(
-            database_error(implementation->database, "Could not open metadata operation journal"));
-    }
-    sqlite3_busy_timeout(implementation->database, 2'000);
-    static_cast<void>(sqlite3_limit(implementation->database, SQLITE_LIMIT_LENGTH,
-                                    static_cast<int>(maximum_text_bytes)));
-    if (auto result = execute(implementation->database, "PRAGMA foreign_keys = ON"); !result) {
-        return std::unexpected(std::move(result.error()));
-    }
-    if (auto result = execute(implementation->database, "PRAGMA synchronous = FULL"); !result) {
-        return std::unexpected(std::move(result.error()));
-    }
-    return SqliteMetadataOperationJournal{std::move(implementation)};
+    return StateDatabase::open(path, StateDatabase::Use::journal).transform([](auto connection) {
+        return SqliteMetadataOperationJournal{std::move(connection)};
+    });
 }
 
 core::Result<void>
@@ -1098,12 +908,12 @@ SqliteMetadataOperationJournal::create(const operations::MetadataOperationJourna
     if (auto validated = validate_record(record); !validated) {
         return validated;
     }
-    std::scoped_lock lock{implementation_->mutex};
-    auto* database = implementation_->database;
-    if (auto begun = execute(database, "BEGIN IMMEDIATE"); !begun) {
+    std::scoped_lock lock{connection_->mutex};
+    auto* database = connection_->db;
+    sql::Transaction transaction{database};
+    if (auto begun = transaction.begin(); !begun) {
         return begun;
     }
-    const auto rollback = [database] { static_cast<void>(execute(database, "ROLLBACK")); };
     auto insert = prepare(
         database,
         "INSERT INTO operation_journal("
@@ -1127,14 +937,11 @@ SqliteMetadataOperationJournal::create(const operations::MetadataOperationJourna
         sqlite3_bind_null(insert->get(), 22) != SQLITE_OK ||
         sqlite3_bind_int(insert->get(), 23, static_cast<int>(record.content_kind)) != SQLITE_OK ||
         sqlite3_bind_int(insert->get(), 24, record.in_place ? 1 : 0) != SQLITE_OK) {
-        auto error = insert ? database_error(database, "Could not bind operation journal")
-                            : std::move(insert.error());
-        rollback();
-        return std::unexpected(std::move(error));
+        return std::unexpected(insert ? database_error(database, "Could not bind operation journal")
+                                      : std::move(insert.error()));
     }
     if (auto stepped = step_done(database, insert->get(), "Could not create operation journal");
         !stepped) {
-        rollback();
         return stepped;
     }
 
@@ -1162,27 +969,22 @@ SqliteMetadataOperationJournal::create(const operations::MetadataOperationJourna
                 "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)");
     if (!occurrence_insert || !change_insert || !value_insert || !intent_insert ||
         !artwork_insert) {
-        auto error = !occurrence_insert ? std::move(occurrence_insert.error())
-                     : !change_insert   ? std::move(change_insert.error())
-                     : !value_insert    ? std::move(value_insert.error())
-                     : !intent_insert   ? std::move(intent_insert.error())
-                                        : std::move(artwork_insert.error());
-        rollback();
-        return std::unexpected(std::move(error));
+        return std::unexpected(!occurrence_insert ? std::move(occurrence_insert.error())
+                               : !change_insert   ? std::move(change_insert.error())
+                               : !value_insert    ? std::move(value_insert.error())
+                               : !intent_insert   ? std::move(intent_insert.error())
+                                                  : std::move(artwork_insert.error()));
     }
 
     for (std::size_t position = 0U; position < record.occurrence_indexes.size(); ++position) {
         if (!bind_blob(occurrence_insert->get(), 1, id) ||
             !bind_index(occurrence_insert->get(), 2, position) ||
             !bind_index(occurrence_insert->get(), 3, record.occurrence_indexes[position])) {
-            auto error = database_error(database, "Could not bind operation occurrence");
-            rollback();
-            return std::unexpected(std::move(error));
+            return std::unexpected(database_error(database, "Could not bind operation occurrence"));
         }
         if (auto stepped = step_done(database, occurrence_insert->get(),
                                      "Could not store operation occurrence");
             !stepped) {
-            rollback();
             return stepped;
         }
     }
@@ -1199,14 +1001,12 @@ SqliteMetadataOperationJournal::create(const operations::MetadataOperationJourna
             !bind_optional_fingerprint(artwork_insert->get(), 7, artwork.replacement_fingerprint) ||
             !bind_fingerprint(artwork_insert->get(), 8, artwork.original_inventory_fingerprint) ||
             !bind_fingerprint(artwork_insert->get(), 9, artwork.planned_inventory_fingerprint)) {
-            auto error = database_error(database, "Could not bind operation artwork evidence");
-            rollback();
-            return std::unexpected(std::move(error));
+            return std::unexpected(
+                database_error(database, "Could not bind operation artwork evidence"));
         }
         if (auto stepped = step_done(database, artwork_insert->get(),
                                      "Could not store operation artwork evidence");
             !stepped) {
-            rollback();
             return stepped;
         }
     }
@@ -1221,14 +1021,11 @@ SqliteMetadataOperationJournal::create(const operations::MetadataOperationJourna
             sqlite3_bind_int(change_insert->get(), 7, change.original_present ? 1 : 0) !=
                 SQLITE_OK ||
             sqlite3_bind_int(change_insert->get(), 8, static_cast<int>(change.kind)) != SQLITE_OK) {
-            auto error = database_error(database, "Could not bind operation change");
-            rollback();
-            return std::unexpected(std::move(error));
+            return std::unexpected(database_error(database, "Could not bind operation change"));
         }
         if (auto stepped =
                 step_done(database, change_insert->get(), "Could not store operation change");
             !stepped) {
-            rollback();
             return stepped;
         }
         const auto store_values =
@@ -1253,11 +1050,9 @@ SqliteMetadataOperationJournal::create(const operations::MetadataOperationJourna
             return {};
         };
         if (auto stored = store_values(0, change.original_values); !stored) {
-            rollback();
             return stored;
         }
         if (auto stored = store_values(1, change.planned_values); !stored) {
-            rollback();
             return stored;
         }
         for (std::size_t intent_position = 0U; intent_position < change.item_indexes.size();
@@ -1266,23 +1061,16 @@ SqliteMetadataOperationJournal::create(const operations::MetadataOperationJourna
                 !bind_index(intent_insert->get(), 2, position) ||
                 !bind_index(intent_insert->get(), 3, intent_position) ||
                 !bind_index(intent_insert->get(), 4, change.item_indexes[intent_position])) {
-                auto error = database_error(database, "Could not bind operation intent");
-                rollback();
-                return std::unexpected(std::move(error));
+                return std::unexpected(database_error(database, "Could not bind operation intent"));
             }
             if (auto stepped =
                     step_done(database, intent_insert->get(), "Could not store operation intent");
                 !stepped) {
-                rollback();
                 return stepped;
             }
         }
     }
-    if (auto committed = execute(database, "COMMIT"); !committed) {
-        rollback();
-        return committed;
-    }
-    return {};
+    return transaction.commit();
 }
 
 core::Result<void> SqliteMetadataOperationJournal::transition(
@@ -1293,12 +1081,12 @@ core::Result<void> SqliteMetadataOperationJournal::transition(
     if (auto validated = validate_transition(transition); !validated) {
         return validated;
     }
-    std::scoped_lock lock{implementation_->mutex};
-    auto* database = implementation_->database;
-    if (auto begun = execute(database, "BEGIN IMMEDIATE"); !begun) {
+    std::scoped_lock lock{connection_->mutex};
+    auto* database = connection_->db;
+    sql::Transaction transaction{database};
+    if (auto begun = transaction.begin(); !begun) {
         return begun;
     }
-    const auto rollback = [database] { static_cast<void>(execute(database, "ROLLBACK")); };
     auto statement =
         prepare(database,
                 "UPDATE operation_journal SET state = ?, prepared_device = ?, prepared_inode = ?, "
@@ -1314,35 +1102,24 @@ core::Result<void> SqliteMetadataOperationJournal::transition(
         sqlite3_bind_int(statement->get(), 1, static_cast<int>(transition.state)) != SQLITE_OK ||
         !bind_optional_revision(statement->get(), 2, transition.prepared_revision) ||
         !bind_optional_revision(statement->get(), 7, transition.published_revision) ||
-        (transition.failure
-             ? (sqlite3_bind_int(statement->get(), 12,
-                                 static_cast<int>(transition.failure->code)) != SQLITE_OK ||
-                !bind_blob(statement->get(), 13, transition.failure->message))
-             : (sqlite3_bind_null(statement->get(), 12) != SQLITE_OK ||
-                sqlite3_bind_null(statement->get(), 13) != SQLITE_OK)) ||
+        !journal::bind_failure(statement->get(), 12, transition.failure) ||
         !bind_optional_revision(statement->get(), 14, transition.backup_revision) ||
         !bind_blob(statement->get(), 19, id.to_string()) ||
         sqlite3_bind_int(statement->get(), 20, static_cast<int>(transition.expected_state)) !=
             SQLITE_OK ||
         (transition.backup_revision ? sqlite3_bind_int(statement->get(), 21, 1)
                                     : sqlite3_bind_null(statement->get(), 21)) != SQLITE_OK) {
-        auto error = statement ? database_error(database, "Could not bind journal transition")
-                               : std::move(statement.error());
-        rollback();
-        return std::unexpected(std::move(error));
+        return std::unexpected(statement
+                                   ? database_error(database, "Could not bind journal transition")
+                                   : std::move(statement.error()));
     }
     if (sqlite3_step(statement->get()) != SQLITE_DONE) {
-        auto error = database_error(database, "Could not update operation journal");
-        rollback();
-        return std::unexpected(std::move(error));
+        return std::unexpected(database_error(database, "Could not update operation journal"));
     }
     if (sqlite3_changes(database) != 1) {
-        rollback();
-        return std::unexpected(core::Error{
-            .code = core::ErrorCode::conflict,
-            .message = "Operation journal changed before the requested transition",
-            .context = {{.key = "journal_id", .value = id.to_string()}},
-        });
+        return core::fail(core::ErrorCode::conflict,
+                          "Operation journal changed before the requested transition",
+                          {{.key = "journal_id", .value = id.to_string()}});
     }
     if (transition.state == State::complete) {
         auto backup = prepare(database, "INSERT INTO metadata_operation_backups("
@@ -1352,23 +1129,17 @@ core::Result<void> SqliteMetadataOperationJournal::transition(
                                         "CAST(strftime('%s', 'now') AS INTEGER), "
                                         "CAST(strftime('%s', 'now') AS INTEGER), NULL, NULL)");
         if (!backup || !bind_blob(backup->get(), 1, id.to_string())) {
-            auto error = backup ? database_error(database, "Could not bind retained backup")
-                                : std::move(backup.error());
-            rollback();
-            return std::unexpected(std::move(error));
+            return std::unexpected(backup
+                                       ? database_error(database, "Could not bind retained backup")
+                                       : std::move(backup.error()));
         }
         if (auto stored =
                 step_done(database, backup->get(), "Could not retain metadata-operation backup");
             !stored) {
-            rollback();
             return stored;
         }
     }
-    if (auto committed = execute(database, "COMMIT"); !committed) {
-        rollback();
-        return committed;
-    }
-    return {};
+    return transaction.commit();
 }
 
 core::Result<std::optional<operations::MetadataOperationJournalRecord>>
@@ -1376,76 +1147,21 @@ SqliteMetadataOperationJournal::load(const core::StableId& id) const {
     if (id.is_nil()) {
         return std::unexpected(invalid_record("Operation-journal ID cannot be nil"));
     }
-    std::scoped_lock lock{implementation_->mutex};
-    constexpr auto sql =
-        "SELECT id, state, source_path, prepared_path, backup_path, expected_device, "
-        "expected_inode, expected_size, expected_mtime_seconds, expected_mtime_nanoseconds, "
-        "prepared_device, prepared_inode, prepared_size, prepared_mtime_seconds, "
-        "prepared_mtime_nanoseconds, published_device, published_inode, published_size, "
-        "published_mtime_seconds, published_mtime_nanoseconds, error_code, error_message, "
-        "content_kind, backup_device, backup_inode, backup_size, backup_mtime_seconds, "
-        "backup_mtime_nanoseconds, in_place "
-        "FROM operation_journal WHERE id = ?";
-    auto records = load_records(implementation_->database, sql, id.to_string());
-    if (!records) {
-        return std::unexpected(std::move(records.error()));
-    }
-    if (records->empty()) {
-        return std::optional<Record>{};
-    }
-    if (records->size() != 1U) {
-        return std::unexpected(
-            database_error(implementation_->database, "Operation-journal ID is not unique"));
-    }
-    return std::optional{std::move(records->front())};
+    std::scoped_lock lock{connection_->mutex};
+    return journal::single_record(connection_->db, load_by_id(connection_->db, id.to_string()),
+                                  "Operation-journal ID is not unique");
 }
 
 core::Result<std::vector<operations::MetadataOperationJournalRecord>>
 SqliteMetadataOperationJournal::load_incomplete() const {
-    std::scoped_lock lock{implementation_->mutex};
-    constexpr auto sql =
-        "SELECT id, state, source_path, prepared_path, backup_path, expected_device, "
-        "expected_inode, expected_size, expected_mtime_seconds, expected_mtime_nanoseconds, "
-        "prepared_device, prepared_inode, prepared_size, prepared_mtime_seconds, "
-        "prepared_mtime_nanoseconds, published_device, published_inode, published_size, "
-        "published_mtime_seconds, published_mtime_nanoseconds, error_code, error_message, "
-        "content_kind, backup_device, backup_inode, backup_size, backup_mtime_seconds, "
-        "backup_mtime_nanoseconds, in_place "
-        "FROM operation_journal WHERE state NOT IN (3, 4) ORDER BY rowid LIMIT 10001";
-    auto records = load_records(implementation_->database, sql, {}, DamagedEvidence::reconcile);
-    if (!records) {
-        return std::unexpected(std::move(records.error()));
-    }
-    if (records->size() > maximum_incomplete_records) {
-        return std::unexpected(
-            database_error(implementation_->database, "Too many incomplete operation journals"));
-    }
-    return records;
+    std::scoped_lock lock{connection_->mutex};
+    return incomplete_records(connection_->db);
 }
 
 core::Result<std::vector<operations::MetadataOperationJournalRecord>>
 SqliteMetadataOperationJournal::load_incomplete_for_source(const std::string& raw_path) const {
-    std::scoped_lock lock{implementation_->mutex};
-    constexpr auto sql =
-        "SELECT id, state, source_path, prepared_path, backup_path, expected_device, "
-        "expected_inode, expected_size, expected_mtime_seconds, expected_mtime_nanoseconds, "
-        "prepared_device, prepared_inode, prepared_size, prepared_mtime_seconds, "
-        "prepared_mtime_nanoseconds, published_device, published_inode, published_size, "
-        "published_mtime_seconds, published_mtime_nanoseconds, error_code, error_message, "
-        "content_kind, backup_device, backup_inode, backup_size, backup_mtime_seconds, "
-        "backup_mtime_nanoseconds, in_place "
-        "FROM operation_journal WHERE source_path = ? AND state NOT IN (3, 4) ORDER BY rowid LIMIT "
-        "10001";
-    auto records =
-        load_records(implementation_->database, sql, raw_path, DamagedEvidence::reconcile);
-    if (!records) {
-        return std::unexpected(std::move(records.error()));
-    }
-    if (records->size() > maximum_incomplete_records) {
-        return std::unexpected(
-            database_error(implementation_->database, "Too many incomplete operation journals"));
-    }
-    return records;
+    std::scoped_lock lock{connection_->mutex};
+    return incomplete_records(connection_->db, raw_path);
 }
 
 core::Result<std::optional<operations::MetadataOperationBackupRecord>>
@@ -1453,27 +1169,18 @@ SqliteMetadataOperationJournal::load_backup(const core::StableId& id) const {
     if (id.is_nil()) {
         return std::unexpected(invalid_record("Metadata-backup ID cannot be nil"));
     }
-    std::scoped_lock lock{implementation_->mutex};
+    std::scoped_lock lock{connection_->mutex};
     constexpr auto sql = "SELECT journal_id, state, undo_id, completed_at_unix_seconds, "
                          "updated_at_unix_seconds, error_code, error_message "
                          "FROM metadata_operation_backups WHERE journal_id = ?";
-    auto backups = load_backup_records(implementation_->database, sql, id.to_string());
-    if (!backups) {
-        return std::unexpected(std::move(backups.error()));
-    }
-    if (backups->empty()) {
-        return std::optional<BackupRecord>{};
-    }
-    if (backups->size() != 1U) {
-        return std::unexpected(
-            database_error(implementation_->database, "Metadata-backup ID is not unique"));
-    }
-    return std::optional{std::move(backups->front())};
+    return journal::single_record(connection_->db,
+                                  load_backup_records(connection_->db, sql, id.to_string()),
+                                  "Metadata-backup ID is not unique");
 }
 
 core::Result<std::vector<operations::MetadataOperationBackupRecord>>
 SqliteMetadataOperationJournal::load_backups() const {
-    std::scoped_lock lock{implementation_->mutex};
+    std::scoped_lock lock{connection_->mutex};
     // Only files that still have a backup -- retained, being undone, or
     // waiting for reconciliation (states 0, 1 and 4) -- with every record of
     // theirs, so maintenance knows which is newest. The rest is history: a
@@ -1488,16 +1195,7 @@ SqliteMetadataOperationJournal::load_backups() const {
         "JOIN operation_journal live_operation ON live_operation.id = live.journal_id "
         "WHERE live.state IN (0, 1, 4)) "
         "ORDER BY b.completed_at_unix_seconds DESC, b.rowid DESC";
-    auto backups =
-        load_backup_records(implementation_->database, sql, {}, DamagedEvidence::reconcile);
-    if (!backups) {
-        return std::unexpected(std::move(backups.error()));
-    }
-    if (backups->size() > maximum_backup_records) {
-        return std::unexpected(
-            database_error(implementation_->database, "Too many metadata backup records"));
-    }
-    return backups;
+    return load_backup_records(connection_->db, sql, {}, DamagedEvidence::reconcile);
 }
 
 core::Result<void>
@@ -1507,8 +1205,8 @@ SqliteMetadataOperationJournal::relocate_backup(const core::StableId& id,
     if (id.is_nil() || raw_path.empty()) {
         return std::unexpected(invalid_record("A moved backup needs its operation and path"));
     }
-    std::scoped_lock lock{implementation_->mutex};
-    auto* database = implementation_->database;
+    std::scoped_lock lock{connection_->mutex};
+    auto* database = connection_->db;
     auto statement =
         prepare(database, "UPDATE operation_journal SET backup_path = ?, backup_device = ?, "
                           "backup_inode = ?, backup_size = ?, backup_mtime_seconds = ?, "
@@ -1528,9 +1226,7 @@ SqliteMetadataOperationJournal::relocate_backup(const core::StableId& id,
         return std::unexpected(database_error(database, "Could not record moved backup"));
     }
     if (sqlite3_changes(database) != 1) {
-        return std::unexpected(core::Error{.code = core::ErrorCode::conflict,
-                                           .message = "Only a retained backup can be moved",
-                                           .context = {}});
+        return core::fail(core::ErrorCode::conflict, "Only a retained backup can be moved");
     }
     return {};
 }
@@ -1543,58 +1239,32 @@ core::Result<void> SqliteMetadataOperationJournal::transition_backup(
     if (auto validated = validate_backup_transition(transition); !validated) {
         return validated;
     }
-    std::scoped_lock lock{implementation_->mutex};
-    auto* database = implementation_->database;
-    if (auto begun = execute(database, "BEGIN IMMEDIATE"); !begun) {
+    std::scoped_lock lock{connection_->mutex};
+    auto* database = connection_->db;
+    sql::Transaction transaction{database};
+    if (auto begun = transaction.begin(); !begun) {
         return begun;
     }
-    const auto rollback = [database] { static_cast<void>(execute(database, "ROLLBACK")); };
     auto statement =
         prepare(database, "UPDATE metadata_operation_backups SET state = ?, undo_id = ?, "
                           "updated_at_unix_seconds = CAST(strftime('%s', 'now') AS INTEGER), "
                           "error_code = ?, error_message = ? "
                           "WHERE journal_id = ? AND state = ?");
     if (!statement) {
-        auto error = std::move(statement.error());
-        rollback();
-        return std::unexpected(std::move(error));
+        return std::unexpected(std::move(statement.error()));
     }
-    const auto undo_bound = transition.undo_id
-                                ? bind_blob(statement->get(), 2, transition.undo_id->to_string())
-                                : sqlite3_bind_null(statement->get(), 2) == SQLITE_OK;
-    const auto failure_bound =
-        transition.failure
-            ? sqlite3_bind_int(statement->get(), 3, static_cast<int>(transition.failure->code)) ==
-                      SQLITE_OK &&
-                  bind_blob(statement->get(), 4, transition.failure->message)
-            : sqlite3_bind_null(statement->get(), 3) == SQLITE_OK &&
-                  sqlite3_bind_null(statement->get(), 4) == SQLITE_OK;
-    if (sqlite3_bind_int(statement->get(), 1, static_cast<int>(transition.state)) != SQLITE_OK ||
-        !undo_bound || !failure_bound || !bind_blob(statement->get(), 5, id.to_string()) ||
-        sqlite3_bind_int(statement->get(), 6, static_cast<int>(transition.expected_state)) !=
-            SQLITE_OK) {
-        auto error = database_error(database, "Could not bind backup transition");
-        rollback();
-        return std::unexpected(std::move(error));
+    if (!journal::bind_backup_transition(statement->get(), id, transition)) {
+        return std::unexpected(database_error(database, "Could not bind backup transition"));
     }
     if (sqlite3_step(statement->get()) != SQLITE_DONE) {
-        auto error = database_error(database, "Could not update metadata backup");
-        rollback();
-        return std::unexpected(std::move(error));
+        return std::unexpected(database_error(database, "Could not update metadata backup"));
     }
     if (sqlite3_changes(database) != 1) {
-        rollback();
-        return std::unexpected(core::Error{
-            .code = core::ErrorCode::conflict,
-            .message = "Metadata backup changed before the requested transition",
-            .context = {{.key = "journal_id", .value = id.to_string()}},
-        });
+        return core::fail(core::ErrorCode::conflict,
+                          "Metadata backup changed before the requested transition",
+                          {{.key = "journal_id", .value = id.to_string()}});
     }
-    if (auto committed = execute(database, "COMMIT"); !committed) {
-        rollback();
-        return committed;
-    }
-    return {};
+    return transaction.commit();
 }
 
 } // namespace trackknife::persistence

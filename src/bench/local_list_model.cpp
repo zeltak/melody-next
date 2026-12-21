@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 #include "bench/local_list_model.hpp"
-#include "uicommon/list_persistence_service.hpp"
 #include <QTimer>
 
 #include "trackknife/core/local_sources.hpp"
+#include "trackknife/formats/cue_sheet.hpp"
+#include "trackknife/operations/loudness_sidecar_apply.hpp"
+#include "trackknife/persistence/rating_identity.hpp"
 #include "uicommon/rating_color.hpp"
+#include "uicommon/track_grouping.hpp"
 #include "uicommon/track_row_roles.hpp"
 
 #include <QBrush>
@@ -14,10 +17,12 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <initializer_list>
 #include <iterator>
+#include <map>
 #include <numeric>
-#include <set>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 
 namespace trackknife::bench {
@@ -30,9 +35,12 @@ namespace {
 // collisions keeps the invariant at the insertion boundary, mirroring what
 // ListRepository::replace_all does when the list is written.
 void stamp_distinct_entry_ids(std::vector<LocalTrackRow>& rows,
-                              std::set<trackknife::core::StableId> seen) {
+                              const LocalListModel* existing = nullptr) {
+    std::unordered_set<core::StableId> seen;
+    seen.reserve(rows.size());
     for (auto& row : rows) {
-        while (row.entry_id.is_nil() || !seen.insert(row.entry_id).second) {
+        while (row.entry_id.is_nil() || (existing && existing->rowOfEntry(row.entry_id, -1) >= 0) ||
+               !seen.insert(row.entry_id).second) {
             row.entry_id = trackknife::core::StableId::random();
         }
     }
@@ -50,17 +58,6 @@ void stamp_distinct_entry_ids(std::vector<LocalTrackRow>& rows,
     return QString::fromStdString(core::display_raw_path(raw));
 }
 
-[[nodiscard]] QString display_utf8(const std::string& utf8) {
-    return QString::fromUtf8(utf8.data(), static_cast<qsizetype>(utf8.size()));
-}
-
-[[nodiscard]] QString format_duration(const std::int64_t milliseconds) {
-    const auto total_seconds = std::max<std::int64_t>(milliseconds, 0) / 1'000;
-    return QStringLiteral("%1:%2")
-        .arg(total_seconds / 60)
-        .arg(total_seconds % 60, 2, 10, QLatin1Char('0'));
-}
-
 [[nodiscard]] bool same_album(const LocalTrackRow& left, const LocalTrackRow& right) {
     const auto& left_artist = left.album_artist.empty() ? left.artist : left.album_artist;
     const auto& right_artist = right.album_artist.empty() ? right.artist : right.album_artist;
@@ -76,15 +73,6 @@ metadata_value(const metadata::MetadataDocument& document,
         }
     }
     return {};
-}
-
-void project_display_metadata(LocalTrackRow& row) {
-    row.title = metadata_value(row.metadata, {"title"});
-    row.artist = metadata_value(row.metadata, {"artist"});
-    row.album = metadata_value(row.metadata, {"album"});
-    row.album_artist = metadata_value(row.metadata, {"albumartist"});
-    row.date = metadata_value(row.metadata, {"date", "year"});
-    row.track_number = metadata_value(row.metadata, {"tracknumber", "track"});
 }
 
 [[nodiscard]] bool replaceable_source_field(const metadata::MetadataField& field) {
@@ -114,12 +102,13 @@ void LocalListModel::replaceRows(std::vector<LocalTrackRow> rows, const bool rem
     } else {
         clearHistory();
     }
-    stamp_distinct_entry_ids(rows, {});
+    stamp_distinct_entry_ids(rows);
     beginResetModel();
     if (remember) {
         edit.detached = std::move(rows_);
     }
     rows_ = std::move(rows);
+    entry_rows_.clear();
     endResetModel();
     refreshCurrentRow();
     if (remember) {
@@ -132,28 +121,20 @@ void LocalListModel::setMissing(const std::vector<std::string>& checked,
     const std::unordered_set<std::string> gone{missing.begin(), missing.end()};
     std::unordered_set<std::string> changed;
     for (const auto& path : checked) {
-        const bool was = missing_.contains(path);
-        const bool is = gone.contains(path);
-        if (was != is) {
-            if (is) {
-                missing_.insert(path);
-            } else {
-                missing_.erase(path);
-            }
+        if (gone.contains(path) ? missing_.insert(path).second : missing_.erase(path) != 0U) {
             changed.insert(path);
         }
     }
     if (changed.empty()) {
         return;
     }
+    std::vector<int> affected;
     for (std::size_t row = 0; row < rows_.size(); ++row) {
-        // How it looks, not what it is: no list edit, no search gone stale.
         if (changed.contains(rows_[row].raw_path)) {
-            emit dataChanged(index(static_cast<int>(row), 0),
-                             index(static_cast<int>(row), columnCount() - 1),
-                             {ui::track_missing_role, Qt::ToolTipRole});
+            affected.push_back(static_cast<int>(row));
         }
     }
+    emitRowRuns(affected, 0, columnCount() - 1, {ui::track_missing_role, Qt::ToolTipRole});
 }
 
 void LocalListModel::applyRatings(const QHash<QString, unsigned>& ratings) {
@@ -174,42 +155,35 @@ void LocalListModel::adoptKnownRatings(const RatingsByHash& known,
 
 void LocalListModel::adoptRatings(const RatingsByHash& ratings,
                                   std::unordered_set<std::string>* unknown) {
-    // By the rows' own bytes: a list of many thousands is looked up, not
-    // converted, row by row.
-    std::vector<int> tracks;
-    std::vector<int> albums;
-    for (std::size_t at = 0U; at < rows_.size(); ++at) {
-        auto& row = rows_[at];
-        if (!row.rating_hash.empty()) {
-            if (const auto found = ratings.find(row.rating_hash); found != ratings.end()) {
-                if (row.rating != found->second) {
-                    row.rating = found->second;
-                    forgetEvaluation(row);
-                    tracks.push_back(static_cast<int>(at));
-                }
-            } else if (unknown != nullptr) {
-                unknown->insert(row.rating_hash);
-            }
+    const auto adopt = [&](const std::string& hash, unsigned& value) {
+        if (hash.empty()) {
+            return false;
         }
-        if (!row.album_rating_hash.empty()) {
-            if (const auto found = ratings.find(row.album_rating_hash); found != ratings.end()) {
-                if (row.album_rating != found->second) {
-                    row.album_rating = found->second;
-                    albums.push_back(static_cast<int>(at));
-                }
-            } else if (unknown != nullptr) {
-                unknown->insert(row.album_rating_hash);
-            }
+        if (const auto found = ratings.find(hash); found != ratings.end()) {
+            return std::exchange(value, found->second) != found->second;
+        }
+        if (unknown) {
+            unknown->insert(hash);
+        }
+        return false;
+    };
+    std::vector<int> changed;
+    for (int at = 0; at < rowCount(); ++at) {
+        auto& row = rows_[static_cast<std::size_t>(at)];
+        const bool track = adopt(row.rating_hash, row.rating);
+        const bool album = adopt(row.album_rating_hash, row.album_rating);
+        if (track) {
+            forgetEvaluation(row);
+        }
+        if (track || album) {
+            changed.push_back(at);
         }
     }
-    if (tracks.empty() && albums.empty()) {
+    if (changed.empty()) {
         return;
     }
     scheduleEvaluation();
-    // Album ratings paint over the artwork gutter, so both ends of the
-    // shared column contract refresh -- the rows whose ratings changed.
-    std::vector<int> changed;
-    std::ranges::set_union(tracks, albums, std::back_inserter(changed));
+    // Album stars paint over the artwork gutter. Notify both columns.
     emitRowRuns(changed, local_artwork_column, local_artwork_column, {ui::track_album_rating_role});
     emitRowRuns(changed, local_rating_column, local_rating_column,
                 {Qt::DisplayRole, ui::track_rating_role});
@@ -247,11 +221,7 @@ void LocalListModel::appendRows(std::vector<LocalTrackRow> rows, const int inser
     if (rows.empty()) {
         return;
     }
-    std::set<trackknife::core::StableId> existing;
-    for (const auto& row : rows_) {
-        existing.insert(row.entry_id);
-    }
-    stamp_distinct_entry_ids(rows, std::move(existing));
+    stamp_distinct_entry_ids(rows, this);
     const auto row_count = static_cast<int>(rows_.size());
     const auto target = insertion_row < 0 || insertion_row > row_count ? row_count : insertion_row;
     const auto count = static_cast<int>(rows.size());
@@ -261,6 +231,9 @@ void LocalListModel::appendRows(std::vector<LocalTrackRow> rows, const int inser
     beginInsertRows({}, target, target + static_cast<int>(rows.size()) - 1);
     rows_.insert(rows_.begin() + target, std::make_move_iterator(rows.begin()),
                  std::make_move_iterator(rows.end()));
+    if (target != row_count) {
+        entry_rows_.clear();
+    }
     endInsertRows();
     refreshCurrentRow();
     if (remember) {
@@ -347,6 +320,7 @@ void LocalListModel::reorderRows(std::vector<int> rows, const int insertion_row)
                      std::make_move_iterator(moved.end()));
         if (current_row_ >= 0)
             current_row_ = edit.order[static_cast<std::size_t>(current_row_)];
+        entry_rows_.clear();
         endMoveRows();
         refreshCurrentRow();
         rememberEdit(std::move(edit));
@@ -398,6 +372,7 @@ void LocalListModel::applyOrder(const std::vector<int>& order) {
     changePersistentIndexList(previous, next);
     if (current_row_ >= 0)
         current_row_ = destinations[static_cast<std::size_t>(current_row_)];
+    entry_rows_.clear();
     emit layoutChanged();
     refreshCurrentRow();
 }
@@ -506,6 +481,7 @@ void LocalListModel::removePositions(const std::vector<int>& positions,
             current_row_ = -1;
             current_source_ = {};
         }
+        entry_rows_.clear();
         endRemoveRows();
         end = begin;
     }
@@ -522,6 +498,7 @@ void LocalListModel::replayEdit(Edit& edit, const bool undoing) {
     } else if (edit.kind == Edit::Kind::replacement) {
         beginResetModel();
         rows_.swap(edit.detached);
+        entry_rows_.clear();
         endResetModel();
         refreshCurrentRow();
     } else if ((edit.kind == Edit::Kind::removal && undoing) ||
@@ -540,6 +517,7 @@ void LocalListModel::replayEdit(Edit& edit, const bool undoing) {
                 std::make_move_iterator(edit.detached.begin() + static_cast<std::ptrdiff_t>(end)));
             if (current_row_ >= first)
                 current_row_ += last - first + 1;
+            entry_rows_.clear();
             endInsertRows();
             begin = end;
         }
@@ -570,14 +548,6 @@ bool LocalListModel::redo() {
     emit historyChanged();
     return true;
 }
-std::vector<LocalTrackRow*> LocalListModel::retainedRows() {
-    touched();
-    std::vector<LocalTrackRow*> retained;
-    for (auto& edit : history_)
-        for (auto& row : edit.detached)
-            retained.push_back(&row);
-    return retained;
-}
 
 bool LocalListModel::applyMetadata(const std::string& raw_path, const int hint_row,
                                    LocalTrackRow metadata) {
@@ -602,21 +572,19 @@ bool LocalListModel::applyMetadata(const std::string& raw_path, const int hint_r
     return true;
 }
 
-bool LocalListModel::describeRow(const int row, const core::StableId& entry,
-                                 LocalTrackRow described) {
-    if (row < 0 || row >= static_cast<int>(rows_.size())) {
+bool LocalListModel::describeRow(const core::StableId& entry, LocalTrackRow described) {
+    const auto row = rowOfEntry(entry, -1);
+    if (row < 0) {
         return false;
     }
     auto& current = rows_[static_cast<std::size_t>(row)];
-    if (current.entry_id != entry) {
+    if (current.raw_path != described.raw_path || current.segment) {
         return false;
     }
     touched();
     described.entry_id = current.entry_id;
-    described.raw_path = current.raw_path;
     described.logical_reference = current.logical_reference;
     described.selection = current.selection;
-    described.segment = current.segment;
     if (!described.duration_ms) {
         described.duration_ms = current.duration_ms;
     }
@@ -704,172 +672,195 @@ bool LocalListModel::applyProbeRows(const std::string& raw_path, const int hint_
         beginInsertRows({}, first_inserted, last_inserted);
         rows_.insert(rows_.begin() + first_inserted, std::make_move_iterator(rows.begin() + 1),
                      std::make_move_iterator(rows.end()));
+        entry_rows_.clear();
         endInsertRows();
     }
     refreshCurrentRow();
     return true;
 }
 
-core::Result<std::size_t>
-LocalListModel::applyCommittedMetadata(const std::string& raw_path,
-                                       const metadata::MetadataDocument& document,
-                                       const core::LocalSourceRevision& published_revision) {
-    touched();
-    const auto matches = [&raw_path](const LocalTrackRow& row) { return row.raw_path == raw_path; };
-    auto retained_rows = retainedRows();
-    if (std::ranges::any_of(retained_rows, [&](const auto* row) {
-            return matches(*row) && row->logical_reference &&
-                   std::ranges::any_of(row->metadata.fields, [](const auto& field) {
-                       return field.provenance == metadata::FieldProvenance::cached_snapshot;
-                   });
+void LocalListModel::visitSourcePaths(const std::function<void(const std::string&)>& visit) const {
+    for (const auto& row : rows_) {
+        visit(row.raw_path);
+    }
+    for (const auto& edit : history_) {
+        for (const auto& row : edit.detached) {
+            visit(row.raw_path);
+        }
+    }
+}
+
+void LocalListModel::discardStaleHistory(auto stale, const char* reason) {
+    if (std::ranges::any_of(history_, [&](const Edit& edit) {
+            return std::ranges::any_of(edit.detached, stale);
         })) {
         clearHistory();
-        retained_rows.clear();
-        emit historyDiscarded(
-            tr("List undo was cleared because a removed logical track needs fresh metadata."));
+        emit historyDiscarded(tr(reason));
     }
-    const auto affected = static_cast<std::size_t>(std::ranges::count_if(rows_, matches));
-    if (affected == 0U &&
-        !std::ranges::any_of(retained_rows, [&](const auto* row) { return matches(*row); })) {
-        return std::size_t{0U};
+}
+
+// A restored row must never show cells computed before the write.
+std::size_t LocalListModel::updateRows(auto update) {
+    touched();
+    bool history_changed = false;
+    for (auto& edit : history_) {
+        for (auto& row : edit.detached) {
+            if (update(row)) {
+                forgetEvaluation(row);
+                history_changed = true;
+            }
+        }
     }
-    auto candidates = retained_rows;
-    for (auto& row : rows_)
-        candidates.push_back(&row);
-    const auto ambiguous = std::ranges::any_of(candidates, [&](const LocalTrackRow* row) {
-        return matches(*row) && row->logical_reference &&
-               std::ranges::any_of(row->metadata.fields, [](const metadata::MetadataField& field) {
+    if (history_changed) {
+        trimHistory();
+    }
+    std::vector<int> changed;
+    for (std::size_t i = 0; i < rows_.size(); ++i) {
+        if (update(rows_[i])) {
+            forgetEvaluation(rows_[i]);
+            changed.push_back(static_cast<int>(i));
+        }
+    }
+    emitRowRuns(changed, 0, columnCount() - 1, {});
+    return changed.size();
+}
+
+LocalListModel::RefreshResult LocalListModel::applyReadMetadata(const MetadataByPath& updates) {
+    const auto stale = [&](const LocalTrackRow& row) {
+        return row.logical_reference && updates.contains(row.raw_path) &&
+               std::ranges::any_of(row.metadata.fields, [](const auto& field) {
                    return field.provenance == metadata::FieldProvenance::cached_snapshot;
                });
-    });
-    if (ambiguous) {
-        return std::unexpected(core::Error{
-            .code = core::ErrorCode::conflict,
-            .message = "Logical tracks must be freshly probed before metadata commit",
-            .context = {{"source_path", raw_path}},
-        });
-    }
+    };
+    discardStaleHistory(
+        stale,
+        QT_TR_NOOP("List undo was cleared because a removed logical track needs fresh metadata."));
 
-    for (auto* candidate : candidates) {
-        auto& row = *candidate;
-        if (!matches(row)) {
-            continue;
+    // One stale visible occurrence blocks its entire file, not its neighbours.
+    std::unordered_set<std::string> blocked;
+    for (const auto& row : rows_) {
+        if (stale(row)) {
+            blocked.insert(row.raw_path);
         }
-        std::vector<metadata::MetadataField> retained;
-        retained.reserve(row.metadata.fields.size());
-        std::ranges::copy_if(
-            row.metadata.fields, std::back_inserter(retained),
-            [](const metadata::MetadataField& field) { return !replaceable_source_field(field); });
-        row.metadata = document;
-        row.metadata.fields.insert(row.metadata.fields.end(),
-                                   std::make_move_iterator(retained.begin()),
-                                   std::make_move_iterator(retained.end()));
-        row.source_revision = published_revision;
+    }
+    const auto changed = updateRows([&](LocalTrackRow& row) {
+        const auto found = updates.find(row.raw_path);
+        if (found == updates.end() || blocked.contains(row.raw_path)) {
+            return false;
+        }
+        auto updated = found->second.document;
+        for (auto& field : row.metadata.fields) {
+            if (!replaceable_source_field(field)) {
+                updated.fields.push_back(std::move(field));
+            }
+        }
+        row.metadata = std::move(updated);
+        row.source_revision = found->second.revision;
         row.probed = true;
-        project_display_metadata(row);
+        row.refreshDisplayFields();
+        return true;
+    });
+    if (blocked.empty()) {
+        return {changed, std::nullopt};
     }
-    for (std::size_t index = 0; index < rows_.size(); ++index) {
-        if (matches(rows_[index]))
-            emitRowChanged(static_cast<int>(index));
-    }
-    trimHistory();
-    refreshCurrentRow();
-    return affected;
+    return {changed, core::Error{core::ErrorCode::conflict,
+                                 "Logical tracks must be freshly probed before metadata commit",
+                                 {{"source_path", *blocked.begin()}}}};
 }
 
-std::size_t
-LocalListModel::applyCueReplayGain(const std::string& reference, const bool prefix_match,
-                                   const std::vector<CueReplayGainFieldUpdate>& fields) {
-    touched();
-    if (fields.empty()) {
-        return 0U;
-    }
-    const auto matches = [&](const LocalTrackRow& row) {
-        return row.logical_reference &&
-               (prefix_match ? row.logical_reference->starts_with(reference)
-                             : *row.logical_reference == reference);
-    };
-    const auto update_row = [&fields](LocalTrackRow& row) {
-        for (const auto& field : fields) {
-            std::erase_if(row.metadata.fields, [&field](const metadata::MetadataField& existing) {
-                return existing.provenance == metadata::FieldProvenance::segment &&
-                       existing.canonical_name == field.canonical_name;
-            });
-            if (field.value) {
-                row.metadata.fields.push_back(metadata::MetadataField{
-                    .canonical_name = field.canonical_name,
-                    .native_name = field.display_name,
-                    .values = {*field.value},
-                    .qualifier = {},
-                    .provenance = metadata::FieldProvenance::segment,
-                });
-            }
-        }
-    };
-    std::size_t affected = 0U;
-    for (std::size_t index = 0U; index < rows_.size(); ++index) {
-        if (!matches(rows_[index])) {
-            continue;
-        }
-        update_row(rows_[index]);
-        ++affected;
-        emitRowChanged(static_cast<int>(index));
-    }
-    for (auto* row : retainedRows()) {
-        if (matches(*row)) {
-            update_row(*row);
-        }
-    }
-    return affected;
+void LocalTrackRow::refreshDisplayFields() {
+    title = metadata_value(metadata, {"title"});
+    artist = metadata_value(metadata, {"artist"});
+    album = metadata_value(metadata, {"album"});
+    album_artist = metadata_value(metadata, {"albumartist"});
+    date = metadata_value(metadata, {"date", "year"});
+    track_number = metadata_value(metadata, {"tracknumber", "track"});
 }
 
-std::size_t
-LocalListModel::applySidecarLoudness(const std::string& raw_path,
-                                     const SidecarRowIdentity& identity,
-                                     const std::vector<CueReplayGainFieldUpdate>& fields) {
-    touched();
-    if (fields.empty()) {
-        return 0U;
+void LocalTrackRow::restoreSnapshotFields() {
+    refreshDisplayFields();
+    if (!raw_path.empty()) {
+        auto identity = persistence::rating_identity(metadata, raw_path);
+        rating_hash = std::move(identity.track_hash);
+        album_rating_hash = std::move(identity.album_hash);
     }
-    const auto matches = [&](const LocalTrackRow& row) {
-        const auto start = row.segment ? std::optional{row.segment->start_sample} : std::nullopt;
-        const auto end = row.segment ? row.segment->end_sample : std::nullopt;
-        return row.raw_path == raw_path && row.selection.stream_index == identity.stream_index &&
-               row.selection.subsong_index == identity.subsong_index &&
-               start == identity.start_sample && end == identity.end_sample;
-    };
-    const auto update_row = [&fields](LocalTrackRow& row) {
-        for (const auto& field : fields) {
-            std::erase_if(row.metadata.fields, [&field](const metadata::MetadataField& existing) {
-                return existing.provenance == metadata::FieldProvenance::sidecar &&
-                       existing.canonical_name == field.canonical_name;
-            });
-            if (field.value) {
-                row.metadata.fields.push_back(metadata::MetadataField{
-                    .canonical_name = field.canonical_name,
-                    .native_name = field.display_name,
-                    .values = {*field.value},
-                    .qualifier = {},
-                    .provenance = metadata::FieldProvenance::sidecar,
-                });
-            }
-        }
-    };
-    std::size_t affected = 0U;
-    for (std::size_t index = 0U; index < rows_.size(); ++index) {
-        if (!matches(rows_[index])) {
-            continue;
-        }
-        update_row(rows_[index]);
-        ++affected;
-        emitRowChanged(static_cast<int>(index));
-    }
-    for (auto* row : retainedRows()) {
-        if (matches(*row)) {
-            update_row(*row);
+}
+
+metadata::StagedLogicalIdentity LocalTrackRow::logicalIdentity() const {
+    return {.stream_index = selection.stream_index,
+            .subsong_index = selection.subsong_index,
+            .start_sample = segment ? std::optional{segment->start_sample} : std::nullopt,
+            .end_sample = segment ? segment->end_sample : std::nullopt};
+}
+
+namespace {
+using GainFields = std::vector<operations::CueReplayGainAppliedField>;
+
+void update_gain_fields(LocalTrackRow& row, metadata::FieldProvenance layer,
+                        const GainFields& fields) {
+    for (const auto& field : fields) {
+        std::erase_if(row.metadata.fields, [&](const auto& existing) {
+            return existing.provenance == layer && existing.canonical_name == field.canonical_name;
+        });
+        if (field.value) {
+            row.metadata.fields.push_back({.canonical_name = field.canonical_name,
+                                           .native_name = field.display_name,
+                                           .values = {*field.value},
+                                           .qualifier = {},
+                                           .provenance = layer});
         }
     }
-    return affected;
+}
+} // namespace
+
+void LocalListModel::applyCueReplayGain(const operations::CueReplayGainCommitResult& result) {
+    const auto prefix = formats::cue_sheet_logical_prefix(result.raw_cue_path);
+    std::multimap<std::string, const GainFields*> tracks;
+    for (const auto& track : result.tracks) {
+        if (!track.fields.empty()) {
+            tracks.emplace(formats::cue_track_logical_reference(
+                               result.raw_cue_path, track.file_index, track.track_index),
+                           &track.fields);
+        }
+    }
+    if (tracks.empty() && result.album_fields.empty()) {
+        return;
+    }
+    updateRows([&](LocalTrackRow& row) {
+        if (!row.logical_reference || !row.logical_reference->starts_with(prefix)) {
+            return false;
+        }
+        // Album REMs live in the header and apply even to tracks outside the selection.
+        constexpr auto layer = metadata::FieldProvenance::segment;
+        update_gain_fields(row, layer, result.album_fields);
+        const auto [first, last] = tracks.equal_range(*row.logical_reference);
+        for (auto it = first; it != last; ++it) {
+            update_gain_fields(row, layer, *it->second);
+        }
+        return !result.album_fields.empty() || first != last;
+    });
+}
+
+void LocalListModel::applySidecarLoudness(const operations::LoudnessSidecarCommitResult& result) {
+    std::multimap<metadata::StagedLogicalIdentity, const GainFields*> entries;
+    for (const auto& entry : result.entries) {
+        if (!entry.fields.empty()) {
+            entries.emplace(entry.identity, &entry.fields);
+        }
+    }
+    if (entries.empty()) {
+        return;
+    }
+    updateRows([&](LocalTrackRow& row) {
+        if (row.raw_path != result.raw_audio_path) {
+            return false;
+        }
+        const auto [first, last] = entries.equal_range(row.logicalIdentity());
+        for (auto it = first; it != last; ++it) {
+            update_gain_fields(row, metadata::FieldProvenance::sidecar, *it->second);
+        }
+        return first != last;
+    });
 }
 
 core::Result<std::size_t>
@@ -877,79 +868,52 @@ LocalListModel::applyCommittedRelocation(const std::string& source_raw_path,
                                          const std::string& target_raw_path,
                                          const core::LocalSourceRevision& previous_revision,
                                          const core::LocalSourceRevision& published_revision) {
-    touched();
     if (source_raw_path.empty() || target_raw_path.empty() || source_raw_path == target_raw_path ||
         previous_revision.inode == 0U || published_revision.inode == 0U) {
-        return std::unexpected(core::Error{
-            .code = core::ErrorCode::invalid_argument,
-            .message = "Committed relocation requires distinct paths and valid revisions",
-            .context = {},
-        });
+        return core::fail(core::ErrorCode::invalid_argument,
+                          "Committed relocation requires distinct paths and valid revisions");
     }
-    const auto matches_source = [&source_raw_path](const LocalTrackRow& row) {
-        return row.raw_path == source_raw_path;
-    };
-    auto candidates = retainedRows();
     // A row the engine described again after the write already names the
     // published file: it is the same row, and follows.
-    const auto identifies = [&](const LocalTrackRow& row) {
-        return row.source_revision == previous_revision ||
-               row.source_revision == published_revision;
+    const auto matches = [source_raw_path](const LocalTrackRow& row) {
+        return row.raw_path == source_raw_path;
     };
-    if (std::ranges::any_of(candidates, [&](const auto* row) {
-            return matches_source(*row) && !identifies(*row);
+    const auto stale = [&](const LocalTrackRow& row) {
+        return matches(row) && row.source_revision != previous_revision &&
+               row.source_revision != published_revision;
+    };
+    discardStaleHistory(
+        stale, QT_TR_NOOP("List undo was cleared because a removed file's revision changed."));
+    if (std::ranges::none_of(rows_, matches) &&
+        std::ranges::none_of(history_, [&](const Edit& edit) {
+            return std::ranges::any_of(edit.detached, matches);
         })) {
-        clearHistory();
-        candidates.clear();
-        emit historyDiscarded(
-            tr("List undo was cleared because a removed file's revision changed."));
-    }
-    for (auto& row : rows_)
-        candidates.push_back(&row);
-    const auto affected = static_cast<std::size_t>(std::ranges::count_if(rows_, matches_source));
-    if (!std::ranges::any_of(candidates, [&](const auto* row) { return matches_source(*row); })) {
         return std::size_t{0U};
     }
-    if (std::ranges::any_of(rows_, [&target_raw_path](const LocalTrackRow& row) {
-            return row.raw_path == target_raw_path;
-        })) {
-        return std::unexpected(core::Error{
-            .code = core::ErrorCode::conflict,
-            .message = "Relocation target already exists in the local list",
-            .context = {{"target_path", target_raw_path}},
-        });
+    if (std::ranges::contains(rows_, target_raw_path, &LocalTrackRow::raw_path)) {
+        return core::fail(core::ErrorCode::conflict,
+                          "Relocation target already exists in the local list",
+                          {{"target_path", target_raw_path}});
     }
-    if (std::ranges::any_of(candidates, [&](const LocalTrackRow* row) {
-            return matches_source(*row) && !identifies(*row);
-        })) {
-        return std::unexpected(core::Error{
-            .code = core::ErrorCode::conflict,
-            .message = "Relocated rows no longer identify the published source",
-            .context = {{"source_path", source_raw_path}},
-        });
+    if (std::ranges::any_of(rows_, stale)) {
+        return core::fail(core::ErrorCode::conflict,
+                          "Relocated rows no longer identify the published source",
+                          {{"source_path", source_raw_path}});
     }
 
     if (current_source_.raw_path == source_raw_path) {
         current_source_.raw_path = target_raw_path;
     }
-    std::vector<int> changed_rows;
-    for (int index = 0; index < rowCount(); ++index) {
-        if (matches_source(rows_[static_cast<std::size_t>(index)]))
-            changed_rows.push_back(index);
-    }
-    for (auto* candidate : candidates) {
-        auto& row = *candidate;
-        if (!matches_source(row)) {
-            continue;
+    const auto changed = updateRows([&](LocalTrackRow& row) {
+        if (!matches(row)) {
+            return false;
         }
         row.raw_path = target_raw_path;
         row.source_revision = published_revision;
-    }
-    for (const auto index : changed_rows)
-        emitRowChanged(index);
-    trimHistory();
+        return true;
+    });
     refreshCurrentRow();
-    return affected;
+    return changed;
 }
 
 void LocalListModel::setCurrentPath(std::string raw_path, const int hint_row) {
@@ -998,27 +962,8 @@ int LocalListModel::rowOfPath(const std::string& raw_path, const int hint_row) c
     return static_cast<int>(std::distance(rows_.begin(), found));
 }
 
-int LocalListPlaybackView::row_count() const { return model_->rowCount(); }
-
-int LocalListPlaybackView::row_of_entry(const core::StableId& entry, const int hint_row) const {
-    return model_->rowOfEntry(entry, hint_row);
-}
-
-audio::TrackSource LocalListPlaybackView::source_at(const int row) const {
-    return model_->source(row);
-}
-
 int LocalListModel::rowOfEntry(const core::StableId& entry, const int hint_row) const {
-    if (entry.is_nil()) {
-        return -1;
-    }
-    if (hint_row >= 0 && hint_row < static_cast<int>(rows_.size()) &&
-        rows_[static_cast<std::size_t>(hint_row)].entry_id == entry) {
-        return hint_row;
-    }
-    const auto found = std::ranges::find_if(
-        rows_, [&entry](const LocalTrackRow& row) { return row.entry_id == entry; });
-    return found == rows_.end() ? -1 : static_cast<int>(std::distance(rows_.begin(), found));
+    return entry_rows_.find(entry, hint_row);
 }
 
 int LocalListModel::rowOfSource(const LocalTrackSource& source, const int hint_row) const {
@@ -1088,7 +1033,7 @@ QVariant LocalListModel::data(const QModelIndex& index, const int role) const {
     case ui::track_current_role:
         return index.row() == current_row_;
     case ui::track_album_artist_role:
-        return display_utf8(row.album_artist.empty() ? row.artist : row.album_artist);
+        return QString::fromStdString(row.album_artist.empty() ? row.artist : row.album_artist);
     case ui::track_rating_role:
         return QVariant::fromValue(row.rating);
     case ui::track_album_rating_role:
@@ -1114,18 +1059,18 @@ QVariant LocalListModel::data(const QModelIndex& index, const int role) const {
         case local_artwork_column:
             return {};
         case local_artist_column:
-            return display_utf8(row.artist);
+            return QString::fromStdString(row.artist);
         case local_track_number_column:
-            return display_utf8(row.track_number);
+            return QString::fromStdString(row.track_number);
         case local_title_column:
             return row.title.empty() ? escaped(file_name_of(row.raw_path))
-                                     : display_utf8(row.title);
+                                     : QString::fromStdString(row.title);
         case local_album_column:
-            return display_utf8(row.album);
+            return QString::fromStdString(row.album);
         case local_date_column:
-            return display_utf8(row.date);
+            return QString::fromStdString(row.date);
         case local_length_column:
-            return row.duration_ms ? format_duration(*row.duration_ms) : QString{};
+            return row.duration_ms ? ui::formatTrackMinutes(*row.duration_ms) : QString{};
         case local_rating_column:
             return ui::track_rating_stars(row.rating);
         default:
@@ -1225,10 +1170,10 @@ QString LocalListModel::discStart(const int row) const {
     if (!other) {
         return {};
     }
-    auto label = QStringLiteral("Disc ") + display_utf8(disc);
+    auto label = QStringLiteral("Disc ") + QString::fromStdString(disc);
     if (const auto subtitle = metadata_value(rows_[at].metadata, {"discsubtitle", "setsubtitle"});
         !subtitle.empty()) {
-        label += QStringLiteral(" · ") + display_utf8(subtitle);
+        label += QStringLiteral(" · ") + QString::fromStdString(subtitle);
     }
     return label;
 }
@@ -1244,20 +1189,31 @@ QString LocalListModel::groupKeyOf(const LocalTrackRow& track) {
     // Must mirror the shared delegate's grouping: album artist (with artist
     // fallback), album, and date, null-separated.
     const auto& artist = track.album_artist.empty() ? track.artist : track.album_artist;
-    return display_utf8(artist) + QChar::Null + display_utf8(track.album) + QChar::Null +
-           display_utf8(track.date);
+    return QString::fromStdString(artist) + QChar::Null + QString::fromStdString(track.album) +
+           QChar::Null + QString::fromStdString(track.date);
 }
 
 void LocalListModel::setArtwork(const QString& key, QImage image) {
-    // A null image clears the entry. Inserting it instead would leave
-    // hasArtwork() true, and the artwork reload after an invalidation
-    // (metadata commit, ReplayGain write, conversion) would skip its
-    // delivery — the album then shows the placeholder for the session.
     if (image.isNull()) {
-        artwork_.remove(key);
-    } else {
-        artwork_.insert(key, image); // Implicitly shared: a copy is a reference.
+        clearArtwork({key});
+        return;
     }
+    artwork_.insert(key, std::move(image));
+    emitArtworkChanged();
+}
+
+void LocalListModel::clearArtwork(const QSet<QString>& keys) {
+    // A cached null image would prevent the replacement cover from arriving.
+    const auto before = artwork_.size();
+    for (const auto& key : keys) {
+        artwork_.remove(key);
+    }
+    if (artwork_.size() != before) {
+        emitArtworkChanged();
+    }
+}
+
+void LocalListModel::emitArtworkChanged() {
     if (!rows_.empty()) {
         emit dataChanged(index(0, local_artwork_column),
                          index(static_cast<int>(rows_.size()) - 1, local_artwork_column),

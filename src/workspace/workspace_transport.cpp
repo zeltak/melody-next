@@ -171,9 +171,8 @@ void Workspace::followEngineState(const EnginePlayback::State& state) {
                 // Nor is it in the engine's queue any more, as this window
                 // knows it.
                 if (engine_queue_) {
-                    std::erase_if(*engine_queue_, [&state](const auto& held) {
-                        return QString::fromStdString(held.entry.to_string()) == state.consumed;
-                    });
+                    std::erase_if(*engine_queue_,
+                                  [&dropped](const auto& held) { return held.entry == *dropped; });
                 }
                 schedulePersist();
                 break;
@@ -195,21 +194,16 @@ void Workspace::followEngineState(const EnginePlayback::State& state) {
             });
             if (match != pending.end()) {
                 playback_.requests.started(*match);
-                engine_requests_.reset();
-                view_->refreshUpNext();
+                requestsChanged();
             } else if (playback_.requests.active()) {
                 playback_.requests.finished();
-                view_->refreshUpNext();
+                requestsChanged();
             }
         }
-        if (auto* tab = tabForDocument(playback_.anchors.document); tab != nullptr) {
-            const auto& rows = tab->model->rows();
-            const auto match = std::find_if(rows.begin(), rows.end(), [&state](const auto& row) {
-                return QString::fromStdString(row.entry_id.to_string()) == state.entry;
-            });
-            if (match != rows.end()) {
-                const auto row = static_cast<int>(std::distance(rows.begin(), match));
-                playback_.anchors.current = match->entry_id;
+        if (auto* tab = tabForDocument(playback_.anchors.document); started && tab != nullptr) {
+            const auto row = tab->model->rowOfEntry(*started, playback_.row);
+            if (row >= 0) {
+                playback_.anchors.current = *started;
                 playback_.row = row;
                 tab->model->setCurrentSource(tab->model->source(row), row);
             }
@@ -240,69 +234,6 @@ void Workspace::followEngineState(const EnginePlayback::State& state) {
         engine_requests_revision_ = state.requests_revision;
         adoptEngineRequests();
     }
-}
-
-void Workspace::adoptEngineRequests() {
-    auto* playing = linkOf(transport_);
-    if (transport_ == nullptr || playing == nullptr) {
-        return;
-    }
-    const QPointer self{this};
-    const QPointer asked{transport_};
-    transport_->request(QStringLiteral("playback.requests"), protocol::Json{{"details", true}},
-                        [self, asked, key = playing->key](core::Result<protocol::Json> answer) {
-                            // An older engine answers identities only, and is
-                            // left as it was: this window states its Up Next to it.
-                            if (!self || !answer || asked != self->transport_) {
-                                return;
-                            }
-                            const auto entries = answer->value("entries", protocol::Json::array());
-                            if (!entries.empty() && !entries.front().is_object()) {
-                                return;
-                            }
-                            // Rows this window has already keep what it knows of them.
-                            std::vector<LocalTrackRow> rows;
-                            QString stated;
-                            for (const auto& entry : entries) {
-                                auto row = EnginePlayback::rowOfEntry(entry);
-                                if (!row) {
-                                    continue;
-                                }
-                                const auto& pending = self->playback_.requests.pending();
-                                const auto known =
-                                    std::ranges::find_if(pending, [&row](const auto& held) {
-                                        return held.source.entry_id == row->entry_id;
-                                    });
-                                if (known != pending.end()) {
-                                    row = known->source;
-                                }
-                                stated += QString::fromStdString(row->entry_id.to_string());
-                                rows.push_back(std::move(*row));
-                            }
-                            QString shown;
-                            for (const auto& held : self->playback_.requests.pending()) {
-                                shown += QString::fromStdString(held.source.entry_id.to_string());
-                            }
-                            const bool first = !self->engine_requests_known_;
-                            self->engine_requests_known_ = true;
-                            self->engine_requests_ = stated;
-                            // Heard for the first time and holding none, while this window
-                            // has some -- asked for before the engine answered: they are its
-                            // now. Later, an empty Up Next is another client's clearing.
-                            if (first && stated.isEmpty() && !shown.isEmpty()) {
-                                self->engine_requests_.reset();
-                                self->syncEngineRequests();
-                                return;
-                            }
-                            if (shown == stated) {
-                                return;
-                            }
-                            self->playback_.requests.replace(std::move(rows));
-                            if (!stated.isEmpty()) {
-                                self->up_next_engine_ = key;
-                            }
-                            self->view_->refreshUpNext();
-                        });
 }
 
 Workspace::NowPlaying Workspace::nowPlaying(const EnginePlayback::State& state) {

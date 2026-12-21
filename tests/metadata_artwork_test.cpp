@@ -285,6 +285,25 @@ void plansNativeFlacReplaceAndRemove(const std::filesystem::path& fixture_direct
         return;
     }
 
+    const auto picked = trackknife::metadata::read_picked_artwork_bytes(
+        replacement.native(), replacement_evidence->byte_size);
+    const auto reviewed = trackknife::metadata::read_artwork_image_bytes(*replacement_evidence);
+    CHECK(picked && reviewed && *picked == *reviewed);
+    const auto too_large = trackknife::metadata::read_picked_artwork_bytes(
+        replacement.native(), replacement_evidence->byte_size - 1U);
+    CHECK(!too_large && too_large.error().code == trackknife::core::ErrorCode::limit_exceeded);
+    auto wrong = *replacement_evidence;
+    wrong.content_fingerprint = {};
+    auto mismatch = trackknife::metadata::read_artwork_image_bytes(wrong);
+    CHECK(!mismatch && mismatch.error().code == trackknife::core::ErrorCode::conflict);
+    wrong = inventory->items.front().image_file();
+    ++wrong.byte_size;
+    mismatch = trackknife::metadata::read_artwork_image_bytes(wrong);
+    CHECK(!mismatch && mismatch.error().code == trackknife::core::ErrorCode::conflict);
+    wrong.embedded_source_ordinal = inventory->items.size();
+    mismatch = trackknife::metadata::read_artwork_image_bytes(wrong);
+    CHECK(!mismatch && mismatch.error().code == trackknife::core::ErrorCode::conflict);
+
     const ArtworkWritePlanIntent first{
         .occurrence_index = 2U,
         .raw_media_path = media.native(),
@@ -295,7 +314,7 @@ void plansNativeFlacReplaceAndRemove(const std::filesystem::path& fixture_direct
         .replacement_raw_path = replacement.native(),
         .added_role = trackknife::metadata::ArtworkRole::front,
         .added_description = {},
-        .replacement_embedded_source = std::nullopt,
+        .replacement_donor = std::nullopt,
     };
     auto duplicate = first;
     duplicate.occurrence_index = 7U;
@@ -347,7 +366,7 @@ void plansNativeFlacReplaceAndRemove(const std::filesystem::path& fixture_direct
         .replacement_raw_path = inventory->items.front().raw_source_path,
         .added_role = inventory->items.front().role,
         .added_description = inventory->items.front().description,
-        .replacement_embedded_source = inventory->items.front(),
+        .replacement_donor = inventory->items.front().image_file(),
     };
     const auto copy = trackknife::metadata::revalidate_artwork_write_plan({copy_intent});
     CHECK(copy && copy->ready());
@@ -364,6 +383,55 @@ void plansNativeFlacReplaceAndRemove(const std::filesystem::path& fixture_direct
                                         })};
     const auto donor_bytes = trackknife::formats::load_embedded_artwork(media.native());
     CHECK(copied_bytes && donor_bytes && *copied_bytes == *donor_bytes);
+
+    // Two targets may refer to different reviews of the same donor ordinal.
+    auto second = copy_intent;
+    second.raw_media_path =
+        materialize(fixture_directory, "tagged-tone-flac.b64", directory.path() / "second.flac")
+            .native();
+    second.occurrence_index = 13U;
+    const auto revision = trackknife::core::observe_local_source_revision(second.raw_media_path);
+    CHECK(revision.has_value());
+    if (!revision) {
+        return;
+    }
+    second.expected_media_revision = *revision;
+    ++second.replacement_donor->source_revision.size;
+    const auto stale_copy =
+        trackknife::metadata::revalidate_artwork_write_plan({copy_intent, second});
+    CHECK(stale_copy && !stale_copy->ready() && stale_copy->sources.size() == 2U &&
+          stale_copy->sources.front().ready() &&
+          has_plan_issue(stale_copy->sources.back(),
+                         ArtworkWritePlanIssueKind::replacement_unavailable));
+    second.replacement_donor = copy_intent.replacement_donor;
+    auto both = trackknife::metadata::revalidate_artwork_write_plan({second, copy_intent});
+    CHECK(both && both->ready());
+    if (both && both->ready()) {
+        auto tags = trackknife::metadata::merge_artwork_write_plan({}, *both);
+        CHECK(tags.has_value());
+        if (tags) {
+            std::ranges::reverse(tags->sources);
+            tags->sources.front().occurrence_indexes = {8U, 13U};
+            tags->sources.back().occurrence_indexes = {9U};
+            auto combined = trackknife::metadata::merge_artwork_write_plan(std::move(*tags), *both);
+            CHECK(combined && combined->sources.size() == 2U);
+            CHECK(combined && combined->sources.front().raw_path == second.raw_media_path &&
+                  combined->sources.front().occurrence_indexes ==
+                      (std::vector<std::size_t>{8U, 13U}) &&
+                  combined->sources.back().occurrence_indexes ==
+                      (std::vector<std::size_t>{9U, 12U}));
+        }
+    }
+
+    auto folder_copy = first;
+    folder_copy.replacement_donor = *replacement_evidence;
+    const auto fresh_folder = trackknife::metadata::revalidate_artwork_write_plan({folder_copy});
+    CHECK(fresh_folder && fresh_folder->ready());
+    ++folder_copy.replacement_donor->source_revision.size;
+    const auto stale_folder = trackknife::metadata::revalidate_artwork_write_plan({folder_copy});
+    CHECK(stale_folder && !stale_folder->ready() &&
+          has_plan_issue(stale_folder->sources.front(),
+                         ArtworkWritePlanIssueKind::replacement_unavailable));
 
     auto remove_intent = first;
     remove_intent.kind = ArtworkWritePlanIntentKind::remove;

@@ -3,13 +3,8 @@
 #pragma once
 
 #include "bench/catalogue_source.hpp"
-#include "bench/desktop_media_session.hpp"
-#include "bench/desktop_notifier.hpp"
 #include "bench/engine_key.hpp"
-#include "bench/engine_launcher.hpp"
-#include "bench/engine_list_sync.hpp"
 #include "bench/engine_playback.hpp"
-#include "bench/lastfm_service.hpp"
 #include "bench/local_list_model.hpp"
 #include "bench/local_playback_service.hpp"
 #include "bench/output_profile_store.hpp"
@@ -17,24 +12,16 @@
 #include "trackknife/audio/local_playback.hpp"
 #include "trackknife/core/cancellation.hpp"
 #include "trackknife/core/local_sources.hpp"
-#include "trackknife/discovery/mdns.hpp"
-#include "trackknife/engine/remote_file_work.hpp"
 #include "trackknife/metadata/lyrics.hpp"
 #include "trackknife/persistence/list_edits.hpp"
 #include "trackknife/persistence/list_types.hpp"
 #include "trackknife/persistence/saved_presets.hpp"
-#include "uicommon/list_persistence_service.hpp"
 #include "uicommon/track_view_layout.hpp"
-#include "workspace/convert_job.hpp"
 #include "workspace/cover_loader.hpp"
-#include "workspace/plugins.hpp"
-#include "workspace/replaygain_job.hpp"
-#include "workspace/tagger_session.hpp"
+#include "workspace/file_work_types.hpp"
 #include "workspace/workspace_types.hpp"
 
-#include <QElapsedTimer>
 #include <QFuture>
-#include <QFutureWatcher>
 #include <QHash>
 #include <QImage>
 #include <QObject>
@@ -51,7 +38,6 @@
 #include <functional>
 #include <map>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <set>
 #include <span>
@@ -64,7 +50,29 @@
 // view shows a list and which panel shows a library, never what they are.
 class QTableView;
 
+namespace trackknife::discovery {
+class Browser;
+struct Found;
+} // namespace trackknife::discovery
+
+namespace trackknife::operations {
+struct MetadataCommitResult;
+struct FilePublicationCommitResult;
+struct CueReplayGainCommitResult;
+struct LoudnessSidecarCommitResult;
+} // namespace trackknife::operations
+
 namespace trackknife::bench {
+
+struct PluginPanelLibrary;
+struct PluginLibrary;
+struct PluginEngine;
+class PluginTriggers;
+class PresetService;
+class SentLedger;
+struct TaggerOpening;
+struct ConvertDialogItem;
+struct ConvertPresetStore;
 
 class LocalLibraryPanel;
 class LibraryBrowser;
@@ -72,6 +80,9 @@ enum class LocalLibraryAction;
 class TabStore;
 class WorkspaceView;
 class DesktopPresence;
+class DesktopNotifier;
+class EngineListSync;
+struct LocalEngineSharing;
 class OutputChoices;
 class FileOpening;
 
@@ -79,25 +90,15 @@ class FileOpening;
 // taken for what the file says until it is read again.
 [[nodiscard]] std::vector<LocalTrackRow> rowsOfItems(std::span<const persistence::ListItem> items);
 
-// Widget properties, persisted UI state and JSON all carry a document identity
-// as text. The playback anchor holds the identity itself,
-// so these two are the only places the two spellings meet.
+// An unset playback anchor has no document name.
 [[nodiscard]] inline QString document_text(const core::StableId& id) {
     return id.is_nil() ? QString{} : QString::fromStdString(id.to_string());
-}
-
-[[nodiscard]] inline core::StableId document_identity(const QString& text) {
-    auto parsed = core::StableId::parse(text.toStdString());
-    return parsed ? *parsed : core::StableId{};
 }
 
 // The workspace a window shows -- the engines it reaches, the lists
 // open from them, what plays and waits to, and the work under way -- without
 // any of the window, so each behaviour is written once, apart from how it is
 // drawn.
-//
-// For now it holds the state the widgets window kept; that window's logic
-// moves here next, a part at a time, and the window becomes what draws it.
 class Workspace final : public QObject {
     Q_OBJECT
 
@@ -119,8 +120,8 @@ class Workspace final : public QObject {
     DesktopNotifier* notifier_{nullptr};
     // What the desktop and Last.fm are told of what plays.
     DesktopPresence* desktop_{nullptr};
-    ui::ListPersistenceService* persistence_{nullptr};
-    std::filesystem::path database_path_;
+    PluginTriggers* triggers_;
+    PresetService* preset_service_{nullptr};
     // This computer's first.
     std::vector<std::unique_ptr<EngineLink>> engines_;
     // This window's lists, on the engines that own their files.
@@ -136,12 +137,9 @@ class Workspace final : public QObject {
     // so without following it the highlighted row would stay on whatever was
     // double-clicked while something else played.
     QString engine_entry_;
-    // The request order last stated to the engine, so an unchanged panel does
-    // not re-send it on every refresh; none when it is not known what the
-    // engine holds -- after a handover, a reconnect or a start -- so even an
-    // empty Up Next is stated then. An empty order is a statement too: the
-    // engine keeps the asks it saved until it is told otherwise.
-    std::optional<QString> engine_requests_;
+    // No answer yet after a reconnection or handover is different from
+    // hearing that the engine's queue is empty.
+    std::optional<std::vector<core::StableId>> engine_requests_;
     // The ReplayGain mode the playing engine last reported, so a change made
     // on it elsewhere is told from its default and from this window's own.
     std::optional<audio::ReplayGainMode> engine_replay_gain_;
@@ -159,9 +157,6 @@ class Workspace final : public QObject {
     // The engine's Up Next revision last taken; none, not yet --
     // the next state is taken whatever it says.
     std::optional<quint64> engine_requests_revision_;
-    // Whether the playing engine's Up Next has been heard since it became
-    // the one playing: until then this window states nothing to it.
-    bool engine_requests_known_{false};
     // The last ask for the engine's queue, per purpose: only its answer is
     // taken, an earlier one being out of date by the time it comes.
     quint64 engine_queue_asked_{0};
@@ -176,7 +171,6 @@ class Workspace final : public QObject {
     // Tabs being described, and those taken up again meanwhile.
     QSet<QString> describing_;
     std::set<std::string> rows_to_read_;
-    bool row_reads_scheduled_{false};
     QSet<QString> describe_again_;
     // Rows whose files changed, described again once the list's
     // describing in flight is done.
@@ -201,9 +195,6 @@ class Workspace final : public QObject {
     double local_rg_preamp_with_{0.0};
     double local_rg_preamp_without_{0.0};
     std::optional<ListTab> detached_playback_;
-    LocalListModel* up_next_local_model_{nullptr};
-    std::vector<std::uint64_t> up_next_display_ids_;
-    std::uint64_t up_next_local_revision_{0};
     // The playback service. The mode actions, transport
     // buttons and up-next view above are its views.
     LocalPlaybackService playback_;
@@ -223,17 +214,6 @@ class Workspace final : public QObject {
     // The engines, by key; the parts of one, null when absent.
     [[nodiscard]] EngineLink* link(const EngineKey& key) const;
 
-    // What a tag editor is given for files `work` holds: where it
-    // applies tags, moves files and keeps its choices, and how this
-    // workspace follows what it changed.
-    struct TaggerOpening {
-        TaggerServices services;
-        ArtworkWritePlanApplierFactory artwork_applier;
-        ArtworkApplyObserver artwork_observer;
-        // The engine whose files they are, whose destinations it moves to.
-        EngineKey engine;
-    };
-    [[nodiscard]] static std::span<const std::string_view> taggerFields();
     [[nodiscard]] TaggerOpening taggerServices(std::shared_ptr<engine::RemoteFileWork> work);
     // The engine that does the file work for `engine`'s files, if one does.
     [[nodiscard]] std::shared_ptr<engine::RemoteFileWork> fileWorkOf(const EngineKey& engine) const;
@@ -247,42 +227,6 @@ class Workspace final : public QObject {
     [[nodiscard]] ReplayGainItemReader replayGainItems(LocalListModel* model,
                                                        std::vector<QPersistentModelIndex> rows);
     [[nodiscard]] MetadataApplyObserver metadataApplyObserver();
-    [[nodiscard]] MetadataWritePlanApplierFactory
-    engineMetadataPlanApplierFactory(std::shared_ptr<engine::RemoteFileWork> work,
-                                     bool keep_undo = false);
-    [[nodiscard]] ArtworkWritePlanApplierFactory
-    engineArtworkPlanApplierFactory(std::shared_ptr<engine::RemoteFileWork> work,
-                                    bool keep_undo = false);
-    // Stage 5: moves and renames the engine makes.
-    [[nodiscard]] FilePublicationPlanApplierFactory
-    enginePublicationPlanApplierFactory(std::shared_ptr<engine::RemoteFileWork> work,
-                                        bool keep_undo = false);
-    // A file of this computer's sent to the library elsewhere: moved into
-    // the outbox by the tagger, sent from there, and kept while that tagger
-    // is open -- taken back there on its undo, let go of here when it
-    // closes. By the journal id of the move into the outbox.
-    struct SentToLibrary {
-        std::shared_ptr<engine::RemoteFileWork> library;
-        std::string target;
-        core::LocalSourceRevision revision;
-        std::string outbox_path;
-    };
-    class SentLedger final {
-      public:
-        void put(const core::StableId& journal, SentToLibrary sent);
-        [[nodiscard]] std::optional<SentToLibrary> take(const core::StableId& journal);
-        // The outbox copies of these, let go of; one still on its way is let
-        // go of when it arrives (letGoLate).
-        [[nodiscard]] std::vector<std::string>
-        letGo(const std::vector<operations::UndoRequest>& requests);
-        [[nodiscard]] std::vector<std::string> letGoLate();
-
-      private:
-        std::mutex mutex_;
-        std::map<core::StableId, SentToLibrary> sent_;
-        std::set<core::StableId> released_;
-        std::vector<std::string> late_;
-    };
     // Where in this computer's outbox a library folder's files wait to be
     // sent: a folder for each, made by its engine when the library's
     // folders are known (makeOutboxFolders); nothing until it is.
@@ -305,7 +249,8 @@ class Workspace final : public QObject {
     engineFolderLister(const std::shared_ptr<engine::RemoteFileWork>& work);
     // What a file tool changed, followed by the lists, the library and the
     // queue.
-    void applyCommittedMetadata(const operations::MetadataCommitResult& result);
+    bool
+    applyCommittedMetadata(const std::vector<const operations::MetadataCommitResult*>& commits);
     // A write's result names the file, not its tags. The list rows
     // at the paths written read them from their engine, in batches, a moment
     // after -- however many files one Apply wrote.
@@ -313,12 +258,10 @@ class Workspace final : public QObject {
     void flushRowReads();
     void applyCommittedCueReplayGain(const operations::CueReplayGainCommitResult& result);
     void applyCommittedLoudnessSidecar(const operations::LoudnessSidecarCommitResult& result);
-    void applyCommittedRelocation(const operations::FilePublicationCommitResult& result);
-    void applyCommittedPublicationMetadata(const operations::FilePublicationCommitResult& result,
-                                           const metadata::MetadataDocument& document);
-    // An engine elsewhere moved a file: its own tabs follow.
-    void applyEngineRelocation(const EngineKey& engine,
-                               const operations::FilePublicationCommitResult& result);
+    // A move made elsewhere follows only the tabs of that engine.
+    void applyCommittedRelocation(const operations::FilePublicationCommitResult& result,
+                                  const EngineKey& only = {});
+    bool applyTagsToLists(const LocalListModel::MetadataByPath& updates, bool published);
     // This computer's library, looked up again.
     void refreshLocalLibrary();
     // What the converter is given for rows of a list: a
@@ -330,7 +273,7 @@ class Workspace final : public QObject {
     };
     [[nodiscard]] ConvertOpening convertItems(LocalListModel& model, const EngineKey& engine,
                                               std::vector<int> rows);
-    [[nodiscard]] ConvertProfilesLoader convertProfiles();
+    [[nodiscard]] OutputProfileStore::Loader convertProfiles();
     [[nodiscard]] ConvertPresetStore convertPresets();
     [[nodiscard]] EnginePlayback* playbackOf(const EngineKey& key) const;
     [[nodiscard]] CatalogueSource* catalogueOf(const EngineKey& key) const;
@@ -361,6 +304,7 @@ class Workspace final : public QObject {
 
     // The lists. One is added with its rows as its document holds them, and
     // the window is asked to show it; its tags and covers are looked for.
+    ListTab* addScratchList(std::string name, const EngineKey& engine, bool select);
     ListTab* addList(persistence::ListDocument document, bool select);
     // A list with its rows already made from its items -- made off the
     // window's thread, as restoring does.
@@ -389,31 +333,8 @@ class Workspace final : public QObject {
     // playlist's result -- when the list `playback_context` plays, the same
     // occurrence of it; otherwise the first.
     void markPlaying(LocalListModel& model, const QString& playback_context);
-    // What is dragged, as a drop needs it: rows of a list (or of a dynamic
-    // playlist's result, which are only ever copied), or files -- paths
-    // given, or resolved from a library's entries -- of `engine`.
-    struct Dragged {
-        ListTab* from_tab{nullptr};
-        LocalListModel* from_model{nullptr};
-        bool dynamic{false};
-        std::vector<int> rows;
-        std::vector<std::string> paths;
-        // Files still to be found: a library's selection.
-        std::function<void(std::function<void(std::vector<std::string>)>)> resolve;
-        // That selection's entries, for Up Next, which takes tracks.
-        QPointer<LibraryBrowser> library;
-        std::vector<persistence::LibraryEntry> entries;
-        EngineKey engine{EngineKey::local()};
-        [[nodiscard]] bool isRows() const { return from_model != nullptr && !rows.empty(); }
-        [[nodiscard]] bool isFiles() const { return !paths.empty() || static_cast<bool>(resolve); }
-    };
-    // Dropped on a list before `insertion_row` (-1: the end): its own rows
-    // reordered, another's moved there (copied when `copy`, or from a
-    // dynamic result), files added. False when it cannot take them.
-    bool dropOnList(Dragged dragged, ListTab& target, int insertion_row, bool copy);
-    // Dropped on Up Next before `position` (-1: the end): tracks, not
-    // folders or files from elsewhere.
-    bool dropOnUpNext(Dragged dragged, int position);
+    void enqueueLibraryRequests(LibraryBrowser& browser,
+                                std::vector<persistence::LibraryEntry> entries, int position);
     // Files of `files_engine` added to the list `id` before `row` (-1: the
     // end), as that list's engine sees them.
     void addDroppedPaths(const QString& id, const EngineKey& files_engine,
@@ -437,8 +358,6 @@ class Workspace final : public QObject {
     // queue entry needs that the engine cannot read, so the list plays by
     // reference.
     [[nodiscard]] static std::vector<persistence::EngineListItem> engineItemsOf(const ListTab& tab);
-    // The sync's way of reading them, by list.
-    [[nodiscard]] EngineListSync::ItemsOf engineItems();
     [[nodiscard]] static persistence::ListDocument headerOf(const ListTab& tab);
     [[nodiscard]] static ListTab::Saved savedStateOf(const ListTab& tab);
     // Every list for a save: with items where they changed since the last.
@@ -645,6 +564,7 @@ class Workspace final : public QObject {
     void followPlayback(EnginePlayback* playback, bool stop_other = true);
     // Another client started the engine not followed: followed now.
     void followIfStartedElsewhere(EnginePlayback* playback);
+    void resetPlaybackTracking();
     void rememberEngineState(EnginePlayback* playback);
     // Adopts whatever the engine is already playing -- after a restart of
     // the window, the music is still going.
@@ -654,7 +574,8 @@ class Workspace final : public QObject {
     // The engine's queue and the playing list kept in step, both ways; and
     // Up Next stated to it.
     void syncEngineQueue();
-    void syncEngineRequests();
+    void syncEngineRequests(bool files_moved = false);
+    void requestsChanged();
     void adoptEngineQueue();
     // Up Next as the playing engine holds it, taken as this
     // window's -- what another client added, reordered or cleared shows.
@@ -678,21 +599,15 @@ class Workspace final : public QObject {
     // files at a time, each an occurrence of its own.
     void enqueueLocalRequests(std::vector<LocalTrackRow> rows, int position = -1,
                               const EngineKey& engine = EngineKey::local());
-    // 0 clears, 1 removes `row`, otherwise moves it to `destination`.
-    void editUpNext(int operation, int row = -1, int destination = -1);
-    // The rows `selected` removed (1), moved up (2), moved down (3), or to
-    // an insertion `destination`.
-    void editUpNextRows(std::vector<bool> selected, int operation, int destination = -1);
+    void clearUpNext();
+    void editUpNext(std::uint64_t displayed, audio::RequestEdit action,
+                    const std::vector<bool>& selected, int destination = -1);
     // An ask played now, before the others; all of them dropped and the
     // list gone back to.
     void playUpNextRow(int row);
     // Up Next's last edit taken back.
     void undoUpNext();
     void returnToList();
-    // Its rows, covers and the engine's requests brought up to date; true
-    // when the rows were replaced.
-    bool syncUpNextModel();
-
     // What things are called, as every window says it (workspace_texts.cpp).
     [[nodiscard]] QString emptyListTitle(const EngineKey& engine) const;
     [[nodiscard]] QString emptyListHint(const EngineKey& engine) const;
@@ -785,6 +700,8 @@ class Workspace final : public QObject {
     using LyricsAnswer = core::Result<std::optional<metadata::Lyrics>>;
     [[nodiscard]] std::optional<QFuture<LyricsAnswer>>
     lyricsOfPlaying(const EnginePlayback::State& state);
+    [[nodiscard]] PluginEngine pluginEngine(const EngineLink& source) const;
+    [[nodiscard]] PluginLibrary pluginLibrary(const EngineKey& engine) const;
     // What a panel is told of the library, read on a worker: the playing
     // file's tags, from the engine that plays it -- none where it does not
     // have the file -- and, asked for, the tracks of its artist's albums

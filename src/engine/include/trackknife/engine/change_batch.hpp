@@ -2,7 +2,7 @@
 
 #pragma once
 
-#include "trackknife/engine/catalogue.hpp"
+#include "trackknife/engine/catalogue_types.hpp"
 #include "trackknife/engine/job_registry.hpp"
 
 #include <chrono>
@@ -31,7 +31,7 @@ class CatalogueChangeBatch final {
     CatalogueChangeBatch& operator=(const CatalogueChangeBatch&) = delete;
 
     // Added to the batch: its paths and albums once each.
-    void add(const LocalCatalogue::Change& change);
+    void add(const CatalogueChange& change);
 
   private:
     void run(const std::stop_token& stop);

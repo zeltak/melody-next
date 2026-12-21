@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 #include "bench/bench_main_window.hpp"
+#include "bench/bench_main_window_helpers.hpp"
 #include "bench/catalogue_source.hpp"
 #include "bench/dynamic_playlist_dialog.hpp"
 #include "bench/dynamic_playlist_service.hpp"
@@ -10,6 +11,7 @@
 #include "trackknife/core/local_sources.hpp"
 #include "trackknife/core/sha256.hpp"
 #include "trackknife/engine/dynamic_rules.hpp"
+#include "trackknife/engine/local_catalogue.hpp"
 #include "trackknife/engine/workspace.hpp"
 #include "trackknife/formats/artwork.hpp"
 #include "trackknife/metadata/local_reader.hpp"
@@ -20,6 +22,7 @@
 #include "uicommon/local_artwork.hpp"
 #include "uicommon/local_files_mime_data.hpp"
 #include "uicommon/queue_table_view.hpp"
+#include "workspace/preset_service.hpp"
 
 #include <QAction>
 #include <QBuffer>
@@ -1116,7 +1119,7 @@ void LocalLibraryTest::scansOnlyOnRefresh() {
     testing::TestEngine catalogues_engine;
     QVERIFY2(catalogues_engine.start(std::filesystem::path{database}.parent_path()),
              catalogues_engine.log().constData());
-    CatalogueSource catalogues{database};
+    CatalogueSource catalogues;
     LocalLibraryPanel panel{catalogues};
     auto* button = panel.findChild<QToolButton*>(QStringLiteral("local-library-scan"));
     QVERIFY(button);
@@ -1163,7 +1166,7 @@ void LocalLibraryTest::locateLoadsAdditionalTreePages() {
     testing::TestEngine catalogues_engine;
     QVERIFY2(catalogues_engine.start(std::filesystem::path{database}.parent_path()),
              catalogues_engine.log().constData());
-    CatalogueSource catalogues{database};
+    CatalogueSource catalogues;
     LocalLibraryPanel panel{catalogues};
     panel.show();
     auto* tree = panel.findChild<QTreeView*>();
@@ -1292,7 +1295,7 @@ void LocalLibraryTest::dynamicRulesFollowIndexedTagsAndKeepRawPaths() {
                 completion(std::unexpected(picked.error()));
                 return;
             }
-            auto rows = dynamicRows(catalogue, picked->paths, cancellation);
+            auto rows = cached_library_rows(catalogue, picked->paths, cancellation);
             if (!rows) {
                 completion(std::unexpected(rows.error()));
                 return;
@@ -1305,7 +1308,7 @@ void LocalLibraryTest::dynamicRulesFollowIndexedTagsAndKeepRawPaths() {
     testing::TestEngine catalogues_engine;
     QVERIFY2(catalogues_engine.start(std::filesystem::path{database}.parent_path()),
              catalogues_engine.log().constData());
-    CatalogueSource catalogues{database};
+    CatalogueSource catalogues;
     LocalLibraryPanel panel(catalogues);
     connect(&panel, &LocalLibraryPanel::libraryContentChanged, &dialog,
             &DynamicPlaylistDialog::libraryChanged);
@@ -1345,7 +1348,7 @@ void LocalLibraryTest::dynamicRulesFollowIndexedTagsAndKeepRawPaths() {
     auto cancelled = core::CancellationSource{};
     cancelled.request_cancellation();
     const engine::LocalCatalogue catalogue{database};
-    QVERIFY(!dynamicRows(catalogue, {alpha}, cancelled.token()));
+    QVERIFY(!cached_library_rows(catalogue, {alpha}, cancelled.token()));
 }
 
 void LocalLibraryTest::databaseSearchOpensCachedRowsWithoutFiles() {
@@ -1377,8 +1380,9 @@ void LocalLibraryTest::databaseSearchOpensCachedRowsWithoutFiles() {
     testing::TestEngine search_catalogues_engine;
     QVERIFY2(search_catalogues_engine.start(std::filesystem::path{database}.parent_path()),
              search_catalogues_engine.log().constData());
-    CatalogueSource search_catalogues{database};
-    SearchDialog dialog{search_catalogues, EngineKey::local(), {}};
+    CatalogueSource search_catalogues;
+    PresetService presets{base / "presets.sqlite"};
+    SearchDialog dialog{search_catalogues, presets, EngineKey::local(), {}};
     dialog.show();
     auto* input = dialog.findChild<QLineEdit*>(QStringLiteral("bench-search-input"));
     auto* mode = dialog.findChild<QCheckBox*>(QStringLiteral("bench-search-query-mode"));
@@ -1438,7 +1442,7 @@ void LocalLibraryTest::queryModeFiltersAndCommitsResults() {
     testing::TestEngine catalogues_engine;
     QVERIFY2(catalogues_engine.start(std::filesystem::path{database}.parent_path()),
              catalogues_engine.log().constData());
-    CatalogueSource catalogues{database};
+    CatalogueSource catalogues;
     LocalLibraryPanel panel{catalogues};
     panel.show();
     auto* search = panel.findChild<QLineEdit*>(QStringLiteral("local-library-search"));
@@ -1476,11 +1480,23 @@ void LocalLibraryTest::queryModeFiltersAndCommitsResults() {
     QCOMPARE(rows.size(), 2U);
     QVERIFY(rows.front().probed && rows.front().technicals.has_value());
 
+    QSignalSpy failed{&panel.browser(), &LibraryBrowser::searchFailed};
+    search->setText(QStringLiteral("genre IS classical"));
+    panel.commitSearch();
+    QTRY_COMPARE(failed.size(), 1);
+    QCOMPARE(failed.takeFirst().front().toString(), search->text());
+    QVERIFY(committed.isEmpty());
+
     // Off again: the plain word search is untouched and the sticky
     // setting resets for later tests.
     toggle->setChecked(false);
     search->setText(QStringLiteral("Alpha"));
     QTRY_VERIFY(model->rowCount() == 2);
+    search->setText(QStringLiteral("missing title"));
+    panel.commitSearch();
+    QTRY_COMPARE(failed.size(), 1);
+    QCOMPARE(failed.takeFirst().front().toString(), search->text());
+    QVERIFY(committed.isEmpty());
     panel.stop();
 }
 
@@ -1502,7 +1518,7 @@ void LocalLibraryTest::dragResolvesUnloadedPagesAndRawPaths() {
     testing::TestEngine catalogues_engine;
     QVERIFY2(catalogues_engine.start(std::filesystem::path{base / "lists.sqlite"}.parent_path()),
              catalogues_engine.log().constData());
-    CatalogueSource catalogues{base / "lists.sqlite"};
+    CatalogueSource catalogues;
     LocalLibraryPanel panel{catalogues};
     panel.resize(420, 400);
     panel.show();
@@ -1634,7 +1650,7 @@ void LocalLibraryTest::albumCoversLoadAndRefresh() {
     testing::TestEngine catalogues_engine;
     QVERIFY2(catalogues_engine.start(std::filesystem::path{base / "lists.sqlite"}.parent_path()),
              catalogues_engine.log().constData());
-    CatalogueSource catalogues{base / "lists.sqlite"};
+    CatalogueSource catalogues;
     LocalLibraryPanel panel{catalogues};
     panel.resize(420, 400);
     auto* tree = panel.findChild<QTreeView*>();

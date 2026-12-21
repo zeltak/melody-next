@@ -3,21 +3,14 @@
 #pragma once
 
 #include "trackknife/core/result.hpp"
-#include "trackknife/engine/catalogue.hpp"
-#include "trackknife/engine/interruptible_pause.hpp"
 #include "trackknife/engine/player.hpp"
 #include "trackknife/engine/scrobbling.hpp"
 #include "trackknife/protocol/dispatch.hpp"
 
-#include <atomic>
-#include <chrono>
 #include <cstdint>
-#include <deque>
 #include <filesystem>
-#include <mutex>
 #include <optional>
 #include <string>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -45,33 +38,19 @@ parse_lastfm_suggestions(const protocol::Json& answer, std::size_t limit);
 // What counts as a listen is the ListenSampler's to say.
 class LastFm final {
   public:
-    struct Session final {
-        std::string api_key;
-        std::string secret;
-        std::string session_key;
-        std::string user;
-    };
-    struct Status final {
-        std::string user; // empty: no session
-        bool enabled{false};
-        std::size_t pending{0};
-        std::string message;
-        // Only what this engine's library indexes is scrobbled.
-        bool library_only{false};
-    };
+    using Session = LastFmSession;
+    using Status = ListenStatus;
 
     // `endpoint` is Last.fm's API root; tests give a fake one.
     LastFm(Player& player, Catalogue& catalogue, std::filesystem::path state_file,
            std::string endpoint = "https://ws.audioscrobbler.com/2.0/");
-    LastFm(const LastFm&) = delete;
-    LastFm(LastFm&&) = delete;
-    LastFm& operator=(const LastFm&) = delete;
-    LastFm& operator=(LastFm&&) = delete;
-    ~LastFm();
 
     // Samples the player and sends what is due, about once a second.
-    void start();
-    void stop();
+    void add_player(const std::string& id, Player& player, Catalogue& catalogue) {
+        outbox_.add_player(id, player, catalogue);
+    }
+    void start() { outbox_.start(); }
+    void stop() { outbox_.stop(); }
 
     // `library_only`, when given, is set with it: one call to hand over
     // the account as the client has it.
@@ -79,13 +58,18 @@ class LastFm final {
                                                  std::optional<bool> library_only = {});
     // Whether only tracks in this engine's library are scrobbled -- not a
     // file played from elsewhere, nor a stream. Love is not affected.
-    [[nodiscard]] core::Result<void> set_library_only(bool on);
+    [[nodiscard]] core::Result<void> set_library_only(bool on) {
+        return outbox_.set_library_only(on);
+    }
     // Signs out: the session and anything not yet sent are dropped.
-    [[nodiscard]] core::Result<void> clear();
-    [[nodiscard]] Status status() const;
+    [[nodiscard]] core::Result<void> clear() {
+        return outbox_.configure(std::nullopt, std::nullopt);
+    }
+    [[nodiscard]] Status status() const { return outbox_.status(); }
     // Loves or unloves a track; with no artist and title, the one playing.
     [[nodiscard]] core::Result<void> love(std::optional<std::string> artist,
-                                          std::optional<std::string> title, bool loved);
+                                          std::optional<std::string> title, bool loved,
+                                          const std::string& playback = "main");
     // What `method` -- track.getSimilar, user.getLovedTracks,
     // user.getTopTracks, tag.getTopTracks -- suggests with `params`, at most
     // `limit`. Read with the API key of the account handed over: without
@@ -97,41 +81,16 @@ class LastFm final {
 
     // One round of what the worker does, at `now_ms` on a monotonic clock
     // and `wall_s` in Unix seconds: for tests, which cannot wait out a track.
-    void tick(std::int64_t now_ms, std::int64_t wall_s);
+    void tick(std::int64_t now_ms, std::int64_t wall_s) { outbox_.tick(now_ms, wall_s); }
 
   private:
-    struct Pending final {
-        HeardTrack track;
-        std::int64_t timestamp{0};
-    };
-
-    void load();
-    [[nodiscard]] bool save_locked();
-    void sample_locked(std::int64_t now_ms, std::int64_t wall_s);
-    void flush(std::int64_t now_ms);
+    [[nodiscard]] ListenReply submit(const Session& session, std::span<const HeardListen> batch,
+                                     bool now_playing);
     [[nodiscard]] core::Result<protocol::Json>
     call(const std::string& method, std::vector<std::pair<std::string, std::string>> params,
          const Session& session);
-
-    std::filesystem::path state_file_;
     std::string endpoint_;
-
-    mutable std::mutex mutex_;
-    std::optional<Session> session_;
-    bool enabled_{false};
-    bool library_only_{false};
-    std::deque<Pending> pending_;
-    std::string message_;
-    bool blocked_{false};     // the state file could not be read; never overwrite it
-    bool auth_failed_{false}; // the session was refused; wait for a new one
-    ListenSampler sampler_;
-    std::optional<HeardTrack> now_playing_;
-    std::int64_t retry_at_ms_{0};
-    int failures_{0};
-
-    std::atomic_bool running_{false};
-    InterruptiblePause pause_;
-    std::thread worker_;
+    ListenOutbox<Session> outbox_;
 };
 
 void register_lastfm_methods(protocol::Dispatcher& dispatcher, LastFm& lastfm);

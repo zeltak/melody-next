@@ -11,6 +11,7 @@
 #include "trackknife/engine/file_work_wire.hpp"
 #include "trackknife/engine/job_methods.hpp"
 #include "trackknife/engine/job_registry.hpp"
+#include "trackknife/engine/local_catalogue.hpp"
 #include "trackknife/engine/metadata_services.hpp"
 #include "trackknife/engine/naming_methods.hpp"
 #include "trackknife/engine/player.hpp"
@@ -998,8 +999,10 @@ void a_sheet_of_whole_files_opens_the_files(const std::filesystem::path& directo
     std::filesystem::create_directories(imaged);
     const auto image = materialize(fixtures, "rich-metadata-long-flac", imaged / "image.flac");
     std::ofstream{imaged / "image.cue"} << "FILE \"image.flac\" WAVE\n"
-                                           "TRACK 01 AUDIO\nINDEX 01 00:00:00\n"
-                                           "TRACK 02 AUDIO\nINDEX 01 00:00:38\n";
+                                           "TRACK 01 AUDIO\nREM REPLAYGAIN_TRACK_GAIN +3.00 dB\n"
+                                           "REM REPLAYGAIN_TRACK_PEAK 0.9\nINDEX 01 00:00:00\n"
+                                           "TRACK 02 AUDIO\nREM REPLAYGAIN_TRACK_GAIN 61 dB\n"
+                                           "REM REPLAYGAIN_TRACK_PEAK 0.9\nINDEX 01 00:00:38\n";
 
     protocol::Dispatcher methods;
     engine::register_file_work_methods(methods, directory / "opened.sqlite3", {});
@@ -1018,6 +1021,14 @@ void a_sheet_of_whole_files_opens_the_files(const std::filesystem::path& directo
         if (!item.at("logical").is_null()) {
             require(*path == std::filesystem::canonical(image).native(),
                     "only the image's tracks are parts of a file");
+            if (item.at("segment").at("start_sample") == 0) {
+                require(item.at("replay_gain").at("track_gain_db") == 3.0 &&
+                            item.at("replay_gain").at("track_peak") == 0.9,
+                        "a positive gain with a leading plus reaches the queue");
+            } else {
+                require(!item.contains("replay_gain"),
+                        "an out-of-range gain and a peak alone cannot override the file");
+            }
             ++parts;
         } else {
             plain.push_back(*path);
@@ -1663,10 +1674,11 @@ void a_client_does_file_work_through_the_engine(const std::filesystem::path& dir
     }
     (*server)->start();
 
-    engine::RemoteFileWork remote{
-        protocol::Endpoint{.socket = socket, .host = {}, .port = 0, .token = {}}};
+    const protocol::Endpoint endpoint{.socket = socket, .host = {}, .port = 0, .token = {}};
+    engine::RemoteFileWork remote{endpoint};
     require(remote.reached(), "the engine answers");
-    const auto access = remote.access();
+    // A worker can still use its readers after the editor releases its tools.
+    const auto access = engine::RemoteFileWork{endpoint}.access();
     const auto here = metadata::read_local_metadata(flac);
     const auto there = access.read(flac, {});
     require(here && there && *here == *there,
@@ -1827,6 +1839,39 @@ void a_client_does_file_work_through_the_engine(const std::filesystem::path& dir
         require(parts_plan && parts_plan->ready() && parts_plan->sources.size() == 3U,
                 "the plan reads all three through the engine in one batch");
         remote.limitJobs(1U);
+        auto blocked = *parts_plan;
+        blocked.sources.back().issues.emplace_back();
+        const auto refused = remote.apply(blocked, {}, {});
+        require(!refused && refused.error().code == trackknife::core::ErrorCode::conflict,
+                "a blocking issue in the last part rejects the entire plan");
+        for (const auto& source : sources) {
+            const auto now = metadata::read_local_metadata(source.raw_path);
+            require(now && now->source_revision == source.source_revision,
+                    "no earlier part is written before the plan is ready");
+        }
+        auto mixed = *parts_plan;
+        mixed.cue_sheets.emplace_back().raw_cue_path = "album.cue";
+        mixed.sidecars.emplace_back().raw_audio_path = "sidecar.flac";
+        wire::WritePlanParts batches(mixed);
+        for (const auto* key : {"sources", "sources", "sources", "cue_sheets", "sidecars"}) {
+            const auto part = batches.next(1U);
+            require(part.at(key).size() == 1 && part.at("patch_count") == mixed.patch_count,
+                    "jobs keep whole files, then CUE sheets, then sidecars");
+        }
+        require(batches.empty(), "the last sidecar finishes the plan");
+        trackknife::core::CancellationSource stop;
+        stop.request_cancellation();
+        const auto cancelled = remote.apply(mixed, {}, stop.token());
+        using State = trackknife::operations::MetadataApplySourceState;
+        require(cancelled && cancelled->cancellation_requested &&
+                    cancelled->cancelled_source_count() == 3 && cancelled->cue_sheets.size() == 1 &&
+                    cancelled->cue_sheets.front().state == State::cancelled &&
+                    cancelled->cue_sheets.front().raw_cue_path == "album.cue" &&
+                    cancelled->sidecars.size() == 1 &&
+                    cancelled->sidecars.front().state == State::cancelled &&
+                    cancelled->sidecars.front().raw_audio_path == "sidecar.flac",
+                "cancellation accounts for every unstarted file in a mixed plan");
+
         std::size_t last_completed = 0;
         const auto written = remote.apply(
             *parts_plan,
@@ -1873,7 +1918,7 @@ void a_client_does_file_work_through_the_engine(const std::filesystem::path& dir
         const auto art = materialize(fixtures, "art-tone-flac", directory / "art.flac").string();
         const auto cover_path =
             materialize(fixtures, "external-blue-jpeg", directory / "cover.jpg");
-        const auto remote_access = remote.artwork_access();
+        const auto remote_access = engine::RemoteFileWork{endpoint}.artwork_access();
         const auto local_access = operations::local_artwork_file_access();
         const auto policy = metadata::default_artwork_inventory_policy();
         const auto art_there = remote_access.inventory(art, policy, {});
@@ -1927,7 +1972,7 @@ void a_client_does_file_work_through_the_engine(const std::filesystem::path& dir
                                              .replacement_raw_path = staged->raw_path,
                                              .added_role = metadata::ArtworkRole::front,
                                              .added_description = {},
-                                             .replacement_embedded_source = std::nullopt}};
+                                             .replacement_donor = std::nullopt}};
         const metadata::ArtworkStoragePolicy storage{};
         const auto plan_there =
             operations::plan_artwork_storage(intents, storage, {}, {}, remote_access);
@@ -1955,7 +2000,14 @@ void a_client_does_file_work_through_the_engine(const std::filesystem::path& dir
                     *carried->sources.front().artwork == plan_there->sources.front(),
                 "a tag plan carries its artwork");
 
-        const auto art_applied = remote.artwork_apply(*plan_there, {}, {});
+        operations::MetadataApplyProgress last_artwork_step;
+        const auto art_applied = remote.artwork_apply(
+            *plan_there, [&](const auto& step) { last_artwork_step = step; }, {});
+        require(last_artwork_step.state == operations::MetadataApplySourceState::committed &&
+                    last_artwork_step.raw_path == art &&
+                    last_artwork_step.completed_sources == 1U &&
+                    last_artwork_step.total_sources == 1U,
+                "the artwork job reports the committed file and the final count");
         require(art_applied && art_applied->committed_source_count() == 1U,
                 "the engine writes the picture");
         const auto art_after = local_access.inventory(art, policy, {});
@@ -2329,6 +2381,24 @@ void the_engine_converts_beside_the_originals(const std::filesystem::path& direc
     auto both = encoder;
     both["sample_rate"] = 48'000;
     require(!engine::decode_encoder_preset(both), "a rate and a cap together are refused");
+
+    for (const auto& builtin : trackknife::convert::builtin_encoder_presets()) {
+        const auto copy = engine::decode_encoder_preset(engine::encode_encoder_preset(builtin));
+        require(copy && *copy == builtin, "each built-in preset travels exactly");
+    }
+    auto malformed = encoder;
+    for (const auto& quality : protocol::Json::array({4294967297ULL, -4294967295LL, 1.5, "1"})) {
+        malformed["vbr_quality"] = quality;
+        const auto result = engine::decode_encoder_preset(malformed);
+        require(!result && result.error().code == core::ErrorCode::invalid_argument,
+                "a malformed VBR quality cannot be narrowed or ignored");
+    }
+    malformed = encoder;
+    malformed["bit_depth"] = 4294967312ULL;
+    require(!engine::decode_encoder_preset(malformed), "an oversized depth cannot wrap to 16");
+    malformed = encoder;
+    malformed["artwork"] = "false";
+    require(!engine::decode_encoder_preset(malformed), "an invalid artwork flag is refused");
 
     Jobs jobs{directory / "beside.sqlite3"};
     engine::register_convert_jobs(jobs.catalog, jobs.catalogue);

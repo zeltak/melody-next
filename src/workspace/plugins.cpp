@@ -91,7 +91,54 @@ constexpr int max_trigger_seconds = 6 * 3600;
     return common;
 }
 
-// Each setting read with its every key, or why one cannot be.
+// All plugin commands take an argument list. Each kind has its own
+// default timeout and upper bound.
+std::optional<QString> readRun(const QJsonObject& entry, const QString& kind, auto& command) {
+    for (const auto& word : entry.value(QStringLiteral("run")).toArray()) {
+        const auto argument = word.toString();
+        if (argument.isEmpty()) {
+            return QStringLiteral("%1 \"%2\": \"run\" is a list of words").arg(kind, command.id);
+        }
+        command.run.push_back(argument);
+    }
+    if (command.run.isEmpty()) {
+        return QStringLiteral("%1 \"%2\" has nothing to run").arg(kind, command.id);
+    }
+    return std::nullopt;
+}
+
+std::optional<QString> readTimeout(const QJsonObject& entry, const QString& kind, auto& command,
+                                   int maximum) {
+    const auto value = entry.value(QStringLiteral("timeout"));
+    if (!value.isUndefined()) {
+        const auto seconds = value.toInt();
+        if (seconds < 1 || seconds > maximum) {
+            return QStringLiteral("%1 \"%2\": \"timeout\" is 1 to %3 seconds")
+                .arg(kind, command.id, QString::number(maximum));
+        }
+        command.timeout_seconds = seconds;
+    }
+    return std::nullopt;
+}
+
+std::optional<QString> readInterval(const QJsonValue& interval, const Plugin& plugin,
+                                    const QString& kind, auto& command) {
+    if (interval.isString()) {
+        command.every_setting = interval.toString();
+        if (!std::ranges::contains(plugin.settings, command.every_setting, &PluginSetting::key)) {
+            return QStringLiteral("%1 \"%2\": \"every\" names no setting of the plugin")
+                .arg(kind, command.id);
+        }
+    } else if (!interval.isUndefined()) {
+        command.every_minutes = interval.toInt();
+        if (command.every_minutes < 1 || command.every_minutes > max_trigger_minutes) {
+            return QStringLiteral("%1 \"%2\": \"every\" is 1 to %3 minutes, or a setting's key")
+                .arg(kind, command.id, QString::number(max_trigger_minutes));
+        }
+    }
+    return std::nullopt;
+}
+
 // A plugin's triggers, each key checked.
 [[nodiscard]] std::optional<QString> readTriggers(const QJsonArray& entries, Plugin& plugin) {
     static const QStringList keys{QStringLiteral("id"),     QStringLiteral("label"),
@@ -145,34 +192,15 @@ constexpr int max_trigger_seconds = 6 * 3600;
                                   "and only then")
                 .arg(trigger.id);
         }
-        if (every && interval.isString()) {
-            trigger.every_setting = interval.toString();
-            if (!std::ranges::contains(plugin.settings, trigger.every_setting,
-                                       &PluginSetting::key)) {
-                return QStringLiteral("trigger \"%1\": \"every\" names no setting of the plugin")
-                    .arg(trigger.id);
-            }
-        } else if (every) {
-            trigger.every_minutes = interval.toInt(0);
-            if (trigger.every_minutes < 1 || trigger.every_minutes > max_trigger_minutes) {
-                return QStringLiteral("trigger \"%1\": \"every\" is 1 to %2 minutes, or a "
-                                      "setting's key")
-                    .arg(trigger.id)
-                    .arg(max_trigger_minutes);
-            }
+        if (auto reason = readInterval(interval, plugin, QStringLiteral("trigger"), trigger)) {
+            return reason;
         }
         if (std::ranges::contains(trigger.on, PluginTrigger::When::hand) &&
             trigger.label.isEmpty()) {
             return QStringLiteral("trigger \"%1\" runs by hand and needs a label").arg(trigger.id);
         }
-        for (const auto& word : entry.value(QStringLiteral("run")).toArray()) {
-            if (!word.isString() || word.toString().isEmpty()) {
-                return QStringLiteral("trigger \"%1\": \"run\" is a list of words").arg(trigger.id);
-            }
-            trigger.run.push_back(word.toString());
-        }
-        if (trigger.run.isEmpty()) {
-            return QStringLiteral("trigger \"%1\" has nothing to run").arg(trigger.id);
+        if (auto reason = readRun(entry, QStringLiteral("trigger"), trigger)) {
+            return reason;
         }
         const auto result = entry.value(QStringLiteral("result")).toString(QStringLiteral("none"));
         if (!QStringList{QStringLiteral("none"), QStringLiteral("notify"), QStringLiteral("copy"),
@@ -184,14 +212,9 @@ constexpr int max_trigger_seconds = 6 * 3600;
         }
         trigger.notify = result.startsWith(QStringLiteral("notify"));
         trigger.copy = result.endsWith(QStringLiteral("copy"));
-        if (entry.contains(QStringLiteral("timeout"))) {
-            const auto seconds = entry.value(QStringLiteral("timeout")).toInt(0);
-            if (seconds < 1 || seconds > max_trigger_seconds) {
-                return QStringLiteral("trigger \"%1\": \"timeout\" is 1 to %2 seconds")
-                    .arg(trigger.id)
-                    .arg(max_trigger_seconds);
-            }
-            trigger.timeout_seconds = seconds;
+        if (auto reason =
+                readTimeout(entry, QStringLiteral("trigger"), trigger, max_trigger_seconds)) {
+            return reason;
         }
         plugin.triggers.push_back(std::move(trigger));
     }
@@ -228,31 +251,12 @@ constexpr int max_trigger_seconds = 6 * 3600;
         if (std::ranges::contains(plugin.statuses, status.id, &PluginStatus::id)) {
             return QStringLiteral("status \"%1\" is there twice").arg(status.id);
         }
-        for (const auto& word : entry.value(QStringLiteral("run")).toArray()) {
-            if (!word.isString() || word.toString().isEmpty()) {
-                return QStringLiteral("status \"%1\": \"run\" is a list of words").arg(status.id);
-            }
-            status.run.push_back(word.toString());
-        }
-        if (status.run.isEmpty()) {
-            return QStringLiteral("status \"%1\" has nothing to run").arg(status.id);
+        if (auto reason = readRun(entry, QStringLiteral("status"), status)) {
+            return reason;
         }
         const auto interval = entry.value(QStringLiteral("every"));
-        if (interval.isString()) {
-            status.every_setting = interval.toString();
-            if (!std::ranges::contains(plugin.settings, status.every_setting,
-                                       &PluginSetting::key)) {
-                return QStringLiteral("status \"%1\": \"every\" names no setting of the plugin")
-                    .arg(status.id);
-            }
-        } else if (!interval.isUndefined()) {
-            status.every_minutes = interval.toInt(0);
-            if (status.every_minutes < 1 || status.every_minutes > max_trigger_minutes) {
-                return QStringLiteral("status \"%1\": \"every\" is 1 to %2 minutes, or a "
-                                      "setting's key")
-                    .arg(status.id)
-                    .arg(max_trigger_minutes);
-            }
+        if (auto reason = readInterval(interval, plugin, QStringLiteral("status"), status)) {
+            return reason;
         }
         if (entry.contains(QStringLiteral("panel"))) {
             status.panel = entry.value(QStringLiteral("panel")).toString();
@@ -261,13 +265,8 @@ constexpr int max_trigger_seconds = 6 * 3600;
                     .arg(status.id);
             }
         }
-        if (entry.contains(QStringLiteral("timeout"))) {
-            const auto seconds = entry.value(QStringLiteral("timeout")).toInt(0);
-            if (seconds < 1 || seconds > 120) {
-                return QStringLiteral("status \"%1\": \"timeout\" is 1 to 120 seconds")
-                    .arg(status.id);
-            }
-            status.timeout_seconds = seconds;
+        if (auto reason = readTimeout(entry, QStringLiteral("status"), status, 120)) {
+            return reason;
         }
         plugin.statuses.push_back(std::move(status));
     }
@@ -536,23 +535,11 @@ std::optional<Plugin> parsePluginManifest(const QByteArray& json, const QString&
             return fail(QStringLiteral("provider \"%1\": \"provides\" is lyrics or discography")
                             .arg(provider.id));
         }
-        for (const auto& word : entry.value(QStringLiteral("run")).toArray()) {
-            if (!word.isString() || word.toString().isEmpty()) {
-                return fail(
-                    QStringLiteral("provider \"%1\": \"run\" is a list of words").arg(provider.id));
-            }
-            provider.run.push_back(word.toString());
+        if (auto reason = readRun(entry, QStringLiteral("provider"), provider)) {
+            return fail(*reason);
         }
-        if (provider.run.isEmpty()) {
-            return fail(QStringLiteral("provider \"%1\" has nothing to run").arg(provider.id));
-        }
-        if (entry.contains(QStringLiteral("timeout"))) {
-            const auto seconds = entry.value(QStringLiteral("timeout")).toInt(0);
-            if (seconds < 1 || seconds > 120) {
-                return fail(QStringLiteral("provider \"%1\": \"timeout\" is 1 to 120 seconds")
-                                .arg(provider.id));
-            }
-            provider.timeout_seconds = seconds;
+        if (auto reason = readTimeout(entry, QStringLiteral("provider"), provider, 120)) {
+            return fail(*reason);
         }
         plugin.providers.push_back(std::move(provider));
     }
@@ -590,23 +577,11 @@ std::optional<Plugin> parsePluginManifest(const QByteArray& json, const QString&
                                 .arg(panel.id));
             }
         }
-        for (const auto& word : entry.value(QStringLiteral("run")).toArray()) {
-            if (!word.isString() || word.toString().isEmpty()) {
-                return fail(
-                    QStringLiteral("panel \"%1\": \"run\" is a list of words").arg(panel.id));
-            }
-            panel.run.push_back(word.toString());
+        if (auto reason = readRun(entry, QStringLiteral("panel"), panel)) {
+            return fail(*reason);
         }
-        if (panel.run.isEmpty()) {
-            return fail(QStringLiteral("panel \"%1\" has nothing to run").arg(panel.id));
-        }
-        if (entry.contains(QStringLiteral("timeout"))) {
-            const auto seconds = entry.value(QStringLiteral("timeout")).toInt(0);
-            if (seconds < 1 || seconds > 300) {
-                return fail(
-                    QStringLiteral("panel \"%1\": \"timeout\" is 1 to 300 seconds").arg(panel.id));
-            }
-            panel.timeout_seconds = seconds;
+        if (auto reason = readTimeout(entry, QStringLiteral("panel"), panel, 300)) {
+            return fail(*reason);
         }
         if (entry.contains(QStringLiteral("library"))) {
             const auto asked = entry.value(QStringLiteral("library"));
@@ -695,16 +670,8 @@ std::optional<Plugin> parsePluginManifest(const QByteArray& json, const QString&
             return fail(
                 QStringLiteral("action \"%1\": \"for\" is albums or tracks").arg(action.id));
         }
-        const auto run = entry.value(QStringLiteral("run")).toArray();
-        for (const auto& word : run) {
-            if (!word.isString() || word.toString().isEmpty()) {
-                return fail(
-                    QStringLiteral("action \"%1\": \"run\" is a list of words").arg(action.id));
-            }
-            action.run.push_back(word.toString());
-        }
-        if (action.run.isEmpty()) {
-            return fail(QStringLiteral("action \"%1\" has nothing to run").arg(action.id));
+        if (auto reason = readRun(entry, QStringLiteral("action"), action)) {
+            return fail(*reason);
         }
         const auto result =
             entry.value(QStringLiteral("result")).toString(QStringLiteral("notify"));
@@ -725,13 +692,8 @@ std::optional<Plugin> parsePluginManifest(const QByteArray& json, const QString&
                                        "notify-and-copy, list or url")
                             .arg(action.id));
         }
-        if (entry.contains(QStringLiteral("timeout"))) {
-            const auto seconds = entry.value(QStringLiteral("timeout")).toInt(0);
-            if (seconds < 1 || seconds > 3600) {
-                return fail(QStringLiteral("action \"%1\": \"timeout\" is 1 to 3600 seconds")
-                                .arg(action.id));
-            }
-            action.timeout_seconds = seconds;
+        if (auto reason = readTimeout(entry, QStringLiteral("action"), action, 3600)) {
+            return fail(*reason);
         }
         plugin.actions.push_back(std::move(action));
     }
@@ -768,36 +730,6 @@ QString pluginTriggerWhenName(const PluginTrigger::When when) {
         return QStringLiteral("hand");
     }
     return {};
-}
-
-namespace {
-
-[[nodiscard]] int settingMinutes(const Plugin& plugin, const QString& key) {
-    const auto setting = std::ranges::find(plugin.settings, key, &PluginSetting::key);
-    if (setting == plugin.settings.end()) {
-        return 0;
-    }
-    const auto value = pluginSettingValue(plugin.name, *setting);
-    bool number = false;
-    const auto minutes = setting->kind == PluginSetting::Kind::number
-                             ? value.toInt(&number)
-                             : value.toString().trimmed().toInt(&number);
-    return number && minutes > 0 && minutes <= max_trigger_minutes ? minutes : 0;
-}
-
-} // namespace
-
-int pluginTriggerMinutes(const Plugin& plugin, const PluginTrigger& trigger) {
-    if (!std::ranges::contains(trigger.on, PluginTrigger::When::every)) {
-        return 0;
-    }
-    return trigger.every_setting.isEmpty() ? trigger.every_minutes
-                                           : settingMinutes(plugin, trigger.every_setting);
-}
-
-int pluginStatusMinutes(const Plugin& plugin, const PluginStatus& status) {
-    return status.every_setting.isEmpty() ? status.every_minutes
-                                          : settingMinutes(plugin, status.every_setting);
 }
 
 std::optional<PluginStatusContent> parsePluginStatus(const QByteArray& json, QString* problem) {
@@ -1388,81 +1320,97 @@ void savePluginSecret(const QString& settings_key, const QString& value) {
     QFile::setPermissions(pluginSecretsFile(), QFileDevice::ReadOwner | QFileDevice::WriteOwner);
 }
 
-QVariant pluginSettingValue(const QString& plugin, const PluginSetting& setting) {
-    if (setting.kind == PluginSetting::Kind::secret) {
-        return openSecrets(false)->value(QStringLiteral("%1/%2").arg(plugin, setting.key),
-                                         QString{});
-    }
-    const auto stored = QSettings{}.value(pluginSettingKey(plugin, setting.key));
-    if (!stored.isValid()) {
-        return setting.fallback;
-    }
-    if (setting.kind == PluginSetting::Kind::toggle) {
-        return stored.toBool();
-    }
-    if (setting.kind == PluginSetting::Kind::number) {
-        bool ok = false;
-        int value = stored.toInt(&ok);
-        if (!ok) {
+namespace {
+
+// Read one setting for a timer, one plugin for its editor or a whole
+// batch for the host. Open each file at most once per batch.
+class PluginSettingsReader {
+  public:
+    QVariant value(const QString& plugin, const PluginSetting& setting) {
+        if (setting.kind == PluginSetting::Kind::secret) {
+            if (!secrets_) {
+                secrets_ = openSecrets(false);
+            }
+            return secrets_->value(QStringLiteral("%1/%2").arg(plugin, setting.key), QString{})
+                .toString();
+        }
+        const auto stored = stored_.value(pluginSettingKey(plugin, setting.key));
+        if (!stored.isValid()) {
             return setting.fallback;
         }
-        if (setting.min && value < *setting.min) {
-            value = *setting.min;
+        if (setting.kind == PluginSetting::Kind::toggle) {
+            return stored.toBool();
         }
-        if (setting.max && value > *setting.max) {
-            value = *setting.max;
+        if (setting.kind == PluginSetting::Kind::number) {
+            bool ok = false;
+            const auto number = stored.toInt(&ok);
+            if (!ok) {
+                return setting.fallback;
+            }
+            return std::clamp(number, setting.min.value_or(std::numeric_limits<int>::min()),
+                              setting.max.value_or(std::numeric_limits<int>::max()));
         }
-        return value;
+        const auto text = stored.toString();
+        if (setting.kind == PluginSetting::Kind::choice && !setting.choices.contains(text)) {
+            return setting.fallback;
+        }
+        return text;
     }
-    // A choice no longer offered is the fallback's.
-    if (setting.kind == PluginSetting::Kind::choice &&
-        !setting.choices.contains(stored.toString())) {
-        return setting.fallback;
+
+    QVariantMap values(const Plugin& plugin) {
+        QVariantMap result;
+        for (const auto& setting : plugin.settings) {
+            result.insert(setting.key, value(plugin.name, setting));
+        }
+        return result;
     }
-    return stored.toString();
+
+  private:
+    QSettings stored_;
+    std::unique_ptr<QSettings> secrets_;
+};
+
+[[nodiscard]] int settingMinutes(const Plugin& plugin, const QString& key) {
+    const auto setting = std::ranges::find(plugin.settings, key, &PluginSetting::key);
+    if (setting == plugin.settings.end()) {
+        return 0;
+    }
+    const auto value = PluginSettingsReader{}.value(plugin.name, *setting);
+    bool number = false;
+    const auto minutes = setting->kind == PluginSetting::Kind::number
+                             ? value.toInt(&number)
+                             : value.toString().trimmed().toInt(&number);
+    return number && minutes > 0 && minutes <= max_trigger_minutes ? minutes : 0;
+}
+
+} // namespace
+
+int pluginTriggerMinutes(const Plugin& plugin, const PluginTrigger& trigger) {
+    if (!std::ranges::contains(trigger.on, PluginTrigger::When::every)) {
+        return 0;
+    }
+    return trigger.every_setting.isEmpty() ? trigger.every_minutes
+                                           : settingMinutes(plugin, trigger.every_setting);
+}
+
+int pluginStatusMinutes(const Plugin& plugin, const PluginStatus& status) {
+    return status.every_setting.isEmpty() ? status.every_minutes
+                                          : settingMinutes(plugin, status.every_setting);
+}
+
+QVariantMap pluginSettingValues(const Plugin& plugin) {
+    return PluginSettingsReader{}.values(plugin);
 }
 
 QJsonObject pluginSettings(const Plugin& plugin) {
-    QJsonObject settings;
-    std::unique_ptr<QSettings> secrets;
-    const QSettings stored_all;
-    for (const auto& setting : plugin.settings) {
-        if (setting.kind == PluginSetting::Kind::secret) {
-            if (!secrets) {
-                secrets = openSecrets(false);
-            }
-            settings.insert(
-                setting.key,
-                secrets->value(QStringLiteral("%1/%2").arg(plugin.name, setting.key), QString{})
-                    .toString());
-            continue;
-        }
-        const auto stored = stored_all.value(pluginSettingKey(plugin.name, setting.key));
-        if (setting.kind == PluginSetting::Kind::toggle) {
-            settings.insert(setting.key,
-                            stored.isValid() ? stored.toBool() : setting.fallback.toBool());
-        } else if (setting.kind == PluginSetting::Kind::number) {
-            bool ok = false;
-            int value = stored.isValid() ? stored.toInt(&ok) : setting.fallback.toInt();
-            if (stored.isValid() && !ok) {
-                value = setting.fallback.toInt();
-            }
-            if (setting.min && value < *setting.min) {
-                value = *setting.min;
-            }
-            if (setting.max && value > *setting.max) {
-                value = *setting.max;
-            }
-            settings.insert(setting.key, value);
-        } else if (setting.kind == PluginSetting::Kind::choice) {
-            const auto chosen = stored.isValid() ? stored.toString() : setting.fallback.toString();
-            settings.insert(setting.key, setting.choices.contains(chosen)
-                                             ? chosen
-                                             : setting.fallback.toString());
-        } else {
-            settings.insert(setting.key,
-                            stored.isValid() ? stored.toString() : setting.fallback.toString());
-        }
+    return QJsonObject::fromVariantMap(pluginSettingValues(plugin));
+}
+
+std::map<QString, QJsonObject> pluginSettings(const std::vector<Plugin>& plugins) {
+    PluginSettingsReader reader;
+    std::map<QString, QJsonObject> settings;
+    for (const auto& plugin : plugins) {
+        settings.emplace(plugin.name, QJsonObject::fromVariantMap(reader.values(plugin)));
     }
     return settings;
 }
@@ -1589,16 +1537,6 @@ namespace {
          duration_ms ? QJsonValue{static_cast<double>(*duration_ms)} : QJsonValue{}}};
 }
 
-[[nodiscard]] QJsonObject engineJson(const PluginEngine& engine) {
-    return QJsonObject{{QStringLiteral("name"), engine.name},
-                       {QStringLiteral("address"), engine.address},
-                       {QStringLiteral("here"), engine.here}};
-}
-
-} // namespace
-
-namespace {
-
 [[nodiscard]] QJsonObject tagsJson(const PluginTags& tags) {
     QJsonObject object;
     for (const auto& [name, values] : tags) {
@@ -1720,7 +1658,7 @@ QByteArray pluginPanelInput(const PluginPanel& panel, const PluginEngine& engine
     }
     QJsonObject input{{QStringLiteral("schema"), input_schema},
                       {QStringLiteral("panel"), panel.id},
-                      {QStringLiteral("engine"), engineJson(engine)},
+                      {QStringLiteral("engine"), engineOf(engine)},
                       {QStringLiteral("playing"), told},
                       {QStringLiteral("settings"), settings}};
     if (action) {
@@ -1880,7 +1818,7 @@ QByteArray pluginStatusInput(const PluginStatus& status, const PluginEngine& eng
                              const QJsonObject& settings) {
     const QJsonObject input{{QStringLiteral("schema"), input_schema},
                             {QStringLiteral("status"), status.id},
-                            {QStringLiteral("engine"), engineJson(engine)},
+                            {QStringLiteral("engine"), engineOf(engine)},
                             {QStringLiteral("settings"), settings}};
     return QJsonDocument{input}.toJson(QJsonDocument::Compact);
 }
@@ -1894,7 +1832,7 @@ QByteArray pluginProviderInput(const PluginProvider& provider, const PluginEngin
     told.insert(QStringLiteral("tags"), tagsJson(tags));
     const QJsonObject input{
         {QStringLiteral("schema"), input_schema},  {QStringLiteral("provide"), provider.provides},
-        {QStringLiteral("provider"), provider.id}, {QStringLiteral("engine"), engineJson(engine)},
+        {QStringLiteral("provider"), provider.id}, {QStringLiteral("engine"), engineOf(engine)},
         {QStringLiteral("playing"), told},         {QStringLiteral("settings"), settings}};
     return QJsonDocument{input}.toJson(QJsonDocument::Compact);
 }
@@ -1989,13 +1927,6 @@ std::optional<std::optional<QJsonObject>> parsePluginDiscography(const QByteArra
                     {QStringLiteral("albums"), albums}}};
 }
 
-namespace {
-
-void runPluginProgram(const Plugin& plugin, const QStringList& run, const int timeout_seconds,
-                      QByteArray input, QObject* context, std::function<void(PluginOutcome)> done);
-
-} // namespace
-
 QString melodyCliProgram() {
     if (const auto explicit_cli = qEnvironmentVariable("MELODY_CLI").trimmed();
         !explicit_cli.isEmpty()) {
@@ -2083,36 +2014,6 @@ QProcessEnvironment pluginProcessEnvironment(QProcessEnvironment env, const QStr
     return env;
 }
 
-void runPluginAction(const Plugin& plugin, const PluginAction& action, QByteArray input,
-                     QObject* context, std::function<void(PluginOutcome)> done) {
-    runPluginProgram(plugin, action.run, action.timeout_seconds, std::move(input), context,
-                     std::move(done));
-}
-
-void runPluginPanel(const Plugin& plugin, const PluginPanel& panel, QByteArray input,
-                    QObject* context, std::function<void(PluginOutcome)> done) {
-    runPluginProgram(plugin, panel.run, panel.timeout_seconds, std::move(input), context,
-                     std::move(done));
-}
-
-void runPluginTrigger(const Plugin& plugin, const PluginTrigger& trigger, QByteArray input,
-                      QObject* context, std::function<void(PluginOutcome)> done) {
-    runPluginProgram(plugin, trigger.run, trigger.timeout_seconds, std::move(input), context,
-                     std::move(done));
-}
-
-void runPluginProvider(const Plugin& plugin, const PluginProvider& provider, QByteArray input,
-                       QObject* context, std::function<void(PluginOutcome)> done) {
-    runPluginProgram(plugin, provider.run, provider.timeout_seconds, std::move(input), context,
-                     std::move(done));
-}
-
-void runPluginStatus(const Plugin& plugin, const PluginStatus& status, QByteArray input,
-                     QObject* context, std::function<void(PluginOutcome)> done) {
-    runPluginProgram(plugin, status.run, status.timeout_seconds, std::move(input), context,
-                     std::move(done));
-}
-
 namespace {
 
 void killProcessTree(QProcess* process) {
@@ -2133,6 +2034,8 @@ void killProcessTree(QProcess* process) {
 class PluginProcess final : public QProcess {
   public:
     using QProcess::QProcess;
+    // Completion, timeout and cancellation compete for the same reply.
+    std::function<void(PluginOutcome)> reply;
     PluginProcess(const PluginProcess&) = delete;
     PluginProcess& operator=(const PluginProcess&) = delete;
     ~PluginProcess() override {
@@ -2144,21 +2047,23 @@ class PluginProcess final : public QProcess {
     }
 };
 
-void runPluginProgram(const Plugin& plugin, const QStringList& run, const int timeout_seconds,
-                      QByteArray input, QObject* context, std::function<void(PluginOutcome)> done) {
+} // namespace
+
+void PluginProgram::start(QByteArray input, QObject& context,
+                          std::function<void(PluginOutcome)> done) const {
     auto* process = new PluginProcess(QCoreApplication::instance());
-    process->setWorkingDirectory(plugin.folder);
+    process->setWorkingDirectory(folder);
     auto program = run.front();
     const auto melody_cli = melodyCliProgram();
     if (program.startsWith(QStringLiteral("./"))) {
-        program = QDir{plugin.folder}.filePath(program.mid(2));
+        program = QDir{folder}.filePath(program.mid(2));
     } else if (program == QStringLiteral("melody-cli") && !melody_cli.isEmpty()) {
         program = melody_cli;
     }
     process->setProgram(program);
     process->setArguments(run.mid(1));
-    const auto state_dir = pluginStateDir(plugin.name);
-    const auto cache_dir = pluginCacheDir(plugin.name);
+    const auto state_dir = pluginStateDir(name);
+    const auto cache_dir = pluginCacheDir(name);
     QString engine_address;
     if (const auto doc = QJsonDocument::fromJson(input); doc.isObject()) {
         auto object = doc.object();
@@ -2182,34 +2087,25 @@ void runPluginProgram(const Plugin& plugin, const QStringList& run, const int ti
 #endif
     auto* timer = new QTimer(process);
     timer->setSingleShot(true);
-    auto finished = std::make_shared<bool>(false);
-    const QPointer<QObject> guard{context};
-    const bool has_context = context != nullptr;
-    auto finish = [process, timer, finished, guard, has_context,
-                   done = std::move(done)](PluginOutcome outcome) {
-        if (*finished) {
-            return;
-        }
-        *finished = true;
+    process->reply = std::move(done);
+    auto finish = [process, timer, guard = QPointer{&context}](PluginOutcome outcome) {
         timer->stop();
-        if (!has_context || !guard.isNull()) {
-            done(std::move(outcome));
+        if (auto reply = std::exchange(process->reply, {}); reply && guard) {
+            reply(std::move(outcome));
         }
         if (process->state() == QProcess::NotRunning) {
             process->deleteLater();
         }
     };
-    if (context != nullptr) {
-        QObject::connect(context, &QObject::destroyed, process, [process, timer, finished] {
-            *finished = true;
-            timer->stop();
-            if (process->state() == QProcess::NotRunning) {
-                process->deleteLater();
-            } else {
-                killProcessTree(process);
-            }
-        });
-    }
+    QObject::connect(&context, &QObject::destroyed, process, [process, timer] {
+        process->reply = {};
+        timer->stop();
+        if (process->state() == QProcess::NotRunning) {
+            process->deleteLater();
+        } else {
+            killProcessTree(process);
+        }
+    });
     QObject::connect(
         timer, &QTimer::timeout, process, [process, finish, seconds = timeout_seconds] {
             killProcessTree(process);
@@ -2227,8 +2123,8 @@ void runPluginProgram(const Plugin& plugin, const QStringList& run, const int ti
         });
     QObject::connect(
         process, &QProcess::finished, process,
-        [process, finish, finished](const int code, const QProcess::ExitStatus status) {
-            if (*finished) {
+        [process, finish](const int code, const QProcess::ExitStatus status) {
+            if (!process->reply) {
                 process->deleteLater();
                 return;
             }
@@ -2249,7 +2145,5 @@ void runPluginProgram(const Plugin& plugin, const QStringList& run, const int ti
     process->closeWriteChannel();
     timer->start(timeout_seconds * 1000);
 }
-
-} // namespace
 
 } // namespace trackknife::bench

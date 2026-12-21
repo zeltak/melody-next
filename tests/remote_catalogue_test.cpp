@@ -9,11 +9,14 @@
 #include "test_checks.hpp"
 #include "trackknife/engine/catalogue_methods.hpp"
 #include "trackknife/engine/job_methods.hpp"
+#include "trackknife/engine/local_catalogue.hpp"
 #include "trackknife/engine/remote_catalogue.hpp"
 #include "trackknife/engine/server.hpp"
 #include "trackknife/query/tkq.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <barrier>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -22,6 +25,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -137,6 +141,12 @@ void adding_and_scanning_a_folder_works(engine::Catalogue& catalogue, const std:
         require(facts.has_value(), label + ": reading cached facts");
         require(facts->size() == indexed->size(), label + ": one per path, in order");
         require((*facts)[0].raw_path == (*indexed)[0], label + ": paths survive exactly");
+        const auto unchanged = catalogue.refresh(*indexed, {}, true);
+        require(unchanged && *unchanged == 0U,
+                label + ": changed-only refresh skips unchanged files");
+        const auto reread = catalogue.refresh(*indexed);
+        require(reread && *reread == indexed->size(),
+                label + ": ordinary refresh still reads every file");
         // Absent history is null, not zeroes: unavailable and never-played are
         // different answers.
         require(!(*facts)[0].facts.history.has_value() || (*facts)[0].facts.history->size() == 6U,
@@ -214,7 +224,7 @@ void history_crosses_with_its_sources(engine::Catalogue& catalogue, const std::s
     persistence::LibraryHistorySource second;
     second.source.source_reference = "/music/b.flac";
     second.source.source_revision = revision;
-    second.source.source_selection = persistence::ListItemSourceSelection{std::nullopt, 2};
+    second.source.source_selection = trackknife::formats::AudioSourceSelection{std::nullopt, 2};
     second.album_hash = std::string(64U, 'c');
 
     const auto facts = catalogue.history_facts({first, second});
@@ -224,6 +234,57 @@ void history_crosses_with_its_sources(engine::Catalogue& catalogue, const std::s
     require((*facts)[0][0] == 0, label + ": an unplayed track has no plays");
 }
 
+// A test engine answers with its input order, can truncate a reply or
+// cancel after receiving the first batch. No timing assumptions.
+void batched_reads(const std::filesystem::path& socket) {
+    using protocol::Json;
+    protocol::Dispatcher methods;
+    core::CancellationSource stop;
+    std::atomic_int calls{0};
+    methods.on("catalogue.ratings", [&](const Json& params) -> core::Result<Json> {
+        ++calls;
+        const auto& hashes = params.at("hashes");
+        auto ratings = Json::array();
+        for (const auto& hash : hashes) {
+            const auto code = hash.get_ref<const std::string&>().front();
+            if (code == 'X') {
+                stop.request_cancellation();
+            } else if (code == 'Y') {
+                continue;
+            }
+            ratings.push_back(code - '0');
+        }
+        return Json{{"ratings", std::move(ratings)}};
+    });
+    auto server = engine::Server::listen(socket, methods);
+    require(server.has_value(), "batch test engine binds");
+    (*server)->start();
+    auto client = protocol::Client::connect(socket);
+    require(client.has_value(), "batch test client connects");
+    std::shared_ptr<protocol::Client> shared = std::move(*client);
+    engine::RemoteCatalogue remote{shared};
+    std::vector<std::string> hashes;
+    std::vector<unsigned> expected;
+    for (unsigned index = 0; index < 17'000U; ++index) {
+        expected.push_back(index % 10U);
+        hashes.emplace_back(64U, static_cast<char>('0' + index % 10U));
+    }
+    const auto ratings = remote.ratings(hashes);
+    require(ratings && *ratings == expected && calls > 1, "batches preserve order and duplicates");
+    calls = 0;
+    hashes.front().front() = 'Y';
+    const auto short_reply = remote.ratings(hashes);
+    require(!short_reply && short_reply.error().code == core::ErrorCode::backend && calls == 1,
+            "a missing rating stops the read before later results can shift");
+    calls = 0;
+    hashes.front().front() = 'X';
+    const auto cancelled = remote.ratings(hashes, stop.token());
+    require(!cancelled && cancelled.error().code == core::ErrorCode::cancelled && calls == 1,
+            "cancelling after one batch prevents another request");
+    shared->close();
+    (*server)->stop();
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -231,6 +292,8 @@ int main(int argc, char** argv) {
     const auto directory = std::filesystem::temp_directory_path() /
                            ("trackknife-remote-catalogue-" + core::StableId::random().to_string());
     std::filesystem::create_directory(directory);
+
+    batched_reads(directory / "batch.sock");
 
     // The local side, and the engine that serves the remote side, share one
     // database: the point is that the same data answers the same either way.
@@ -254,7 +317,49 @@ int main(int argc, char** argv) {
 
     auto client = protocol::Client::connect(socket);
     require(client.has_value(), "the client must connect");
-    engine::RemoteCatalogue remote{**client};
+    std::shared_ptr<protocol::Client> shared = std::move(*client);
+    std::atomic_int opens{0};
+    engine::RemoteCatalogue remote{[&] {
+        ++opens;
+        return shared;
+    }};
+    require(opens == 0, "making a catalogue does not block the caller on a connection");
+    core::CancellationSource obsolete;
+    obsolete.request_cancellation();
+    const auto skipped = remote.query({}, obsolete.token());
+    require(!skipped && skipped.error().code == core::ErrorCode::cancelled && opens == 0,
+            "a superseded search does not open a deferred connection");
+    core::CancellationSource closing;
+    engine::RemoteCatalogue slow{[&] {
+        closing.request_cancellation();
+        return shared;
+    }};
+    const auto abandoned = slow.query({}, closing.token());
+    require(!abandoned && abandoned.error().code == core::ErrorCode::cancelled && slow.roots(),
+            "closing a search during connection leaves the next read usable");
+    require(remote.roots().has_value() && remote.ratings({}).has_value() && opens == 1,
+            "calls and chunked reads share the first connection");
+    engine::RemoteCatalogue offline{[&]() -> engine::RemoteCatalogue::Connection {
+        ++opens;
+        return std::unexpected(
+            core::Error{.code = core::ErrorCode::backend, .message = "offline", .context = {}});
+    }};
+    std::barrier start{2};
+    std::string first_error;
+    std::jthread reader{[&] {
+        start.arrive_and_wait();
+        const auto roots = offline.roots();
+        if (!roots) {
+            first_error = roots.error().message;
+        }
+    }};
+    persistence::LibraryScanProgress counters;
+    start.arrive_and_wait();
+    const auto scanned = offline.scan({}, counters);
+    reader.join();
+    require(!scanned && first_error == "offline" && scanned.error().message == "offline" &&
+                opens == 2,
+            "concurrent calls and jobs share the first failure without retrying");
 
     a_catalogue_behaves_the_same_either_side(local, "local");
     a_catalogue_behaves_the_same_either_side(remote, "remote");
@@ -292,7 +397,7 @@ int main(int argc, char** argv) {
         const auto found = remote.query(albums);
         require(found.has_value() && !found->entries.empty(), "the library lists an album");
         const auto album =
-            trackknife::cli::picked_tracks(**client, true, found->entries.front().key);
+            trackknife::cli::picked_tracks(*shared, true, found->entries.front().key);
         require(album.has_value() && !album->empty(),
                 "a picked album's raw key finds its tracks: " +
                     (album ? std::string{} : album.error().message));
@@ -302,7 +407,7 @@ int main(int argc, char** argv) {
         const auto listed = remote.query(tracks);
         require(listed.has_value() && !listed->entries.empty(), "the library lists a track");
         const auto track =
-            trackknife::cli::picked_tracks(**client, false, listed->entries.front().key);
+            trackknife::cli::picked_tracks(*shared, false, listed->entries.front().key);
         require(track.has_value() && track->size() == 1U,
                 "a picked track's raw path finds it: " +
                     (track ? std::string{} : track.error().message));
@@ -312,7 +417,7 @@ int main(int argc, char** argv) {
     history_crosses_with_its_sources(local, "local");
     history_crosses_with_its_sources(remote, "remote");
 
-    (*client)->close();
+    shared->close();
     (*server)->stop();
     std::error_code ignored;
     std::filesystem::remove_all(directory, ignored);

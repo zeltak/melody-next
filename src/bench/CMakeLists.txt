@@ -2,6 +2,8 @@
 
 qt_add_library(
     trackknife_bench_ui ${MELODY_LIBRARY_TYPE}
+    tagger_launcher.cpp
+    tagger_launcher.hpp
     about_dialog.cpp
     about_dialog.hpp
     apply_actions_popover.cpp
@@ -15,7 +17,6 @@ qt_add_library(
     bench_remote.cpp
     bench_playlists.cpp
     bench_plugins.cpp
-    bench_plugin_triggers.cpp
     bench_plugin_status.cpp
     bench_together.cpp
     bench_favorites.cpp
@@ -46,7 +47,7 @@ qt_add_library(
     dynamic_playlist_dialog.cpp
     bench_track_views.cpp
     bench_lastfm.cpp
-    bench_listenbrainz.cpp
+    bench_scrobbling.cpp
     bench_up_next.cpp
     bench_lyrics.cpp
     lyrics_look.cpp
@@ -55,6 +56,9 @@ qt_add_library(
     lyrics_look_dialog.hpp
     lyrics_panel.cpp
     lyrics_panel.hpp
+    panel_loading_bar.hpp
+    up_next_panel.cpp
+    up_next_panel.hpp
     up_next_delegate.cpp
     quick_pick_popup.cpp
     quick_pick_popup.hpp
@@ -193,6 +197,17 @@ target_link_libraries(
             trackknife_project_warnings
 )
 set_target_properties(trackknife PROPERTIES OUTPUT_NAME melody)
+
+qt_add_executable(melody_tagger tagger_main.cpp)
+target_link_libraries(melody_tagger PRIVATE Trackknife::BenchUi Qt6::Widgets
+                      trackknife_project_options trackknife_project_warnings)
+set_target_properties(melody_tagger PROPERTIES OUTPUT_NAME melody-tagger)
+install(TARGETS melody_tagger RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR} COMPONENT tagger)
+install(FILES ${PROJECT_SOURCE_DIR}/packaging/arch/melody-tagger.desktop
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/applications COMPONENT tagger)
+install(FILES ${PROJECT_SOURCE_DIR}/packaging/icons/melody.svg
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps
+        RENAME melody-tagger.svg COMPONENT tagger)
 
 # melody-pick, Quick album and Quick track on their own -- the
 # window's picker over any engine melody-cli would use.

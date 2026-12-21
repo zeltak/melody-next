@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 #include "trackknife/engine/catalogue_methods.hpp"
+#include "trackknife/engine/catalogue.hpp"
+#include "trackknife/engine/revision_wire.hpp"
+#include "trackknife/engine/track_description.hpp"
 #include "trackknife/formats/artwork.hpp"
 #include "trackknife/formats/cover_fitting.hpp"
 
@@ -9,7 +12,7 @@
 #include "trackknife/protocol/message.hpp"
 #include "trackknife/query/tkq.hpp"
 
-#include <array>
+#include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <string>
@@ -70,48 +73,14 @@ using protocol::Json;
 render_snapshots(const std::vector<persistence::LibraryTrackSnapshot>& snapshots) {
     auto rendered = Json::array();
     for (const auto& snapshot : snapshots) {
-        Json entry = Json::object();
-        entry["path"] = protocol::encode_raw_path(snapshot.raw_path);
-        Json fields = Json::object();
-        for (const auto& [name, values] : snapshot.facts.fields) {
-            auto pairs = Json::array();
-            for (const auto& [original, folded] : values) {
-                pairs.push_back(Json::array(
-                    {protocol::displayable_text(original), protocol::displayable_text(folded)}));
-            }
-            fields[protocol::displayable_text(name)] = std::move(pairs);
-        }
-        entry["fields"] = std::move(fields);
-        entry["search_text"] = protocol::displayable_text(snapshot.facts.search_text);
-        entry["title"] = protocol::displayable_text(snapshot.facts.title);
-        entry["artist"] = protocol::displayable_text(snapshot.facts.artist);
-        entry["album"] = protocol::displayable_text(snapshot.facts.album);
-        entry["date"] = protocol::displayable_text(snapshot.facts.date);
-        entry["codec"] = protocol::displayable_text(snapshot.facts.codec);
-        entry["sample_rate"] = snapshot.facts.sample_rate;
-        entry["bits"] = snapshot.facts.bits;
-        entry["channels"] = snapshot.facts.channels;
-        entry["duration_ms"] = snapshot.facts.duration_ms;
-        entry["rating"] = snapshot.facts.rating;
-        entry["album_rating"] = snapshot.facts.album_rating;
-        // Absent history means unavailable, not unplayed, so
-        // it is null rather than zeroes.
-        entry["history"] = snapshot.facts.history ? Json(*snapshot.facts.history) : Json(nullptr);
-        // The file as it was read, for a list to follow it by.
-        if (snapshot.revision) {
-            const auto& revision = *snapshot.revision;
-            entry["revision"] = Json::array({revision.device, revision.inode, revision.size,
-                                             revision.modification_time_seconds,
-                                             revision.modification_time_nanoseconds});
-        }
-        rendered.push_back(std::move(entry));
+        rendered.push_back(describe_track(snapshot, TrackForm::snapshot));
     }
     return rendered;
 }
 
 } // namespace
 
-protocol::Event catalogue_change_event(const LocalCatalogue::Change& change) {
+protocol::Event catalogue_change_event(const CatalogueChange& change) {
     auto paths = Json::array();
     for (const auto& path : change.paths) {
         paths.push_back(protocol::encode_raw_path(path));
@@ -264,99 +233,8 @@ void register_catalogue_methods(protocol::Dispatcher& dispatcher, Catalogue& cat
         return request;
     };
 
-    // A page, with every field -- or, when the query names some, those and
-    // the key: a picker listing the whole library wants four of sixteen,
-    // and the rest is most of what is built, written and sent.
-    //
-    // With "compact", the field names come once, as "columns", and each
-    // entry is a row of values in their order: a search of "a" found 62,498
-    // tracks of a real library, and the names repeated in every one were
-    // 40% of 35 MB -- and objects are what makes a page slow to parse.
-    const auto render_page = [](const persistence::LibraryPage& page, const Json& params) {
-        using Entry = persistence::LibraryEntry;
-        struct Column {
-            const char* name;
-            Json (*value)(const Entry&);
-        };
-        static constexpr std::array<Column, 18> columns{{
-            {"kind", [](const Entry& e) { return Json(static_cast<int>(e.kind)); }},
-            {"key", [](const Entry& e) { return Json(protocol::encode_raw_path(e.key)); }},
-            {"label", [](const Entry& e) { return Json(protocol::displayable_text(e.label)); }},
-            {"artist", [](const Entry& e) { return Json(protocol::displayable_text(e.artist)); }},
-            {"album", [](const Entry& e) { return Json(protocol::displayable_text(e.album)); }},
-            {"tracks", [](const Entry& e) { return Json(e.tracks); }},
-            {"available", [](const Entry& e) { return Json(e.available); }},
-            {"track_number", [](const Entry& e) { return Json(e.track_number); }},
-            {"albums", [](const Entry& e) { return Json(e.albums); }},
-            {"rating_hash", [](const Entry& e) { return Json(e.rating_hash); }},
-            {"rating", [](const Entry& e) { return Json(e.rating); }},
-            {"album_rating_hash", [](const Entry& e) { return Json(e.album_rating_hash); }},
-            {"album_rating", [](const Entry& e) { return Json(e.album_rating); }},
-            {"date", [](const Entry& e) { return Json(protocol::displayable_text(e.date)); }},
-            {"title", [](const Entry& e) { return Json(protocol::displayable_text(e.title)); }},
-            {"added", [](const Entry& e) { return Json(e.added); }},
-            {"duration_ms", [](const Entry& e) { return Json(e.duration_ms); }},
-            {"view_value",
-             [](const Entry& e) { return Json(protocol::encode_raw_path(e.view_value)); }},
-        }};
-        std::vector<std::string> wanted;
-        if (const auto fields = params.find("fields");
-            fields != params.end() && fields->is_array()) {
-            for (const auto& field : *fields) {
-                if (field.is_string()) {
-                    wanted.push_back(field.get<std::string>());
-                }
-            }
-        }
-        std::vector<const Column*> chosen;
-        for (const auto& column : columns) {
-            const std::string_view name{column.name};
-            if (wanted.empty() || name == "key" || std::ranges::contains(wanted, name)) {
-                chosen.push_back(&column);
-            }
-        }
-        if (params.value("compact", false)) {
-            auto names = Json::array();
-            for (const auto* column : chosen) {
-                names.push_back(column->name);
-            }
-            auto rows = Json::array();
-            for (const auto& entry : page.entries) {
-                auto row = Json::array();
-                for (const auto* column : chosen) {
-                    row.push_back(column->value(entry));
-                }
-                rows.push_back(std::move(row));
-            }
-            Json answer{
-                {"columns", std::move(names)}, {"rows", std::move(rows)}, {"more", page.more}};
-            if (page.located) {
-                answer["located"] = true;
-            }
-            return answer;
-        }
-        auto entries = Json::array();
-        for (const auto& entry : page.entries) {
-            Json rendered = Json::object();
-            for (const auto* column : chosen) {
-                // A view's node says its value; anything else has none.
-                if (std::string_view{column->name} == "view_value" && entry.view_value.empty() &&
-                    entry.kind != persistence::LibraryEntryKind::group) {
-                    continue;
-                }
-                rendered[column->name] = column->value(entry);
-            }
-            entries.push_back(std::move(rendered));
-        }
-        Json answer{{"entries", std::move(entries)}, {"more", page.more}};
-        if (page.located) {
-            answer["located"] = true;
-        }
-        return answer;
-    };
-
     dispatcher.on("catalogue.query",
-                  [&catalogue, read_query, render_page](const Json& params) -> core::Result<Json> {
+                  [&catalogue, read_query](const Json& params) -> core::Result<Json> {
                       auto request = read_query(params);
                       if (!request) {
                           return std::unexpected(std::move(request.error()));
@@ -383,23 +261,22 @@ void register_catalogue_methods(protocol::Dispatcher& dispatcher, Catalogue& cat
 
     // A page of a compiled query. This is what the library search box runs:
     // filter_paths answers which tracks match, this answers what to show.
-    dispatcher.on(
-        "catalogue.filter", [&catalogue, render_page](const Json& params) -> core::Result<Json> {
-            auto source = required_string(params, "query");
-            if (!source) {
-                return std::unexpected(std::move(source.error()));
-            }
-            auto compiled = query::compile_tkq(*source);
-            if (!compiled) {
-                return std::unexpected(std::move(compiled.error()));
-            }
-            auto page = catalogue.filter(*compiled, params.value("offset", std::size_t{0}),
-                                         params.value("limit", std::size_t{200}));
-            if (!page) {
-                return std::unexpected(std::move(page.error()));
-            }
-            return render_page(*page, params);
-        });
+    dispatcher.on("catalogue.filter", [&catalogue](const Json& params) -> core::Result<Json> {
+        auto source = required_string(params, "query");
+        if (!source) {
+            return std::unexpected(std::move(source.error()));
+        }
+        auto compiled = query::compile_tkq(*source);
+        if (!compiled) {
+            return std::unexpected(std::move(compiled.error()));
+        }
+        auto page = catalogue.filter(*compiled, params.value("offset", std::size_t{0}),
+                                     params.value("limit", std::size_t{200}));
+        if (!page) {
+            return std::unexpected(std::move(page.error()));
+        }
+        return render_page(*page, params);
+    });
 
     dispatcher.on("catalogue.filter_paths", [&catalogue](const Json& params) -> core::Result<Json> {
         auto source = required_string(params, "query");
@@ -611,19 +488,18 @@ void register_catalogue_methods(protocol::Dispatcher& dispatcher, Catalogue& cat
                 source.source.source_reference = std::move(*raw);
                 if (const auto revision = value.find("revision");
                     revision != value.end() && revision->is_array() && revision->size() == 5U) {
-                    source.source.source_revision = core::LocalSourceRevision{
-                        .device = (*revision)[0].get<std::uint64_t>(),
-                        .inode = (*revision)[1].get<std::uint64_t>(),
-                        .size = (*revision)[2].get<std::uint64_t>(),
-                        .modification_time_seconds = (*revision)[3].get<std::int64_t>(),
-                        .modification_time_nanoseconds = (*revision)[4].get<std::int64_t>()};
+                    auto decoded = wire::decode_revision(*revision);
+                    if (!decoded) {
+                        return std::unexpected(bad_params("invalid source revision", "sources"));
+                    }
+                    source.source.source_revision = *decoded;
                 }
                 if (const auto selection = value.find("selection");
                     selection != value.end() && selection->is_object()) {
-                    persistence::ListItemSourceSelection chosen;
+                    formats::AudioSourceSelection chosen;
                     if (const auto stream = selection->find("stream");
                         stream != selection->end() && stream->is_number_integer()) {
-                        chosen.audio_stream_index = stream->get<int>();
+                        chosen.stream_index = stream->get<int>();
                     }
                     if (const auto subsong = selection->find("subsong");
                         subsong != selection->end() && subsong->is_number_integer()) {
@@ -633,7 +509,7 @@ void register_catalogue_methods(protocol::Dispatcher& dispatcher, Catalogue& cat
                 }
                 if (const auto segment = value.find("segment");
                     segment != value.end() && segment->is_object()) {
-                    persistence::ListItemSegment span;
+                    formats::SampleRange span;
                     span.start_sample = segment->value("start", std::int64_t{0});
                     if (const auto end = segment->find("end");
                         end != segment->end() && end->is_number_integer()) {
@@ -659,20 +535,9 @@ void register_catalogue_methods(protocol::Dispatcher& dispatcher, Catalogue& cat
     // next scan. The count comes as a one-element list, so a client that
     // sends a long list in parts joins the answers like any other.
     dispatcher.on("catalogue.refresh", [&catalogue](const Json& params) -> core::Result<Json> {
-        const auto paths = params.find("paths");
-        if (paths == params.end() || !paths->is_array()) {
-            return std::unexpected(bad_params("paths must be a list", "paths"));
-        }
-        std::vector<std::string> raw_paths;
-        raw_paths.reserve(paths->size());
-        for (const auto& encoded : *paths) {
-            auto decoded = encoded.is_string()
-                               ? protocol::decode_raw_path(encoded.get<std::string>())
-                               : core::Result<std::string>{};
-            if (!encoded.is_string() || !decoded) {
-                return std::unexpected(bad_params("a path is not an encoded path", "paths"));
-            }
-            raw_paths.push_back(std::move(*decoded));
+        auto raw_paths = track_paths(params);
+        if (!raw_paths) {
+            return std::unexpected(std::move(raw_paths.error()));
         }
         // A watcher's reports -- melody-watch's -- with
         // changed_only: a file indexed as it is now is not read again.
@@ -681,7 +546,7 @@ void register_catalogue_methods(protocol::Dispatcher& dispatcher, Catalogue& cat
             return std::unexpected(bad_params("changed_only is true or false", "changed_only"));
         }
         auto refreshed = catalogue.refresh(
-            raw_paths, {}, changed_only != params.end() && changed_only->get<bool>());
+            *raw_paths, {}, changed_only != params.end() && changed_only->get<bool>());
         if (!refreshed) {
             return std::unexpected(std::move(refreshed.error()));
         }
@@ -694,62 +559,62 @@ void register_catalogue_methods(protocol::Dispatcher& dispatcher, Catalogue& cat
     //   name}], tracks: [entry]}
     // Without a path it is the library's own folders, with no parent; a
     // library folder's parent is null too, which is the way back to them.
-    dispatcher.on(
-        "catalogue.folder", [&catalogue, render_page](const Json& params) -> core::Result<Json> {
-            const auto roots = catalogue.roots();
-            if (!roots) {
-                return std::unexpected(roots.error());
-            }
-            const auto given = params.find("path");
-            if (given == params.end() || given->is_null()) {
-                auto listed = Json::array();
-                for (const auto& root : *roots) {
-                    listed.push_back(Json{{"path", protocol::encode_raw_path(root.raw_path)},
-                                          {"name", protocol::displayable_text(root.raw_path)}});
-                }
-                return Json{{"path", nullptr},
-                            {"name", ""},
-                            {"parent", nullptr},
-                            {"folders", std::move(listed)},
-                            {"tracks", Json::array()}};
-            }
-            if (!given->is_string()) {
-                return std::unexpected(bad_params("path is an encoded path", "path"));
-            }
-            auto decoded = protocol::decode_raw_path(given->get<std::string>());
-            if (!decoded || decoded->empty()) {
-                return std::unexpected(bad_params("path is an encoded path", "path"));
-            }
-            auto here = std::filesystem::path{*decoded}.lexically_normal();
-            if (here.native().size() > 1U && here.native().back() == '/') {
-                here = here.parent_path();
-            }
-            auto folder = catalogue.folder(here.native());
-            if (!folder) {
-                return std::unexpected(std::move(folder.error()));
-            }
+    dispatcher.on("catalogue.folder", [&catalogue](const Json& params) -> core::Result<Json> {
+        const auto roots = catalogue.roots();
+        if (!roots) {
+            return std::unexpected(roots.error());
+        }
+        const auto given = params.find("path");
+        if (given == params.end() || given->is_null()) {
             auto listed = Json::array();
-            for (const auto& name : folder->folders) {
-                listed.push_back(Json{{"path", protocol::encode_raw_path((here / name).native())},
-                                      {"name", protocol::displayable_text(name)}});
+            for (const auto& root : *roots) {
+                listed.push_back(Json{{"path", protocol::encode_raw_path(root.raw_path)},
+                                      {"name", protocol::displayable_text(root.raw_path)}});
             }
-            const auto is_root =
-                std::ranges::any_of(*roots, [&here](const persistence::LibraryRoot& root) {
-                    return std::filesystem::path{root.raw_path}.lexically_normal() == here;
-                });
-            const auto parent = here.parent_path();
-            const auto page = render_page(
-                persistence::LibraryPage{.entries = std::move(folder->tracks), .more = false},
-                Json::object());
-            return Json{{"path", protocol::encode_raw_path(here.native())},
-                        {"name", protocol::displayable_text(is_root ? here.native()
-                                                                    : here.filename().native())},
-                        {"parent", is_root || parent == here
-                                       ? Json(nullptr)
-                                       : Json(protocol::encode_raw_path(parent.native()))},
+            return Json{{"path", nullptr},
+                        {"name", ""},
+                        {"parent", nullptr},
                         {"folders", std::move(listed)},
-                        {"tracks", page.value("entries", Json::array())}};
-        });
+                        {"tracks", Json::array()}};
+        }
+        if (!given->is_string()) {
+            return std::unexpected(bad_params("path is an encoded path", "path"));
+        }
+        auto decoded = protocol::decode_raw_path(given->get<std::string>());
+        if (!decoded || decoded->empty()) {
+            return std::unexpected(bad_params("path is an encoded path", "path"));
+        }
+        auto here = std::filesystem::path{*decoded}.lexically_normal();
+        if (here.native().size() > 1U && here.native().back() == '/') {
+            here = here.parent_path();
+        }
+        auto folder = catalogue.folder(here.native());
+        if (!folder) {
+            return std::unexpected(std::move(folder.error()));
+        }
+        auto listed = Json::array();
+        for (const auto& name : folder->folders) {
+            listed.push_back(Json{{"path", protocol::encode_raw_path((here / name).native())},
+                                  {"name", protocol::displayable_text(name)}});
+        }
+        const auto is_root =
+            std::ranges::any_of(*roots, [&here](const persistence::LibraryRoot& root) {
+                return std::filesystem::path{root.raw_path}.lexically_normal() == here;
+            });
+        const auto parent = here.parent_path();
+        auto page = render_page(
+            persistence::LibraryPage{.entries = std::move(folder->tracks), .more = false},
+            Json::object());
+        Json answer{{"path", protocol::encode_raw_path(here.native())},
+                    {"name", protocol::displayable_text(is_root ? here.native()
+                                                                : here.filename().native())},
+                    {"parent", is_root || parent == here
+                                   ? Json(nullptr)
+                                   : Json(protocol::encode_raw_path(parent.native()))}};
+        answer["folders"] = std::move(listed);
+        answer["tracks"] = std::move(page.at("entries"));
+        return answer;
+    });
 
     // What is indexed under a folder, for melody-watch to compare
     // with what the folder holds on its own machine. Paged by path:

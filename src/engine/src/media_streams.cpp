@@ -16,10 +16,6 @@
 namespace trackknife::engine {
 namespace {
 
-[[nodiscard]] core::Error refused(core::ErrorCode code, std::string message) {
-    return core::Error{.code = code, .message = std::move(message), .context = {}};
-}
-
 [[nodiscard]] bool same(const std::string_view left, const std::string_view right) {
     return left.size() == right.size() &&
            CRYPTO_memcmp(left.data(), right.data(), left.size()) == 0;
@@ -33,12 +29,10 @@ namespace {
 
 } // namespace
 
-MediaStreams::MediaStreams(std::string agent_token, Holds holds, TranscodeCache* cache)
-    : agent_token_(std::move(agent_token)), holds_(std::move(holds)), cache_(cache) {
+MediaStreams::MediaStreams(TranscodeCache* cache) : cache_(cache) {
     if (RAND_bytes(key_.data(), static_cast<int>(key_.size())) != 1) {
         // No randomness is no tickets: a key nobody knows, not a known one.
         key_.fill(0);
-        agent_token_.clear();
     }
 }
 
@@ -64,6 +58,12 @@ std::string MediaStreams::ticket(const output::StreamRequest& request,
     return signed_text + "&ticket=" + signature(signed_text);
 }
 
+void MediaStreams::grant(std::string token, Holds holds) {
+    const std::lock_guard guard{agents_mutex_};
+    if (!token.empty())
+        agents_.insert_or_assign(std::move(token), std::move(holds));
+}
+
 core::Result<std::string> MediaStreams::resolve(const std::string_view query) const {
     auto request = output::parse_stream_query(query);
     if (!request) {
@@ -71,11 +71,21 @@ core::Result<std::string> MediaStreams::resolve(const std::string_view query) co
     }
     const auto token = output::query_value(query, "token");
     const auto ticket = output::query_value(query, "ticket");
-    if (token && !agent_token_.empty() && same(*token, agent_token_)) {
+    Holds authorized;
+    if (token) {
+        const std::lock_guard guard{agents_mutex_};
+        for (const auto& [expected, check] : agents_) {
+            if (same(*token, expected)) {
+                authorized = check;
+                break;
+            }
+        }
+    }
+    if (authorized) {
         // Not being played is the same answer as not existing: the token
         // opens what the engine plays, and says nothing about anything else.
-        if (!holds_(request->raw_path)) {
-            return std::unexpected(refused(core::ErrorCode::not_found, "not being played"));
+        if (!authorized(request->raw_path)) {
+            return core::fail(core::ErrorCode::not_found, "not being played");
         }
     } else if (ticket) {
         const auto expires = output::query_value(query, "expires").value_or("");
@@ -83,19 +93,17 @@ core::Result<std::string> MediaStreams::resolve(const std::string_view query) co
         const auto parsed = std::from_chars(expires.data(), expires.data() + expires.size(), until);
         const auto signed_text = output::stream_query(*request) + "&expires=" + expires;
         if (parsed.ec != std::errc{} || !same(*ticket, signature(signed_text))) {
-            return std::unexpected(
-                refused(core::ErrorCode::unauthorized, "not a ticket this engine signed"));
+            return core::fail(core::ErrorCode::unauthorized, "not a ticket this engine signed");
         }
         if (until < now_seconds()) {
-            return std::unexpected(
-                refused(core::ErrorCode::unauthorized, "the ticket has expired"));
+            return core::fail(core::ErrorCode::unauthorized, "the ticket has expired");
         }
     } else {
-        return std::unexpected(refused(core::ErrorCode::unauthorized, "no token or ticket"));
+        return core::fail(core::ErrorCode::unauthorized, "no token or ticket");
     }
     if (request->artwork) {
         if (!cache_) {
-            return std::unexpected(refused(core::ErrorCode::unsupported, "no artwork cache"));
+            return core::fail(core::ErrorCode::unsupported, "no artwork cache");
         }
         auto cover = cache_->artwork(request->raw_path);
         if (!cover) {
@@ -107,8 +115,7 @@ core::Result<std::string> MediaStreams::resolve(const std::string_view query) co
         return request->raw_path;
     }
     if (cache_ == nullptr) {
-        return std::unexpected(
-            refused(core::ErrorCode::unsupported, "this engine converts nothing"));
+        return core::fail(core::ErrorCode::unsupported, "this engine converts nothing");
     }
     auto converted = cache_->ensure(TranscodeSource{.raw_path = request->raw_path,
                                                     .selection = request->selection,
@@ -127,13 +134,11 @@ void register_stream_methods(protocol::Dispatcher& dispatcher, const MediaStream
         [&streams, &catalogue, port](const protocol::Json& params) -> core::Result<protocol::Json> {
             const auto encoded = params.find("path");
             if (encoded == params.end() || !encoded->is_string()) {
-                return std::unexpected(
-                    refused(core::ErrorCode::invalid_argument, "a path is required"));
+                return core::fail(core::ErrorCode::invalid_argument, "a path is required");
             }
             auto raw_path = protocol::decode_raw_path(encoded->get<std::string>());
             if (!raw_path) {
-                return std::unexpected(
-                    refused(core::ErrorCode::invalid_argument, "path is not an encoded path"));
+                return core::fail(core::ErrorCode::invalid_argument, "path is not an encoded path");
             }
             persistence::LibraryQuery lookup;
             lookup.kind = persistence::LibraryEntryKind::track;
@@ -144,8 +149,7 @@ void register_stream_methods(protocol::Dispatcher& dispatcher, const MediaStream
                 return std::unexpected(std::move(found.error()));
             }
             if (found->entries.empty()) {
-                return std::unexpected(
-                    refused(core::ErrorCode::not_found, "not a track in the library"));
+                return core::fail(core::ErrorCode::not_found, "not a track in the library");
             }
             output::StreamRequest request{
                 .raw_path = std::move(*raw_path), .format = {}, .selection = {}, .segment = {}};

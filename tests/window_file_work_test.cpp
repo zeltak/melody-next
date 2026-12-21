@@ -2,6 +2,8 @@
 
 // The window test: file work: renames, moves, preparation and recovery.
 
+#include "trackknife/engine/remote_file_work.hpp"
+#include "trackknife/persistence/saved_transformation.hpp"
 #include "window_test.hpp"
 
 #include "trackknife/core/engine_state.hpp"
@@ -64,7 +66,7 @@ void BenchMainWindowTest::FileWork::aMovedAlbumGetsItsFolderCoverWhereItMoved() 
     window.show();
     QTRY_VERIFY(window.workspace_->lists_restored_);
     bool layout_saved = false;
-    window.workspace_->persistence_->saveOutputLayoutProfile(
+    window.workspace_->preset_service_->saveOutputLayoutProfile(
         persistence::SavedOutputLayoutProfile{
             .id = core::StableId::random(),
             .profile =
@@ -158,7 +160,7 @@ void BenchMainWindowTest::FileWork::metadataRenameMovesTheFileAndItsRow() {
     window.show();
     QTRY_VERIFY(window.workspace_->lists_restored_);
     bool layout_saved = false;
-    window.workspace_->persistence_->saveOutputLayoutProfile(
+    window.workspace_->preset_service_->saveOutputLayoutProfile(
         persistence::SavedOutputLayoutProfile{
             .id = core::StableId::random(),
             .profile =
@@ -474,6 +476,15 @@ void BenchMainWindowTest::FileWork::namingLayoutsAreMelodys() {
         [&saved](const QString& error) { saved = error.isEmpty(); });
     QTRY_VERIFY(saved);
     QTRY_VERIFY_WITH_TIMEOUT(std::ranges::contains(kept(), std::string{"Mine"}), 5'000);
+    for (const auto& load : {window.workspace_->convertProfiles(),
+                             window.workspace_->buildOutputProfileStore().load}) {
+        bool loaded = false;
+        load([&](auto layouts, auto, const QString& error) {
+            loaded = error.isEmpty() &&
+                     std::ranges::contains(layouts, id, &persistence::SavedOutputLayoutProfile::id);
+        });
+        QTRY_VERIFY(loaded);
+    }
     // The engine keeps none: there is nothing to ask it for.
     auto client = protocol::Client::connect(protocol::Endpoint{
         .socket = engine_.socket().toStdString(), .host = {}, .port = 0, .token = {}});

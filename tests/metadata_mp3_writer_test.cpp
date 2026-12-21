@@ -892,7 +892,7 @@ void roundTripsApicArtworkEdits(const std::filesystem::path& fixture_directory) 
         .replacement_raw_path = replacement.native(),
         .added_role = trackknife::metadata::ArtworkRole::front,
         .added_description = {},
-        .replacement_embedded_source = std::nullopt,
+        .replacement_donor = std::nullopt,
     };
     const auto replace_plan = trackknife::metadata::revalidate_artwork_write_plan({replace_intent});
     CHECK(replace_plan.has_value() && replace_plan->ready());
@@ -900,7 +900,7 @@ void roundTripsApicArtworkEdits(const std::filesystem::path& fixture_directory) 
         return;
     }
     const auto replaced_path = directory.path() / "replaced.mp3";
-    const auto replaced = trackknife::metadata::prepare_mp3_artwork_write_copy(
+    const auto replaced = trackknife::metadata::prepare_qualified_artwork_write_copy(
         replace_plan->sources.front(), replaced_path.native());
     if (!replaced) {
         std::cerr << "replace: " << replaced.error().message << '\n';
@@ -912,6 +912,9 @@ void roundTripsApicArtworkEdits(const std::filesystem::path& fixture_directory) 
     CHECK(replaced->inventory.items.size() == 1U);
     CHECK(replaced->inventory.items[0].native_type == "Other");
     CHECK(replaced->inventory.items[0].description == "Secondary");
+    const auto reread =
+        trackknife::metadata::read_artwork_image_bytes(replaced->inventory.items[0].image_file());
+    CHECK(reread && *reread == read_bytes(replacement));
     CHECK(replaced->inventory.items[0].content_fingerprint !=
           inventory->items[0].content_fingerprint);
     CHECK(replaced->document.first_effective_value("title") ==
@@ -928,7 +931,7 @@ void roundTripsApicArtworkEdits(const std::filesystem::path& fixture_directory) 
     CHECK(add_plan.has_value() && add_plan->ready());
     if (add_plan && add_plan->ready()) {
         const auto added_path = directory.path() / "added.mp3";
-        const auto added = trackknife::metadata::prepare_mp3_artwork_write_copy(
+        const auto added = trackknife::metadata::prepare_qualified_artwork_write_copy(
             add_plan->sources.front(), added_path.native());
         if (!added) {
             std::cerr << "add: " << added.error().message << '\n';
@@ -950,7 +953,7 @@ void roundTripsApicArtworkEdits(const std::filesystem::path& fixture_directory) 
     CHECK(remove_plan.has_value() && remove_plan->ready());
     if (remove_plan && remove_plan->ready()) {
         const auto removed_path = directory.path() / "removed.mp3";
-        const auto removed = trackknife::metadata::prepare_mp3_artwork_write_copy(
+        const auto removed = trackknife::metadata::prepare_qualified_artwork_write_copy(
             remove_plan->sources.front(), removed_path.native());
         if (!removed) {
             std::cerr << "remove: " << removed.error().message << '\n';

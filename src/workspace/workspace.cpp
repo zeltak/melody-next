@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 #include "workspace/workspace.hpp"
+#include "trackknife/discovery/mdns.hpp"
+#include "workspace/plugin_triggers.hpp"
 
 #include "workspace/desktop_presence.hpp"
 #include "workspace/file_opening.hpp"
@@ -9,10 +11,12 @@
 #include "trackknife/core/engine_state.hpp"
 #include "trackknife/core/environment.hpp"
 #include "trackknife/persistence/list_types.hpp"
+#include "trackknife/persistence/saved_profiles.hpp"
 
 #include "bench/bench_main_window_helpers.hpp"
 #include "bench/dynamic_playlist_service.hpp"
 #include "bench/remote_engines.hpp"
+#include "workspace/preset_service.hpp"
 #include "workspace/startup.hpp"
 #include "workspace/tab_store.hpp"
 #include "workspace/workspace_view.hpp"
@@ -32,15 +36,14 @@ constexpr int persist_debounce_ms = 1'000;
 } // namespace
 
 Workspace::Workspace(QObject* parent)
-    : QObject(parent), desktop_(new DesktopPresence(*this)), opening_(new FileOpening(*this)),
-      outputs_(std::make_unique<OutputChoices>(*this)) {
+    : QObject(parent), desktop_(new DesktopPresence(*this)), triggers_(new PluginTriggers(*this)),
+      opening_(new FileOpening(*this)), outputs_(std::make_unique<OutputChoices>(*this)) {
     catalogue_work_.setMaxThreadCount(1);
     // This computer's engine is always the first link, connected
     // or not; remotes follow when configured.
     engines_.push_back(std::make_unique<EngineLink>());
     engines_.front()->key = EngineKey::local();
     // Up Next's rows, as every window shows them.
-    up_next_local_model_ = new LocalListModel(this);
     connect(&covers_, &CoverLoader::loaded, this, &Workspace::coverLoaded);
     // The playback modes and ReplayGain as they were left, whichever window.
     loadLocalPlaybackModes();
@@ -57,13 +60,7 @@ Workspace::~Workspace() {
 
 void Workspace::start() {
     isolateTestEngineState();
-    // Melody's presets are its own -- not the engine's database,
-    // which this window no longer opens -- shared with melody-cli.
-    database_path_ = core::presets_database_path();
-    std::error_code ignored;
-    std::filesystem::create_directories(database_path_.parent_path(), ignored);
     connectLocalEngine();
-    persistence_ = new ui::ListPersistenceService(database_path_, this);
     persistence_timer_ = new QTimer(this);
     persistence_timer_->setSingleShot(true);
     persistence_timer_->setInterval(persist_debounce_ms);
@@ -73,12 +70,13 @@ void Workspace::start() {
     });
     tab_store_ = std::make_unique<TabStore>();
     // The window keeps its tabs itself (TabStore).
-    persistence_->initialize([this](const QString& error) {
-        if (!error.isEmpty()) {
-            view_->showMessage(QStringLiteral("List restore failed: %1").arg(error), 5'000);
-        }
-        restoreFromTabStore();
-    });
+    preset_service_ =
+        new PresetService(core::presets_database_path(), this, [this](const QString& error) {
+            if (!error.isEmpty()) {
+                view_->showMessage(QStringLiteral("List restore failed: %1").arg(error), 5'000);
+            }
+            restoreFromTabStore();
+        });
 }
 
 void Workspace::restoreFromTabStore() {

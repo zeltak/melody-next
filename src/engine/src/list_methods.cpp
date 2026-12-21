@@ -2,10 +2,13 @@
 
 #include "trackknife/engine/list_methods.hpp"
 
-#include "trackknife/engine/catalogue.hpp"
+#include "trackknife/engine/local_catalogue.hpp"
+#include "trackknife/engine/outputs.hpp"
 #include "trackknife/engine/player.hpp"
+#include "trackknife/engine/revision_wire.hpp"
 #include "trackknife/engine/track_description.hpp"
 #include "trackknife/engine/workspace.hpp"
+#include "trackknife/output/source_wire.hpp"
 #include "trackknife/persistence/list_edits.hpp"
 #include "trackknife/protocol/message.hpp"
 #include "trackknife/query/tkq.hpp"
@@ -95,8 +98,9 @@ using protocol::Json;
     return text;
 }
 
-// A list item for an indexed track, named from the library.
-[[nodiscard]] persistence::EngineListItem item_of_track(persistence::LibraryTrackSnapshot track) {
+} // namespace
+[[nodiscard]] persistence::EngineListItem
+list_item_of_track(persistence::LibraryTrackSnapshot track) {
     const auto first = [&track](const char* field) {
         const auto found = track.facts.fields.find(field);
         return found == track.facts.fields.end() || found->second.empty()
@@ -119,56 +123,47 @@ using protocol::Json;
                                        .replay_gain = std::nullopt};
 }
 
-[[nodiscard]] Json item_json(const persistence::EngineListItem& item) {
+Json list_item_json(const persistence::EngineListItem& item, const ListItemForm form) {
+    const bool full = form == ListItemForm::reply;
     Json rendered{{"entry", item.entry_id.to_string()},
                   {"path", protocol::encode_raw_path(item.raw_path)},
-                  {"duration_ms", item.duration_ms ? Json(*item.duration_ms) : Json(nullptr)},
                   {"title", protocol::displayable_text(item.title)},
                   {"artist", protocol::displayable_text(item.artist)},
-                  {"album", protocol::displayable_text(item.album)},
-                  {"album_artist", protocol::displayable_text(item.album_artist)},
-                  {"date", protocol::displayable_text(item.date)}};
-    if (item.replay_gain) {
-        const auto& gain = *item.replay_gain;
-        const auto number = [](const std::optional<double>& value) {
-            return value ? Json(*value) : Json(nullptr);
-        };
-        rendered["replay_gain"] = Json{{"track_gain_db", number(gain.track_gain_db)},
-                                       {"track_peak", number(gain.track_peak)},
-                                       {"album_gain_db", number(gain.album_gain_db)},
-                                       {"album_peak", number(gain.album_peak)}};
+                  {"album", protocol::displayable_text(item.album)}};
+    if (full || !item.album_artist.empty()) {
+        rendered["album_artist"] = protocol::displayable_text(item.album_artist);
     }
-    rendered["logical"] = item.logical_reference
-                              ? Json(protocol::encode_raw_path(*item.logical_reference))
-                              : Json(nullptr);
-    rendered["segment"] =
-        item.segment
-            ? Json{{"start_sample", item.segment->start_sample},
-                   {"end_sample",
-                    item.segment->end_sample ? Json(*item.segment->end_sample) : Json(nullptr)}}
-            : Json(nullptr);
+    if (full || !item.date.empty()) {
+        rendered["date"] = protocol::displayable_text(item.date);
+    }
+    if (item.duration_ms && (full || *item.duration_ms >= 0)) {
+        rendered["duration_ms"] = *item.duration_ms;
+    } else if (full) {
+        rendered["duration_ms"] = nullptr;
+    }
+    if (item.replay_gain) {
+        rendered["replay_gain"] = output::gain_json(*item.replay_gain);
+    }
+    if (item.logical_reference) {
+        rendered["logical"] = protocol::encode_raw_path(*item.logical_reference);
+    } else if (full) {
+        rendered["logical"] = nullptr;
+    }
+    const auto missing = full ? output::MissingFields::null : output::MissingFields::omit;
+    if (item.segment) {
+        rendered["segment"] = output::segment_json(*item.segment, missing);
+    } else if (full) {
+        rendered["segment"] = nullptr;
+    }
     if (item.source_selection) {
-        const auto& selection = *item.source_selection;
-        rendered["selection"] =
-            Json{{"stream_index", selection.audio_stream_index ? Json(*selection.audio_stream_index)
-                                                               : Json(nullptr)},
-                 {"subsong_index",
-                  selection.subsong_index ? Json(*selection.subsong_index) : Json(nullptr)}};
-    } else {
-        rendered["selection"] = Json(nullptr);
+        rendered["selection"] = output::selection_json(*item.source_selection, missing);
+    } else if (full) {
+        rendered["selection"] = nullptr;
     }
     return rendered;
 }
 
-[[nodiscard]] std::optional<int> optional_int(const Json& object, const char* key) {
-    const auto found = object.find(key);
-    if (found == object.end() || !found->is_number_integer()) {
-        return std::nullopt;
-    }
-    return found->get<int>();
-}
-
-[[nodiscard]] core::Result<persistence::EngineListItem> item_from_json(const Json& value) {
+core::Result<persistence::EngineListItem> list_item_from_json(const Json& value) {
     if (!value.is_object()) {
         return std::unexpected(bad_params("each item must be an object", "items"));
     }
@@ -180,8 +175,7 @@ using protocol::Json;
     if (!raw_path) {
         return std::unexpected(bad_params("an item's path is not an encoded path", "items"));
     }
-    persistence::EngineListItem item;
-    item.raw_path = std::move(*raw_path);
+    core::StableId identity;
     if (const auto entry = value.find("entry"); entry != value.end() && !entry->is_null()) {
         if (!entry->is_string()) {
             return std::unexpected(bad_params("an item's entry is not an identity", "items"));
@@ -190,8 +184,26 @@ using protocol::Json;
         if (!parsed || parsed->is_nil()) {
             return std::unexpected(bad_params("an item's entry is not an identity", "items"));
         }
-        item.entry_id = *parsed;
+        identity = *parsed;
+    } else {
+        identity = core::StableId::random();
     }
+    auto fields = output::audio_fields(value);
+    if (!fields) {
+        return std::unexpected(std::move(fields.error()));
+    }
+    persistence::EngineListItem item{.entry_id = identity,
+                                     .raw_path = std::move(*raw_path),
+                                     .logical_reference = {},
+                                     .segment = fields->segment,
+                                     .source_selection = fields->selection,
+                                     .duration_ms = {},
+                                     .title = {},
+                                     .artist = {},
+                                     .album = {},
+                                     .album_artist = {},
+                                     .date = {},
+                                     .replay_gain = fields->replay_gain};
     if (const auto logical = value.find("logical");
         logical != value.end() && logical->is_string()) {
         auto decoded = protocol::decode_raw_path(logical->get<std::string>());
@@ -200,53 +212,26 @@ using protocol::Json;
         }
         item.logical_reference = std::move(*decoded);
     }
-    if (const auto segment = value.find("segment");
-        segment != value.end() && segment->is_object()) {
-        const auto start = segment->find("start_sample");
-        if (start == segment->end() || !start->is_number_integer()) {
-            return std::unexpected(bad_params("a segment needs start_sample", "items"));
-        }
-        item.segment = persistence::ListItemSegment{.start_sample = start->get<std::int64_t>(),
-                                                    .end_sample = std::nullopt};
-        if (const auto end = segment->find("end_sample");
-            end != segment->end() && end->is_number_integer()) {
-            item.segment->end_sample = end->get<std::int64_t>();
-        }
-    }
-    if (const auto selection = value.find("selection");
-        selection != value.end() && selection->is_object()) {
-        item.source_selection = persistence::ListItemSourceSelection{
-            .audio_stream_index = optional_int(*selection, "stream_index"),
-            .subsong_index = optional_int(*selection, "subsong_index")};
-    }
     if (const auto duration = value.find("duration_ms"); duration != value.end() &&
                                                          duration->is_number_integer() &&
                                                          duration->get<std::int64_t>() >= 0) {
         item.duration_ms = duration->get<std::int64_t>();
     }
-    item.title = value.value("title", std::string{});
-    item.artist = value.value("artist", std::string{});
-    item.album = value.value("album", std::string{});
-    item.album_artist = value.value("album_artist", std::string{});
-    item.date = value.value("date", std::string{});
-    if (const auto gain = value.find("replay_gain"); gain != value.end() && gain->is_object()) {
-        persistence::ListItemReplayGain read;
-        const auto number = [&gain](const char* member) -> std::optional<double> {
-            const auto found = gain->find(member);
-            return found != gain->end() && found->is_number() ? std::optional{found->get<double>()}
-                                                              : std::nullopt;
-        };
-        read.track_gain_db = number("track_gain_db");
-        read.track_peak = number("track_peak");
-        read.album_gain_db = number("album_gain_db");
-        read.album_peak = number("album_peak");
-        if (read != persistence::ListItemReplayGain{}) {
-            item.replay_gain = read;
+    for (const auto& [key, text] :
+         {std::pair{"title", &item.title}, std::pair{"artist", &item.artist},
+          std::pair{"album", &item.album}, std::pair{"album_artist", &item.album_artist},
+          std::pair{"date", &item.date}}) {
+        if (const auto field = value.find(key); field != value.end()) {
+            if (!field->is_string()) {
+                return std::unexpected(bad_params("an item's text must be a string", "items"));
+            }
+            field->get_to(*text);
         }
     }
     return item;
 }
 
+namespace {
 // A working list is a Trackknife tab now, not a list here.
 [[nodiscard]] core::Error working_refused() {
     return core::Error{.code = core::ErrorCode::unsupported,
@@ -255,76 +240,29 @@ using protocol::Json;
                        .context = {}};
 }
 
-[[nodiscard]] Json revision_json(const core::LocalSourceRevision& revision) {
-    return Json{{"device", revision.device},
-                {"inode", revision.inode},
-                {"size", revision.size},
-                {"seconds", revision.modification_time_seconds},
-                {"nanoseconds", revision.modification_time_nanoseconds}};
-}
-
-// A revision as revision_json gives it, under "revision".
-[[nodiscard]] std::optional<core::LocalSourceRevision> persistence_revision(const Json& value) {
-    const auto found = value.find("revision");
-    if (found == value.end() || !found->is_object()) {
-        return std::nullopt;
-    }
-    const auto unsigned_of = [&found](const char* key) -> std::optional<std::uint64_t> {
-        const auto at = found->find(key);
-        return at != found->end() && at->is_number_unsigned()
-                   ? std::optional{at->get<std::uint64_t>()}
-                   : std::nullopt;
-    };
-    const auto signed_of = [&found](const char* key) -> std::optional<std::int64_t> {
-        const auto at = found->find(key);
-        return at != found->end() && at->is_number_integer()
-                   ? std::optional{at->get<std::int64_t>()}
-                   : std::nullopt;
-    };
-    const auto device = unsigned_of("device");
-    const auto inode = unsigned_of("inode");
-    const auto size = unsigned_of("size");
-    const auto seconds = signed_of("seconds");
-    const auto nanoseconds = signed_of("nanoseconds");
-    if (!device || !inode || !size || !seconds || !nanoseconds) {
-        return std::nullopt;
-    }
-    return core::LocalSourceRevision{.device = *device,
-                                     .inode = *inode,
-                                     .size = *size,
-                                     .modification_time_seconds = *seconds,
-                                     .modification_time_nanoseconds = *nanoseconds};
-}
-
 // What the player plays for a list entry: the same identity, so a client
 // that shows the list can find the entry playing in it.
-[[nodiscard]] QueueEntry queue_entry(const persistence::EngineListItem& item) {
-    QueueEntry entry;
-    entry.entry_id = item.entry_id;
-    entry.source.raw_path = item.raw_path;
-    if (item.segment) {
-        entry.source.segment = formats::SampleRange{.start_sample = item.segment->start_sample,
-                                                    .end_sample = item.segment->end_sample};
+[[nodiscard]] QueueEntry queue_entry(persistence::EngineListItem item) {
+    return {.entry_id = item.entry_id,
+            .source = {.raw_path = std::move(item.raw_path),
+                       .selection = item.source_selection.value_or(formats::AudioSourceSelection{}),
+                       .segment = item.segment},
+            .duration_ms = item.duration_ms,
+            .group = {.album_artist = std::move(item.album_artist),
+                      .artist = std::move(item.artist),
+                      .album = std::move(item.album),
+                      .date = std::move(item.date)},
+            .title = std::move(item.title),
+            .replay_gain = item.replay_gain};
+}
+
+[[nodiscard]] std::vector<QueueEntry> queue_of(std::vector<persistence::EngineListItem> items) {
+    std::vector<QueueEntry> queue;
+    queue.reserve(items.size());
+    for (auto& item : items) {
+        queue.push_back(queue_entry(std::move(item)));
     }
-    if (item.source_selection) {
-        entry.source.selection =
-            formats::AudioSourceSelection{.stream_index = item.source_selection->audio_stream_index,
-                                          .subsong_index = item.source_selection->subsong_index};
-    }
-    entry.duration_ms = item.duration_ms;
-    entry.title = item.title;
-    entry.group.album_artist = item.album_artist;
-    entry.group.artist = item.artist;
-    entry.group.album = item.album;
-    entry.group.date = item.date;
-    if (item.replay_gain) {
-        entry.replay_gain =
-            formats::ReplayGainInfo{.track_gain_db = item.replay_gain->track_gain_db,
-                                    .track_peak = item.replay_gain->track_peak,
-                                    .album_gain_db = item.replay_gain->album_gain_db,
-                                    .album_peak = item.replay_gain->album_peak};
-    }
-    return entry;
+    return queue;
 }
 
 [[nodiscard]] core::Result<core::StableId> entry_of(const Json& value) {
@@ -363,7 +301,7 @@ using protocol::Json;
             return std::unexpected(bad_params("an edit gives its items in a list", "edits"));
         }
         for (const auto& each : list) {
-            auto item = item_from_json(each);
+            auto item = list_item_from_json(each);
             if (!item) {
                 return std::unexpected(std::move(item.error()));
             }
@@ -473,22 +411,21 @@ void register_queue_edit_methods(protocol::Dispatcher& dispatcher, Player& playe
                 }
                 return persistence::apply_list_edits(
                     queue, edits, [](const QueueEntry& entry) { return entry.entry_id; },
-                    [](const persistence::EngineListItem& item) { return queue_entry(item); });
+                    queue_entry);
             });
         if (!edited) {
             return std::unexpected(std::move(edited.error()));
         }
         if (!*edited) {
-            return std::unexpected(core::Error{.code = core::ErrorCode::conflict,
-                                               .message = "the queue plays another list",
-                                               .context = {}});
+            return core::fail(core::ErrorCode::conflict, "the queue plays another list");
         }
         return Json{{"queue_revision", player.state().queue_revision}};
     });
 }
 
 void register_list_methods(protocol::Dispatcher& dispatcher, Workspace& workspace, EventSink sink,
-                           Player& player, const LocalCatalogue* catalogue) {
+                           Player& player, const LocalCatalogue* catalogue,
+                           const Outputs* outputs) {
     // Every client hears of every change, so a list open in two places is
     // refreshed -- or, with unsaved edits, flagged -- in both.
     const auto changed = [sink](const persistence::EngineListSummary* summary,
@@ -518,23 +455,19 @@ void register_list_methods(protocol::Dispatcher& dispatcher, Workspace& workspac
             return std::unexpected(std::move(list.error()));
         }
         if (!*list) {
-            return std::unexpected(
-                core::Error{.code = core::ErrorCode::not_found,
-                            .message = "there is no such list",
-                            .context = {{.key = "id", .value = id->to_string()}}});
+            return core::fail(core::ErrorCode::not_found, "there is no such list",
+                              {{.key = "id", .value = id->to_string()}});
         }
         auto rendered = summary_json((*list)->summary);
         auto items = Json::array();
         for (const auto& item : (*list)->items) {
-            items.push_back(item_json(item));
+            items.push_back(list_item_json(item));
         }
         // With a format, each item also as one line of text.
         if (const auto format = params.find("format"); format != params.end()) {
             if (!format->is_string()) {
-                return std::unexpected(
-                    core::Error{.code = core::ErrorCode::invalid_argument,
-                                .message = "a format is a string",
-                                .context = {{.key = "param", .value = "format"}}});
+                return core::fail(core::ErrorCode::invalid_argument, "a format is a string",
+                                  {{.key = "param", .value = "format"}});
             }
             std::vector<Catalogue::EntryToFormat> entries;
             entries.reserve((*list)->items.size());
@@ -595,7 +528,7 @@ void register_list_methods(protocol::Dispatcher& dispatcher, Workspace& workspac
         std::vector<persistence::EngineListItem> parsed;
         parsed.reserve(items->size());
         for (const auto& value : *items) {
-            auto item = item_from_json(value);
+            auto item = list_item_from_json(value);
             if (!item) {
                 return std::unexpected(std::move(item.error()));
             }
@@ -616,7 +549,8 @@ void register_list_methods(protocol::Dispatcher& dispatcher, Workspace& workspac
     // What changed, not the list again. The queue played from the
     // list follows it in the same request.
     dispatcher.on(
-        "list.edit", [&workspace, &player, changed](const Json& params) -> core::Result<Json> {
+        "list.edit",
+        [&workspace, &player, changed, outputs](const Json& params) -> core::Result<Json> {
             auto id = required_id(params);
             if (!id) {
                 return std::unexpected(std::move(id.error()));
@@ -667,7 +601,11 @@ void register_list_methods(protocol::Dispatcher& dispatcher, Workspace& workspac
             // The items come back only for a queue to follow: reading a long
             // list back for every batch it is made in would cost its length each
             // time.
-            const bool played = player.queue_list() == id->to_string();
+            auto following = outputs ? outputs->players() : std::vector<Player*>{&player};
+            std::erase_if(following, [&](Player* candidate) {
+                return candidate->queue_list() != id->to_string();
+            });
+            const bool played = !following.empty();
             auto edited = workspace.edit_engine_list(
                 *id, revision->get<std::uint64_t>(), parsed, now_ms(),
                 name ? std::optional<std::string_view>{*name} : std::nullopt, kind, played);
@@ -675,12 +613,12 @@ void register_list_methods(protocol::Dispatcher& dispatcher, Workspace& workspac
                 return std::unexpected(std::move(edited.error()));
             }
             if (played) {
-                std::vector<QueueEntry> entries;
-                entries.reserve(edited->items.size());
-                for (const auto& item : edited->items) {
-                    entries.push_back(queue_entry(item));
-                }
-                player.follow_list(id->to_string(), std::move(entries), fresh);
+                auto rows = queue_of(std::move(edited->items));
+                auto* last = following.back();
+                following.pop_back();
+                for (auto* candidate : following)
+                    candidate->follow_list(id->to_string(), rows, fresh);
+                last->follow_list(id->to_string(), std::move(rows), fresh);
             }
             changed(&edited->summary, *id);
             return summary_json(edited->summary);
@@ -806,9 +744,7 @@ void register_list_methods(protocol::Dispatcher& dispatcher, Workspace& workspac
         "list.from_query",
         [&workspace, catalogue, changed](const Json& params) -> core::Result<Json> {
             if (catalogue == nullptr) {
-                return std::unexpected(core::Error{.code = core::ErrorCode::unsupported,
-                                                   .message = "this engine has no library",
-                                                   .context = {}});
+                return core::fail(core::ErrorCode::unsupported, "this engine has no library");
             }
             const auto source = params.find("query");
             if (source == params.end() || !source->is_string()) {
@@ -836,7 +772,7 @@ void register_list_methods(protocol::Dispatcher& dispatcher, Workspace& workspac
             items.reserve(tracks->size());
             for (auto& track : *tracks) {
                 if (track) {
-                    items.push_back(item_of_track(std::move(*track)));
+                    items.push_back(list_item_of_track(std::move(*track)));
                 }
             }
             auto made =
@@ -902,7 +838,7 @@ void register_list_methods(protocol::Dispatcher& dispatcher, Workspace& workspac
                         ? protocol::decode_raw_path(value.at("path").get<std::string>())
                         : core::Result<std::string>{std::unexpected(core::Error{})};
                 const auto described =
-                    value.is_object() ? persistence_revision(value) : std::nullopt;
+                    value.is_object() ? wire::described_revision(value) : std::nullopt;
                 if (!path || !described) {
                     return std::unexpected(
                         bad_params("each item is a path with its revision", "items"));
@@ -919,7 +855,7 @@ void register_list_methods(protocol::Dispatcher& dispatcher, Workspace& workspac
                           {"moved", nullptr}};
                 if (const auto& now = (*moved)[index]) {
                     item["moved"] = Json{{"path", protocol::encode_raw_path(now->first)},
-                                         {"revision", revision_json(now->second)}};
+                                         {"revision", wire::describe_revision(now->second)}};
                 }
                 items.push_back(std::move(item));
             }
@@ -967,10 +903,9 @@ void register_list_methods(protocol::Dispatcher& dispatcher, Workspace& workspac
             return std::unexpected(std::move(list.error()));
         }
         if (!*list || (*list)->items.empty()) {
-            return std::unexpected(
-                core::Error{.code = core::ErrorCode::not_found,
-                            .message = *list ? "the list is empty" : "there is no such list",
-                            .context = {{.key = "id", .value = id->to_string()}}});
+            return core::fail(core::ErrorCode::not_found,
+                              *list ? "the list is empty" : "there is no such list",
+                              {{.key = "id", .value = id->to_string()}});
         }
         auto start = (*list)->items.front().entry_id;
         if (const auto entry = params.find("entry"); entry != params.end() && entry->is_string()) {
@@ -980,28 +915,17 @@ void register_list_methods(protocol::Dispatcher& dispatcher, Workspace& workspac
             }
             start = *parsed;
         }
-        std::vector<QueueEntry> queue;
-        queue.reserve((*list)->items.size());
-        for (const auto& item : (*list)->items) {
-            queue.push_back(queue_entry(item));
-        }
         // The queue knows its list, for the list's continuation.
-        player.replace_queue(std::move(queue), id->to_string());
+        if (!player.replace_queue(queue_of(std::move((*list)->items)), id->to_string(), {},
+                                  params.value("require_empty", false)))
+            return core::fail(
+                core::ErrorCode::conflict,
+                "Another controller started a queue here. Check it before replacing it.");
         if (auto played = player.play_entry(start); !played) {
             return std::unexpected(std::move(played.error()));
         }
         return Json{{"playing", start.to_string()}};
     });
-}
-
-Json list_item_json(const persistence::EngineListItem& item) { return item_json(item); }
-
-core::Result<persistence::EngineListItem> list_item_from_json(const Json& value) {
-    return item_from_json(value);
-}
-
-persistence::EngineListItem list_item_of_track(persistence::LibraryTrackSnapshot track) {
-    return item_of_track(std::move(track));
 }
 
 } // namespace trackknife::engine

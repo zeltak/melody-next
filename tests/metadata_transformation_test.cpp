@@ -121,6 +121,33 @@ void orderedChainsSeeEarlierActionsAndCurrentDraft() {
     CHECK(draft.patch(0U, artist)->values == (std::vector<std::string>{"Draft Artist"}));
 }
 
+void aRemovedFieldStaysAbsentWhenFileAndGridOrdersDiffer() {
+    using namespace trackknife::metadata;
+    const std::array<std::string_view, 2> preferred{"Title", "Artist"};
+    auto baseline = StagedMetadataSelection::create(
+        {StagedMetadataSource{
+            .raw_path = "/music/reversed.flac",
+            .source_revision = std::nullopt,
+            .baseline = {.fields = {field("ARTIST", {"A"}), field("TITLE", {"Old"})},
+                         .unsupported_native_objects = {}}}},
+        preferred);
+    CHECK(baseline.has_value());
+    if (!baseline) {
+        return;
+    }
+    StagedMetadataPatchSet draft;
+    CHECK(draft.remove_field(*baseline, 0U, *baseline->field_index("title")).value_or(false));
+    const MetadataTransformationChain chain{
+        .schema_version = 1U,
+        .name = "Restore the title",
+        .actions = {MetadataSetValuesAction{.target_field = "Title", .values = {"Old"}}},
+    };
+    const auto plan =
+        plan_metadata_transformation(*baseline, draft, std::array{std::size_t{0U}}, chain);
+    CHECK(plan && plan->cells.size() == 1U && !plan->cells.front().before &&
+          plan->cells.front().after == std::optional<std::vector<std::string>>{{"Old"}});
+}
+
 void exactAddCopySplitAndJoinPreserveOrderedState() {
     using namespace trackknife::metadata;
     const auto baseline = selection();
@@ -293,6 +320,31 @@ void copyReadsAFreeformSource() {
         CHECK(preview->cells[0].canonical_field == "comment");
         CHECK(preview->cells[0].after == (std::optional<std::vector<std::string>>{{"4", "extra"}}));
     }
+
+    const auto native = created->exact_native_field_index("strangetag");
+    CHECK(native.has_value());
+    if (!native) {
+        return;
+    }
+    StagedMetadataPatchSet edits;
+    CHECK(edits.replace_values(*created, 0U, *native, {"A:B", "C:D"}).value_or(false));
+    const MetadataTransformationChain capture{
+        .name = "Repeated capture from the draft",
+        .actions = {MetadataCaptureValuesAction{.dialect = {},
+                                                .source_kind = MetadataCaptureSourceKind::field,
+                                                .source = "STRANGETAG",
+                                                .pattern = "%artist%:%ARTIST%"}}};
+    const auto combined = plan_metadata_transformation(*created, edits, items, capture);
+    CHECK(combined && combined->cells.size() == 1U);
+    if (combined && combined->cells.size() == 1U) {
+        CHECK(combined->cells[0].display_field == "artist");
+        CHECK(combined->cells[0].after ==
+              (std::optional<std::vector<std::string>>{{"A", "B", "C", "D"}}));
+    }
+    MetadataTransformationLimits limits;
+    limits.values_per_cell = 3U;
+    const auto limited = plan_metadata_transformation(*created, edits, items, capture, {}, limits);
+    CHECK(!limited && limited.error().code == trackknife::core::ErrorCode::limit_exceeded);
 }
 
 void fieldListsRemoveOnlyPreviewedMetadata() {
@@ -1100,6 +1152,7 @@ void plansRejectInvalidDialectInputLimitsAndCancellation() {
 
 int main() {
     orderedChainsSeeEarlierActionsAndCurrentDraft();
+    aRemovedFieldStaysAbsentWhenFileAndGridOrdersDiffer();
     exactAddCopySplitAndJoinPreserveOrderedState();
     ratingsConvertIntoTheRatingTag();
     copyReadsAFreeformSource();

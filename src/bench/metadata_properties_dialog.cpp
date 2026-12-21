@@ -16,7 +16,6 @@
 #include "bench/metadata_text_section.hpp"
 #include "bench/metadata_transformation_dialog.hpp"
 #include "bench/preparation_feedback_dialog.hpp"
-#include "bench/settings_dialog.hpp"
 #include "bench/themed_icon.hpp"
 #include "bench/trackknife_style.hpp"
 
@@ -92,18 +91,6 @@ class EmptyStateListWidget final : public QListWidget {
 };
 
 } // namespace
-
-SettingsDialog::Page settingsPage(const TaggerSession::SettingsPage page) {
-    switch (page) {
-    case TaggerSession::SettingsPage::naming:
-        return SettingsDialog::Page::naming;
-    case TaggerSession::SettingsPage::covers:
-        return SettingsDialog::Page::covers;
-    case TaggerSession::SettingsPage::replaygain:
-        return SettingsDialog::Page::replaygain;
-    }
-    return SettingsDialog::Page::naming;
-}
 
 MetadataPropertiesDialog::MetadataPropertiesDialog(
     const std::size_t requested_item_count, MetadataPropertiesSourceReader source_reader,
@@ -186,18 +173,20 @@ MetadataPropertiesDialog::MetadataPropertiesDialog(
     // Selection summary and the read-only technical summary
     // share one header row; the technical text clips instead of wrapping
     // (full text in the tooltip) so it never adds rows or width.
-    technical_status_ = new QLabel(this);
-    technical_status_->setObjectName(QStringLiteral("bench-metadata-technical"));
-    technical_status_->setTextInteractionFlags(Qt::TextSelectableByMouse);
-    technical_status_->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
-    technical_status_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    auto* technical_status = new QLabel(this);
+    connect(session_, &TaggerSession::technicalChanged, technical_status, &QLabel::setText);
+    connect(session_, &TaggerSession::technicalChanged, technical_status, &QWidget::setToolTip);
+    technical_status->setObjectName(QStringLiteral("bench-metadata-technical"));
+    technical_status->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    technical_status->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    technical_status->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     {
         auto font = summary_->font();
         font.setBold(true);
         summary_->setFont(font);
-        auto quiet = technical_status_->palette();
+        auto quiet = technical_status->palette();
         quiet.setColor(QPalette::WindowText, TrackknifeStyle::dim(quiet));
-        technical_status_->setPalette(quiet);
+        technical_status->setPalette(quiet);
     }
     auto* header = new Band(Band::Edge::bottom, this);
     header->setObjectName(QStringLiteral("bench-metadata-header"));
@@ -205,9 +194,9 @@ MetadataPropertiesDialog::MetadataPropertiesDialog(
     header_row->setContentsMargins(TrackknifeStyle::gap_large, 10, TrackknifeStyle::gap_large, 10);
     header_row->setSpacing(12);
     summary_->setParent(header);
-    technical_status_->setParent(header);
+    technical_status->setParent(header);
     header_row->addWidget(summary_);
-    header_row->addWidget(technical_status_, 1);
+    header_row->addWidget(technical_status, 1);
     root_layout_->addWidget(header);
 
     read_only_ = new QLabel(this);
@@ -359,7 +348,7 @@ MetadataPropertiesDialog::MetadataPropertiesDialog(
 
     // Profile management lives in Settings; these open it.
     connect(manage_layouts_button, &QPushButton::clicked, this,
-            [this] { emit openSettingsRequested(SettingsDialog::Page::naming); });
+            [this] { emit openSettingsRequested(SettingsPage::naming); });
     connect(manage_destinations_button, &QPushButton::clicked, this,
             [this] { emit openDestinationsRequested(); });
 
@@ -609,18 +598,16 @@ MetadataPropertiesDialog::MetadataPropertiesDialog(
     connect(session_, &TaggerSession::feedbackRequested, this,
             &MetadataPropertiesDialog::showPreparationFeedback);
     connect(session_, &TaggerSession::folderImagesReviewRequested, this,
-            [this](std::vector<metadata::FolderImageWritePlan> images) {
-                reviewFolderImages(this, images, [session = QPointer{session_}] {
+            [this](const std::vector<QStringList>& rows) {
+                reviewFolderImages(this, rows, [session = QPointer{session_}](bool accepted) {
                     if (session) {
-                        session->folderImagesReviewed(true);
+                        session->folderImagesReviewed(accepted);
                     }
                 });
             });
     connect(session_, &TaggerSession::closeRequested, this, &QDialog::close);
     connect(session_, &TaggerSession::openSettingsRequested, this,
-            [this](const TaggerSession::SettingsPage page) {
-                emit openSettingsRequested(settingsPage(page));
-            });
+            &MetadataPropertiesDialog::openSettingsRequested);
     connect(session_, &TaggerSession::openDestinationsRequested, this,
             &MetadataPropertiesDialog::openDestinationsRequested);
     connect(session_, &TaggerSession::statusMessage, this,
@@ -655,8 +642,6 @@ void MetadataPropertiesDialog::sync() {
     read_only_->setTextFormat(session.statusRich() ? Qt::RichText : Qt::PlainText);
     read_only_->setText(session.status());
     read_only_->setToolTip(session.unreadableDetails());
-    technical_status_->setText(session.technical());
-    technical_status_->setToolTip(session.technical());
     apply_summary_->setText(session.applySummary());
     if (loading_ != nullptr) {
         loading_->setText(session.loadingText());
@@ -797,6 +782,31 @@ void MetadataPropertiesDialog::rebuildFieldLayouts() {
 void MetadataPropertiesDialog::reloadOutputProfiles() { session_->reloadOutputProfiles(); }
 
 QTableView* MetadataPropertiesDialog::fileListView() { return file_list_; }
+
+void MetadataPropertiesDialog::enableStandaloneActions(QObject* file_drop_filter) {
+    auto* open = buttons_->addButton(tr("Open…"), QDialogButtonBox::ActionRole);
+    open->setAutoDefault(false);
+    open->setShortcut(QKeySequence::Open);
+    connect(open, &QPushButton::clicked, this, &MetadataPropertiesDialog::openFilesRequested);
+    auto* settings = buttons_->addButton(tr("Settings…"), QDialogButtonBox::ActionRole);
+    settings->setObjectName(QStringLiteral("tagger-settings"));
+    settings->setAutoDefault(false);
+    connect(settings, &QPushButton::clicked, this,
+            [this] { emit openSettingsRequested(SettingsPage::file_operations); });
+
+    // The grid appears asynchronously. Only the file list takes a new
+    // selection. Artwork drops still belong to the artwork editor.
+    const auto enable = [this, file_drop_filter] {
+        auto* viewport = file_list_->viewport();
+        viewport->setAcceptDrops(true);
+        viewport->installEventFilter(file_drop_filter);
+    };
+    if (file_list_)
+        enable();
+    else
+        connect(session_, &TaggerSession::gridReady, file_drop_filter, enable,
+                Qt::SingleShotConnection);
+}
 
 void MetadataPropertiesDialog::buildGrid() {
     auto* grid_model = session_->gridModel();
@@ -959,7 +969,7 @@ void MetadataPropertiesDialog::buildGrid() {
     connect(artwork_section_, &MetadataArtworkSection::openArtworkRequested, this,
             [this] { metadata_sections_->setCurrentWidget(artwork_section_); });
     connect(artwork_section_, &MetadataArtworkSection::coverSettingsRequested, this,
-            [this] { emit openSettingsRequested(SettingsDialog::Page::covers); });
+            [this] { emit openSettingsRequested(SettingsPage::covers); });
     artwork_section_->setActive(true);
     artwork_section_->setUnifiedApply(static_cast<bool>(session_->services().plan_applier_factory));
     artwork_section_->setMutationServices(session_->artworkApplierFactory(),
@@ -1566,6 +1576,27 @@ void MetadataPropertiesDialog::closeEvent(QCloseEvent* event) {
     }
     persistLayoutState();
     event->accept();
+}
+
+MetadataPropertiesDialog* createTaggerWindow(std::size_t selected_row_count,
+                                             MetadataPropertiesSourceReader reader,
+                                             TaggerOpening opening, QWidget* parent) {
+    auto* properties = new MetadataPropertiesDialog(
+        selected_row_count, std::move(reader), taggerFields(), std::move(opening.services), parent);
+    // Observable for tests and diagnostics: which did the work.
+    properties->setProperty("trackknife-file-work", QStringLiteral("engine"));
+    properties->setArtworkMutationServices(std::move(opening.artwork_applier),
+                                           std::move(opening.artwork_observer));
+    properties->setWindowFlags(Qt::Window);
+    // The dialog titles itself "Edit tags"; the selection size is appended so
+    // several open taggers stay tellable apart in a window list.
+    properties->setWindowTitle(
+        QStringLiteral("%1 · %2 %3")
+            .arg(properties->windowTitle())
+            .arg(selected_row_count)
+            .arg(selected_row_count == 1U ? QStringLiteral("track") : QStringLiteral("tracks")));
+    properties->setAttribute(Qt::WA_DeleteOnClose);
+    return properties;
 }
 
 } // namespace trackknife::bench

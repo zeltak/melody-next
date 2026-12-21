@@ -2,26 +2,20 @@
 
 #pragma once
 
+#include "trackknife/persistence/saved_profiles.hpp"
+#include "trackknife/persistence/saved_transformation.hpp"
 #include "workspace/keep_awake.hpp"
+#include "workspace/settings_page.hpp"
+#include "workspace/tagger_services.hpp"
 
-#include "bench/artwork_services.hpp"
-#include "bench/file_work_tools.hpp"
-#include "bench/musicbrainz_lookup.hpp"
-#include "bench/output_profile_store.hpp"
 #include "bench/preparation_feedback.hpp"
 #include "bench/replaygain_scan.hpp"
-#include "trackknife/engine/convert_wire.hpp"
 #include "trackknife/metadata/proposal.hpp"
 #include "trackknife/metadata/staged_patch.hpp"
 #include "trackknife/metadata/transformation.hpp"
 #include "trackknife/metadata/write_plan.hpp"
 #include "trackknife/musicbrainz/matching.hpp"
 #include "trackknife/musicbrainz/web_service.hpp"
-#include "trackknife/operations/file_publication_apply.hpp"
-#include "trackknife/operations/metadata_apply.hpp"
-#include "trackknife/operations/preparation_plan.hpp"
-#include "trackknife/operations/undo.hpp"
-#include "trackknife/persistence/saved_presets.hpp"
 
 #include <QByteArray>
 #include <QFutureWatcher>
@@ -37,7 +31,6 @@
 #include <functional>
 #include <map>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <set>
 #include <span>
@@ -49,107 +42,11 @@ class QTemporaryDir;
 
 namespace trackknife::bench {
 
+struct PreparationReview;
 class MetadataGridModel;
 class MetadataAggregateModel;
 
-struct MetadataPropertiesSource {
-    metadata::StagedMetadataSource source;
-    QString track_label;
-    MetadataPropertiesAudioSource audio{};
-    // The length the list knows, for matching to a release.
-    std::optional<std::int64_t> duration_ms{};
-};
-
-using MetadataPropertiesSourceReader =
-    std::function<std::optional<MetadataPropertiesSource>(std::size_t)>;
-using MetadataWritePlanApplier = std::function<core::Result<operations::MetadataApplyResult>(
-    const metadata::MetadataWritePlan&, const operations::MetadataApplyProgressCallback&,
-    const core::CancellationToken&)>;
-using MetadataWritePlanApplierFactory = std::function<MetadataWritePlanApplier()>;
-using MetadataApplyObserver = std::function<void(const operations::MetadataApplyResult&)>;
-using FilePublicationPlanApplier =
-    std::function<core::Result<operations::FilePublicationApplyResult>(
-        const operations::PreparationPlan&, const operations::FilePublicationApplyProgressCallback&,
-        const core::CancellationToken&)>;
-using FilePublicationPlanApplierFactory = std::function<FilePublicationPlanApplier()>;
-using FilePublicationApplyObserver =
-    std::function<void(const operations::FilePublicationApplyResult&)>;
-
-struct MetadataTransformationStore {
-    using LoadCompletion =
-        std::function<void(std::vector<persistence::SavedMetadataTransformationChain>, QString)>;
-    using Completion = std::function<void(QString)>;
-
-    std::function<void(LoadCompletion)> load;
-    std::function<void(persistence::SavedMetadataTransformationChain, Completion)> save;
-    std::function<void(core::StableId, Completion)> remove;
-};
-
-struct MetadataDialogLayoutStore {
-    using LoadCompletion = std::function<void(QByteArray, QString)>;
-    using Completion = std::function<void(QString)>;
-
-    std::function<void(QString, LoadCompletion)> load;
-    std::function<void(QString, QByteArray, Completion)> save;
-};
-
-// Shared between the UI thread and the background Apply worker; the worker
-// writes under the mutex and the footer progress readout copies under it.
-struct MetadataApplyProgressState {
-    mutable std::mutex mutex;
-    std::vector<operations::MetadataApplySourceState> states;
-    std::vector<std::optional<core::Error>> issues;
-    std::size_t completed_sources{0U};
-};
-
-struct FilePublicationApplyProgressState {
-    mutable std::mutex mutex;
-    std::vector<operations::FilePublicationApplySourceState> states;
-    std::vector<std::optional<core::Error>> issues;
-    std::size_t completed_sources{0U};
-};
-
-// What the tag editor is given: where it applies tags and files, where its
-// scripts, profiles and layouts are kept, and how it looks things up.
-struct TaggerServices {
-    MetadataWritePlanApplierFactory plan_applier_factory;
-    MetadataApplyObserver apply_observer;
-    MetadataTransformationStore transformation_store;
-    OutputProfileStore output_profile_store;
-    FilePublicationPlanApplierFactory file_plan_applier_factory;
-    FilePublicationApplyObserver file_apply_observer;
-    MetadataDialogLayoutStore layout_store;
-    MusicBrainzLookupService musicbrainz;
-    FileWorkTools tools;
-    // The library's folders, when the library is on another engine
-    // and these files are this computer's -- where a move adds them to the
-    // library. Each says where it is here, through that engine's mount;
-    // nothing when it is not reachable from this computer.
-    struct LibraryFolder {
-        QString engine;
-        std::string root;
-        std::optional<std::string> here;
-    };
-    std::function<std::vector<LibraryFolder>()> library_elsewhere;
-    // Writes undone by the engine holding the files, newest first
-    // as given. Run on a worker.
-    std::function<core::Result<std::vector<operations::UndoOutcome>>(
-        std::vector<operations::UndoRequest>, const core::CancellationToken&)>
-        undo;
-    // The undo copies of those writes let go of, when the tagger
-    // that kept them closes. Asynchronous; nothing to wait for.
-    std::function<void(std::vector<operations::UndoRequest>)> release_undo;
-    // Files converted by the engine holding them with a preset,
-    // each beside the file it is made from; told how many of how many are
-    // done. Run on a worker.
-    std::function<core::Result<engine::ConvertedFiles>(
-        std::vector<std::string>, convert::EncoderPreset,
-        std::function<void(std::size_t, std::size_t)>, const core::CancellationToken&)>
-        convert{};
-    // The person's saved encoder presets, beside the built-ins.
-    std::function<void(std::function<void(std::vector<persistence::SavedEncoderPreset>, QString)>)>
-        load_encoder_presets{};
-};
+struct ApplyProgress;
 
 // The tagger's artwork, as the session needs it: its pending covers, whether
 // it is at work, and the files it applies to.
@@ -166,7 +63,7 @@ class TaggerArtwork {
     // cover still being fetched is let go.
     [[nodiscard]] virtual bool isWritingFiles() const = 0;
     virtual void setWorking(bool working) = 0;
-    virtual void discardPendingChanges() = 0;
+    virtual void clearSavedArtwork(const std::set<std::string>& paths) = 0;
     virtual void requestOperationCancellation() = 0;
     virtual void setScope(std::vector<MetadataArtworkScopeSource> sources) = 0;
     virtual void setCoverArtRelease(std::optional<QString> release_id) = 0;
@@ -186,8 +83,6 @@ class TaggerSession final : public QObject {
     Q_OBJECT
 
   public:
-    // The Settings pages the editor asks for.
-    enum class SettingsPage { naming, covers, replaygain };
     // What closing the editor needs first.
     enum class CloseAnswer { close, confirm_artwork, confirm_drafts, wait };
 
@@ -310,12 +205,12 @@ class TaggerSession final : public QObject {
     [[nodiscard]] bool canScanReplayGain() const;
     [[nodiscard]] bool canShowProvenance() const { return grid_model_ != nullptr; }
     [[nodiscard]] bool canApply() const;
-    [[nodiscard]] bool applyRunning() const { return apply_running_; }
+    [[nodiscard]] bool applyRunning() const { return apply_progress_ != nullptr; }
     [[nodiscard]] bool writePlanRunning() const { return write_plan_running_; }
-    [[nodiscard]] bool progressVisible() const { return apply_running_; }
+    [[nodiscard]] bool progressVisible() const { return applyRunning(); }
     [[nodiscard]] int progressValue() const { return progress_value_; }
     [[nodiscard]] int progressMaximum() const { return progress_maximum_; }
-    [[nodiscard]] bool canStopApply() const { return apply_running_ && !apply_stop_requested_; }
+    [[nodiscard]] bool canStopApply() const { return applyRunning() && !apply_stop_requested_; }
     [[nodiscard]] bool fileListEnabled() const;
 
     // The view says what its fields table has: a row selected, a cell
@@ -469,17 +364,6 @@ class TaggerSession final : public QObject {
     // nothing else is being staged. proposalsSettled says when one was.
     [[nodiscard]] bool canStageProposals() const;
 
-    // A file a write changed, read again -- at its new path, when moved --
-    // the draft of the rest kept, its own having been written.
-    struct Rewritten {
-        std::size_t item{0U};
-        std::string raw_path;
-    };
-    // Apply found these files changed since they were read --
-    // another tagger, another window. Read again, the draft carried onto
-    // what they now hold, for the person to look at and apply again.
-    void readChangedAgain(std::vector<std::size_t> items);
-
     // Apply.
     void startWritePlan();
     // The folder images a plan writes were seen (accepted) or not.
@@ -497,7 +381,7 @@ class TaggerSession final : public QObject {
     [[nodiscard]] bool undoingWrite() const { return undoing_write_; }
     // The files a write changed being read again.
     [[nodiscard]] bool readingWritten() const {
-        return reading_written_ || !written_items_.empty();
+        return reread_reason_ == metadata::MetadataReread::written || !written_paths_.empty();
     }
     void undoWrite();
 
@@ -517,8 +401,9 @@ class TaggerSession final : public QObject {
     void storeLayoutState(const QByteArray& geometry, const QByteArray& splitter);
 
   signals:
-    // Anything shown changed.
     void changed();
+    // A probe updates just the read-only line, leaving the controls alone.
+    void technicalChanged(const QString& text);
     // The grid and its models exist, to be drawn; then its files are
     // selected and its first fields shown.
     void gridReady();
@@ -530,7 +415,7 @@ class TaggerSession final : public QObject {
     void feedbackRequested(const QString& title, const QString& summary,
                            std::vector<PreparationFeedbackRow> rows, bool retry_offered);
     // Folder images this Apply writes, to be seen first (folderImagesReviewed).
-    void folderImagesReviewRequested(std::vector<metadata::FolderImageWritePlan> images);
+    void folderImagesReviewRequested(std::vector<QStringList> rows);
     void closeRequested();
     void openSettingsRequested(SettingsPage page);
     void openDestinationsRequested();
@@ -550,35 +435,41 @@ class TaggerSession final : public QObject {
     // Where the worker reading a selection's tags says how far it has got,
     // and which files it could not read.
     struct Reading {
+        std::vector<metadata::MetadataReread> rows;
         std::atomic<std::size_t> read{0};
         std::atomic<std::size_t> total{0};
         std::vector<std::pair<std::string, core::Error>> unreadable;
     };
-    using WritePlanResult = core::Result<operations::PreparationPlan>;
+    using WritePlanResult = core::Result<PreparationReview>;
     struct AutomaticChainPlan {
         metadata::MetadataTransformationChain chain;
         QStringList step_sources;
     };
-    struct TechnicalInfo {
-        std::string codec;
-        int sample_rate{0};
-        int bits{0};
-        int channels{0};
-        std::int64_t bit_rate{0};
-        std::int64_t duration_ms{-1};
+    struct TechnicalFile {
+        std::optional<engine::FileTechnicals> info;
+        bool pending{true};
+        std::vector<std::size_t> selected;
+    };
+    struct TechnicalSummary {
+        std::size_t tracks{}, pending{}, failed{};
+        bool truncated{};
+        std::set<std::string> codecs;
+        std::set<int> rates, depths, channels;
+        std::set<std::int64_t> bitrates;
+        std::optional<std::int64_t> total_ms{0};
     };
 
     void persistFieldLayouts();
     void captureSources();
-    void startSelection();
+    using RowPaths = std::vector<std::pair<std::size_t, std::string>>;
+    void startSelection(RowPaths replacements = {});
     // The cached tags, shown while the files are read.
     void showProvisional(metadata::StagedMetadataSelection selection);
-    // The selection's counts, for the summary line.
-    void describeSelection(const metadata::StagedMetadataSelection& selection);
+    void selectRows(std::span<const std::size_t> items);
     // Every row chosen, as when the grid first opens.
     void selectAllRows();
     // Which files could not be read, said in the status line.
-    void reportUnreadable();
+    void reportUnreadable(const Reading& reading);
     void finishSelection();
     void buildGrid(metadata::StagedMetadataSelection selection);
     void updateSelectionProjection();
@@ -602,15 +493,19 @@ class TaggerSession final : public QObject {
     [[nodiscard]] std::optional<loudness::LoudnessGrouping> replayGainGroupingChoice() const;
     void finishWritePlan();
     void startApply(std::shared_ptr<const operations::PreparationPlan> plan);
-    void startMetadataApply(std::shared_ptr<const operations::PreparationPlan> plan);
+    void startMetadataApply(std::shared_ptr<const metadata::MetadataWritePlan> plan);
     void startFileApply(std::shared_ptr<const operations::PreparationPlan> plan);
+    enum class ApplyKind { tags, files, convert };
+    void beginApply(ApplyKind kind, std::size_t count);
+    void endApply();
     void updateApplyProgress();
-    void finishMetadataApply();
-    void finishFileApply();
+    void finishApply();
     void showFeedback(const QString& title, const QString& summary,
                       std::vector<PreparationFeedbackRow> rows, bool retry_offered = false);
     void updateTechnicalSummary();
     void pumpTechnicalQueue();
+    void includeTechnicalFile(const TechnicalFile& file);
+    void showTechnicalSummary();
     void setStatus(const QString& text, bool rich = false);
     void showStickyStatus(const QString& text);
     [[nodiscard]] std::vector<std::size_t> itemsOrAll() const;
@@ -628,18 +523,16 @@ class TaggerSession final : public QObject {
     ArtworkApplyObserver artwork_apply_observer_;
     std::unique_ptr<QTemporaryDir> cover_art_directory_;
 
-    QFutureWatcher<std::shared_ptr<SelectionResult>> selection_watcher_;
+    QFutureWatcher<SelectionResult> selection_watcher_;
     QFutureWatcher<std::shared_ptr<WritePlanResult>> write_plan_watcher_;
-    QFutureWatcher<std::shared_ptr<core::Result<operations::MetadataApplyResult>>>
-        metadata_apply_watcher_;
-    QFutureWatcher<std::shared_ptr<core::Result<operations::FilePublicationApplyResult>>>
-        file_apply_watcher_;
+    struct AppliedWrite;
+    QFutureWatcher<std::shared_ptr<AppliedWrite>> apply_watcher_;
     QFutureWatcher<std::shared_ptr<core::Result<metadata::MetadataTransformationPreview>>>
         proposal_watcher_;
     QFutureWatcher<std::shared_ptr<core::Result<metadata::MetadataTransformationPreview>>>
         automatic_watcher_;
     QFutureWatcher<std::shared_ptr<ReplayGainScanOutcome>> replaygain_watcher_;
-    QFutureWatcher<std::pair<std::string, std::optional<TechnicalInfo>>> technical_watcher_;
+    QFutureWatcher<core::Result<engine::FileTechnicals>> technical_watcher_;
 
     std::vector<persistence::SavedMetadataTransformationChain> transformation_catalog_;
     std::vector<persistence::SavedOutputLayoutProfile> output_layout_catalog_;
@@ -671,8 +564,6 @@ class TaggerSession final : public QObject {
     QString technical_;
     QString apply_summary_;
     QString output_profile_status_;
-    QString selection_summary_;
-    QString revision_summary_;
 
     bool save_tags_{true};
     bool rename_files_{false};
@@ -694,22 +585,15 @@ class TaggerSession final : public QObject {
     bool transformation_dialog_open_{false};
     bool identify_dialog_open_{false};
 
-    std::map<std::string, std::optional<TechnicalInfo>> technical_cache_;
+    std::map<std::string, TechnicalFile> technical_cache_;
     std::deque<std::string> technical_queue_;
-    std::set<std::string> technical_pending_;
-    bool technical_probing_{false};
-    bool technical_truncated_{false};
+    TechnicalSummary technical_summary_;
     core::CancellationSource technical_cancellation_;
 
-    std::shared_ptr<const operations::PreparationPlan> active_metadata_plan_;
     std::shared_ptr<const operations::PreparationPlan> pending_plan_;
-    std::shared_ptr<const operations::PreparationPlan> retry_plan_;
-    bool metadata_had_commits_{false};
-    std::shared_ptr<MetadataApplyProgressState> apply_progress_state_;
-    std::shared_ptr<FilePublicationApplyProgressState> file_apply_progress_state_;
-    std::size_t loaded_item_count_{0U};
-    std::size_t loaded_source_count_{0U};
-    std::size_t loaded_field_count_{0U};
+    std::shared_ptr<const metadata::MetadataWritePlan> retry_plan_;
+    ApplyKind apply_kind_{ApplyKind::tags};
+    std::shared_ptr<ApplyProgress> apply_progress_;
     std::size_t selected_item_count_{0U};
     std::size_t write_plan_generation_{0U};
     std::size_t write_plan_job_generation_{0U};
@@ -723,20 +607,20 @@ class TaggerSession final : public QObject {
     // The grid shows cached tags while the files are read; scripts,
     // suggestions and Save wait for the files' own.
     bool provisional_{false};
-    // Reading again files Apply found changed: done, the person is told.
-    bool reading_changed_{false};
+    metadata::MetadataReread reread_reason_{metadata::MetadataReread::original};
     // What this tagger's writes kept to undo, oldest first, each
     // write's newest first.
     std::vector<std::vector<operations::UndoRequest>> writes_;
     bool undoing_write_{false};
     // The files the last Apply changed, to read again once it is told; and
     // reading them, what the status says after.
-    std::vector<Rewritten> written_items_;
-    bool reading_written_{false};
+    // A file can appear in the selection more than once.
+    using RereadPaths = std::map<std::string, std::string>;
+    RereadPaths written_paths_;
     QString written_status_;
     void rememberWrite(std::vector<operations::UndoRequest> requests);
     void readWrittenAgain();
-    void readAgain(std::vector<Rewritten> written, std::vector<std::size_t> stale);
+    bool readAgain(metadata::MetadataReread reason, const RereadPaths& paths);
     void writeUndone(std::shared_ptr<core::Result<std::vector<operations::UndoOutcome>>> outcome);
     void releaseUndoCopies();
     // Proposals waiting for the automatic scripts to finish staging, and
@@ -755,12 +639,6 @@ class TaggerSession final : public QObject {
     bool convert_on_apply_{false};
     QString encoder_preset_id_;
     std::vector<persistence::SavedEncoderPreset> saved_encoder_presets_;
-    bool converting_{false};
-    std::shared_ptr<std::atomic_size_t> convert_completed_;
-    std::shared_ptr<std::atomic_size_t> convert_total_;
-    bool reading_converted_{false};
-    std::vector<std::size_t> converted_items_;
-    bool apply_after_convert_{false};
     // Converted once in this editor: what it holds is what was made.
     bool converted_{false};
     QString converted_status_;
@@ -768,8 +646,6 @@ class TaggerSession final : public QObject {
     [[nodiscard]] std::optional<convert::EncoderPreset> chosenEncoderPreset() const;
     void startConversion();
     void finishConversion();
-    // Read again after a write: their drafts were written.
-    std::vector<std::size_t> rewritten_items_;
     // The files that could not be read, one a line, for a tooltip.
     QString unreadable_details_;
     QTimer reading_progress_timer_;
@@ -796,10 +672,8 @@ class TaggerSession final : public QObject {
     [[nodiscard]] std::optional<TaggerServices::LibraryFolder> chosenLibraryFolder() const;
     std::optional<std::string> move_folder_;
     bool write_plan_running_{false};
-    bool apply_running_{false};
     // The computer kept awake while this runs.
     KeepAwake::Hold awake_;
-    bool applying_file_paths_{false};
     bool apply_stop_requested_{false};
     bool apply_committed_{false};
     bool proposal_running_{false};
@@ -812,14 +686,5 @@ class TaggerSession final : public QObject {
     bool close_check_queued_{false};
     bool layout_state_saved_{false};
 };
-
-// The folder images an Apply writes, as they are reviewed first: where each
-// goes, what it does there, and the image written.
-inline constexpr auto folder_image_review_note =
-    "Save publishes these folder images and the reviewed media edits. Each file has its own "
-    "recovery journal; a later failure can leave earlier files saved. Existing folder images "
-    "retain a recovery backup.";
-[[nodiscard]] std::vector<QStringList>
-folderImageReviewRows(const std::vector<metadata::FolderImageWritePlan>& images);
 
 } // namespace trackknife::bench

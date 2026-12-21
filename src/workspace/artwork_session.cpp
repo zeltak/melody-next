@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 #include "workspace/artwork_session.hpp"
+#include "workspace/apply_progress.hpp"
+#include "workspace/preparation_planning.hpp"
 
 #include "bench/artwork_fitting.hpp"
 #include "bench/file_work_tools.hpp"
@@ -25,11 +27,12 @@
 #include <algorithm>
 #include <array>
 #include <filesystem>
-#include <mutex>
+#include <map>
 #include <set>
 #include <span>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace trackknife::bench {
@@ -176,24 +179,8 @@ constexpr int thumbnail_density = 3;
 }
 constexpr std::uint64_t maximum_thumbnail_source_bytes = 16U * 1024U * 1024U;
 
-[[nodiscard]] metadata::ArtworkImageFile
-thumbnail_evidence(const metadata::ArtworkInventoryItem& item) {
-    return metadata::ArtworkImageFile{
-        .raw_path = item.raw_source_path,
-        .source_revision = item.source_revision,
-        .mime_type = item.mime_type,
-        .width = item.width,
-        .height = item.height,
-        .byte_size = item.byte_size,
-        .content_fingerprint = item.content_fingerprint,
-        .embedded_source_ordinal = item.provenance == metadata::ArtworkProvenance::embedded
-                                       ? std::optional{item.source_ordinal}
-                                       : std::nullopt,
-    };
-}
-
-[[nodiscard]] QString artwork_state_text(const operations::ArtworkApplySourceState state) {
-    using State = operations::ArtworkApplySourceState;
+[[nodiscard]] QString artwork_state_text(const operations::MetadataApplySourceState state) {
+    using State = operations::MetadataApplySourceState;
     switch (state) {
     case State::pending:
         return QStringLiteral("Waiting");
@@ -260,7 +247,14 @@ thumbnail_evidence(const metadata::ArtworkInventoryItem& item) {
 
 // A thumbnail of encoded image bytes, refusing oversized decode surfaces
 // even for small compressed inputs.
-[[nodiscard]] QImage decode_thumbnail(QByteArray encoded) {
+[[nodiscard]] QImage decode_thumbnail(const core::Result<std::vector<unsigned char>>& bytes,
+                                      const core::CancellationToken& token) {
+    if (!bytes || bytes->empty() || token.is_cancellation_requested()) {
+        return {};
+    }
+    // The reader is synchronous. Borrow the encoded image until it finishes.
+    auto encoded = QByteArray::fromRawData(reinterpret_cast<const char*>(bytes->data()),
+                                           static_cast<qsizetype>(bytes->size()));
     QBuffer buffer{&encoded};
     buffer.open(QIODevice::ReadOnly);
     QImageReader reader{&buffer};
@@ -288,7 +282,6 @@ struct ArtworkSession::BatchResult {
 
     std::size_t generation{0U};
     std::vector<SourceResult> sources;
-    bool cancelled{false};
 };
 
 ArtworkSession::ArtworkSession(QObject* parent)
@@ -331,8 +324,7 @@ ArtworkSession::ArtworkSession(QObject* parent)
     export_progress_timer_.setInterval(50);
     connect(&export_progress_timer_, &QTimer::timeout, this, &ArtworkSession::updateExportProgress);
     connect(&paste_watcher_, &QFutureWatcher<core::Result<QString>>::finished, this, [this] {
-        cover_fetch_running_ = false;
-        emit operationRunningChanged(false);
+        setCoverFetchRunning(false);
         const auto result = paste_watcher_.result();
         if (result) {
             stageFrontCover(*result);
@@ -344,23 +336,20 @@ ArtworkSession::ArtworkSession(QObject* parent)
 }
 
 ArtworkSession::~ArtworkSession() {
-    paste_watcher_.waitForFinished();
+    // Inventory and preview workers own their inputs, including the engine link.
     preview_cancellation_.request_cancellation();
     cancellation_.request_cancellation();
     mutation_cancellation_.request_cancellation();
-    if (job_running_) {
-        watcher_.waitForFinished();
-    }
+    paste_watcher_.waitForFinished();
     if (plan_running_) {
         plan_watcher_.waitForFinished();
     }
-    if (apply_running_) {
+    if (apply_progress_) {
         apply_watcher_.waitForFinished();
     }
     if (export_running_) {
         export_watcher_.waitForFinished();
     }
-    preview_watcher_.waitForFinished();
 }
 
 void ArtworkSession::setStatus(const QString& text) { status_ = text; }
@@ -376,12 +365,13 @@ void ArtworkSession::setWorking(const bool working) {
 
 // Enablement.
 
-bool ArtworkSession::operationIdle() const {
-    return !plan_running_ && !apply_running_ && !export_running_ && !cover_fetch_running_;
+void ArtworkSession::setCoverFetchRunning(const bool running) {
+    cover_fetch_running_ = running;
+    emit operationRunningChanged(running);
 }
 
 bool ArtworkSession::mutationIdle() const {
-    return static_cast<bool>(applier_factory_) && operationIdle() && !job_running_ &&
+    return !working_ && static_cast<bool>(applier_factory_) && !isBusy() && !job_running_ &&
            displayed_generation_ == generation_;
 }
 
@@ -395,10 +385,10 @@ std::vector<int> ArtworkSession::selectedItemRows() const {
 
 bool ArtworkSession::canSave() const { return hasPendingChanges() && mutationIdle(); }
 
-bool ArtworkSession::canDiscard() const { return hasPendingChanges() && operationIdle(); }
+bool ArtworkSession::canDiscard() const { return hasPendingChanges() && !isBusy(); }
 
 bool ArtworkSession::canUndoSelected() const {
-    return operationIdle() && pending_selection_->hasSelection();
+    return !isBusy() && pending_selection_->hasSelection();
 }
 
 bool ArtworkSession::canAdd() const { return add_available_ && mutationIdle(); }
@@ -410,45 +400,33 @@ bool ArtworkSession::canFetch() const {
 
 bool ArtworkSession::canCopy() const {
     const auto selected = selectedItemRows();
-    auto copy_available = add_available_ && selected.size() == 1U;
-    if (copy_available) {
-        const auto row = selected.front();
-        copy_available = row >= 0 && static_cast<std::size_t>(row) < copy_targets_.size();
-        if (copy_available) {
-            const auto& donor = copy_targets_[static_cast<std::size_t>(row)].item;
-            const auto supported =
-                donor.mime_type == "image/png" || donor.mime_type == "image/jpeg";
-            const auto destination_count =
-                static_cast<std::size_t>(std::ranges::count_if(scope_, [&](const auto& source) {
-                    return writable_sources_.contains(source.raw_path) &&
-                           (donor.provenance != metadata::ArtworkProvenance::embedded ||
-                            source.raw_path != donor.raw_source_path);
-                }));
-            copy_available = supported && donor.width && donor.height && destination_count > 0U;
-        }
+    if (!add_available_ || selected.size() != 1U || selected.front() < 0 ||
+        static_cast<std::size_t>(selected.front()) >= inventory_rows_.size()) {
+        return false;
     }
-    return copy_available && mutationIdle();
+    const auto& donor = inventory_rows_[static_cast<std::size_t>(selected.front())].item;
+    const auto supported = donor.mime_type == "image/png" || donor.mime_type == "image/jpeg";
+    return supported && donor.width && donor.height && mutationIdle() &&
+           std::ranges::any_of(writable_sources_, [&](const auto& path) {
+               return donor.provenance != metadata::ArtworkProvenance::embedded ||
+                      path != donor.raw_source_path;
+           });
 }
 
 bool ArtworkSession::canReplace() const {
     const auto selected = selectedItemRows();
     const auto actionable = std::ranges::any_of(selected, [this](const int row) {
-        return row >= 0 && static_cast<std::size_t>(row) < action_targets_.size() &&
-               !action_targets_[static_cast<std::size_t>(row)].empty();
+        return row >= 0 && static_cast<std::size_t>(row) < inventory_rows_.size() &&
+               !inventory_rows_[static_cast<std::size_t>(row)].targets.empty();
     });
     return actionable && mutationIdle();
 }
 
 bool ArtworkSession::canExport() const {
     const auto selected = selectedItemRows();
-    auto export_available = !selected.empty();
-    for (const auto row : selected) {
-        if (row < 0 || static_cast<std::size_t>(row) >= copy_targets_.size()) {
-            export_available = false;
-            break;
-        }
-    }
-    return export_available && operationIdle();
+    return !selected.empty() && !isBusy() && std::ranges::all_of(selected, [this](const int row) {
+        return row >= 0 && static_cast<std::size_t>(row) < inventory_rows_.size();
+    });
 }
 
 bool ArtworkSession::canRemoveFront() const {
@@ -470,15 +448,12 @@ void ArtworkSession::pasteFrontCover(const QImage& image) {
         return;
     }
     const auto directory = coverDraftDirectory();
-    cover_fetch_running_ = true;
-    emit operationRunningChanged(true);
+    setCoverFetchRunning(true);
     emit changed();
     paste_watcher_.setFuture(QtConcurrent::run([image, directory]() -> core::Result<QString> {
         const auto fail = [] {
-            return std::unexpected(
-                core::Error{.code = core::ErrorCode::io,
-                            .message = "Could not cache the pasted cover (maximum 16 MiB)",
-                            .context = {}});
+            return core::fail(core::ErrorCode::io,
+                              "Could not cache the pasted cover (maximum 16 MiB)");
         };
         QByteArray bytes;
         QBuffer buffer(&bytes);
@@ -511,9 +486,9 @@ void ArtworkSession::removeFrontCover() {
                intent.added_role == metadata::ArtworkRole::front;
     });
     item_selection_->clearSelection();
-    for (std::size_t index = 0; index < action_targets_.size(); ++index) {
-        if (!action_targets_[index].empty() &&
-            copy_targets_[index].item.role == metadata::ArtworkRole::front) {
+    for (std::size_t index = 0; index < inventory_rows_.size(); ++index) {
+        if (!inventory_rows_[index].targets.empty() &&
+            inventory_rows_[index].item.role == metadata::ArtworkRole::front) {
             item_selection_->select(items_model_->index(static_cast<int>(index), 0),
                                     QItemSelectionModel::Select | QItemSelectionModel::Rows);
         }
@@ -628,7 +603,6 @@ void ArtworkSession::startInventory() {
     clearPresentation();
     cancellation_ = core::CancellationSource{};
     const auto token = cancellation_.token();
-    job_generation_ = generation_;
     job_running_ = true;
     setStatus(QStringLiteral("Reading artwork for %1 %2…")
                   .arg(scope_.size())
@@ -648,71 +622,61 @@ void ArtworkSession::startInventory() {
             }
         }
     }
-    watcher_.setFuture(QtConcurrent::run([scope = scope_, generation = job_generation_, token,
-                                          inventory_policy, artwork = tools_.artwork]() mutable {
-        auto batch = std::make_shared<BatchResult>();
-        batch->generation = generation;
-        batch->sources.reserve(scope.size());
-        // An album carries one cover in every file: drawn once, not per file.
-        std::unordered_map<std::string, QImage> drawn;
-        for (auto& source : scope) {
-            if (token.is_cancellation_requested()) {
-                batch->cancelled = true;
-                break;
-            }
-            auto read = artwork.inventory(source.raw_path, inventory_policy, token);
-            if (!read && read.error().code == core::ErrorCode::cancelled) {
-                batch->cancelled = true;
-                break;
-            }
-            BatchResult::SourceResult result{
-                .scope = std::move(source), .inventory = {}, .thumbnails = {}, .error = {}};
-            if (read) {
-                result.inventory = std::move(*read);
-                result.thumbnails.reserve(result.inventory->items.size());
-                for (const auto& item : result.inventory->items) {
-                    if (token.is_cancellation_requested()) {
-                        batch->cancelled = true;
-                        break;
-                    }
-                    const auto key = metadata::artwork_fingerprint_hex(item.content_fingerprint);
-                    auto known = drawn.find(key);
-                    if (known == drawn.end()) {
-                        QImage thumbnail;
-                        if (auto bytes = artwork.image_bytes(
-                                thumbnail_evidence(item), maximum_thumbnail_source_bytes, token)) {
-                            thumbnail = decode_thumbnail(
-                                QByteArray{reinterpret_cast<const char*>(bytes->data()),
-                                           static_cast<qsizetype>(bytes->size())});
-                        }
-                        known = drawn.emplace(key, std::move(thumbnail)).first;
-                    }
-                    result.thumbnails.push_back(known->second);
+    watcher_.setFuture(
+        QtConcurrent::run([scope = scope_, generation = generation_, token, inventory_policy,
+                           artwork = tools_.artwork]() mutable -> std::unique_ptr<BatchResult> {
+            auto batch = std::make_unique<BatchResult>();
+            batch->generation = generation;
+            batch->sources.reserve(scope.size());
+            // An album carries one cover in every file: drawn once, not per file.
+            std::unordered_map<std::string, QImage> drawn;
+            for (auto& source : scope) {
+                if (token.is_cancellation_requested()) {
+                    return {};
                 }
-            } else {
-                result.error = std::move(read.error());
+                auto read = artwork.inventory(source.raw_path, inventory_policy, token);
+                if (!read && read.error().code == core::ErrorCode::cancelled) {
+                    return {};
+                }
+                BatchResult::SourceResult result{
+                    .scope = std::move(source), .inventory = {}, .thumbnails = {}, .error = {}};
+                if (read) {
+                    result.inventory = std::move(*read);
+                    result.thumbnails.reserve(result.inventory->items.size());
+                    for (const auto& item : result.inventory->items) {
+                        if (token.is_cancellation_requested()) {
+                            return {};
+                        }
+                        const auto key =
+                            metadata::artwork_fingerprint_hex(item.content_fingerprint);
+                        const auto [known, inserted] = drawn.try_emplace(key);
+                        if (inserted) {
+                            known->second = decode_thumbnail(
+                                artwork.image_bytes(item.image_file(),
+                                                    maximum_thumbnail_source_bytes, token),
+                                token);
+                        }
+                        result.thumbnails.push_back(known->second);
+                    }
+                } else {
+                    result.error = std::move(read.error());
+                }
+                batch->sources.push_back(std::move(result));
             }
-            batch->sources.push_back(std::move(result));
-            if (batch->cancelled) {
-                break;
-            }
-        }
-        return batch;
-    }));
+            return batch;
+        }));
 }
 
 void ArtworkSession::finishInventory() {
     job_running_ = false;
-    const auto result = watcher_.result();
-    if (!result || !reading() || result->generation != generation_) {
+    const auto result = watcher_.future().takeResult();
+    // Leaving and reopening the same scope cancels the read without changing its generation.
+    if (!result || !reading() || cancellation_.is_cancellation_requested() ||
+        result->generation != generation_) {
         if (reading() && displayed_generation_ != generation_) {
             scheduleInventory();
         }
         emit changed();
-        return;
-    }
-    if (result->cancelled) {
-        scheduleInventory();
         return;
     }
     present(*result);
@@ -787,8 +751,7 @@ void ArtworkSession::finishInventory() {
 void ArtworkSession::clearPresentation() {
     items_model_->removeRows(0, items_model_->rowCount());
     issues_model_->removeRows(0, issues_model_->rowCount());
-    action_targets_.clear();
-    copy_targets_.clear();
+    inventory_rows_.clear();
     writable_sources_.clear();
     local_covers_.clear();
     add_available_ = false;
@@ -806,10 +769,13 @@ void ArtworkSession::present(const BatchResult& result) {
 
     // One row per distinct image, however many files carry it --
     // an album's cover is one row, not one per track.
+    constexpr std::size_t listed_files = 12U;
     struct Row {
         metadata::ArtworkInventoryItem item;
         QImage thumbnail;
-        std::vector<MetadataArtworkScopeSource> files;
+        std::unordered_set<std::string_view> files;
+        QString first_label;
+        QStringList paths;
         std::vector<ActionTarget> targets;
         std::size_t pictures{0U};
     };
@@ -881,19 +847,21 @@ void ArtworkSession::present(const BatchResult& result) {
                     .thumbnail =
                         index < source.thumbnails.size() ? source.thumbnails[index] : QImage{},
                     .files = {},
+                    .first_label = label,
+                    .paths = {},
                     .targets = {},
                     .pictures = 0U,
                 });
             }
             auto& row = rows[found->second];
             ++row.pictures;
-            if (std::ranges::none_of(row.files, [&](const auto& file) {
-                    return file.raw_path == source.scope.raw_path;
-                })) {
-                row.files.push_back(source.scope);
+            if (row.files.insert(source.scope.raw_path).second &&
+                row.files.size() <= listed_files) {
+                row.paths.push_back(media_path);
             }
             if (changes_available && embedded) {
-                row.targets.push_back(ActionTarget{.scope = source.scope, .item = artwork});
+                row.targets.push_back(
+                    ActionTarget{.scope = source.scope, .ordinal = artwork.source_ordinal});
             }
         }
 
@@ -924,23 +892,13 @@ void ArtworkSession::present(const BatchResult& result) {
             preview->setToolTip(QStringLiteral("No preview available"));
         }
 
-        QString file_text;
-        QStringList file_paths;
-        constexpr qsizetype listed_files = 12;
-        for (const auto& file : row.files) {
-            if (file_paths.size() == listed_files) {
-                file_paths.push_back(
-                    QStringLiteral("… and %1 more")
-                        .arg(static_cast<qsizetype>(row.files.size()) - listed_files));
-                break;
-            }
-            file_paths.push_back(QString::fromStdString(core::display_raw_path(file.raw_path)));
+        if (row.files.size() > listed_files) {
+            row.paths.push_back(
+                QStringLiteral("… and %1 more").arg(row.files.size() - listed_files));
         }
-        if (row.files.size() == 1U) {
-            file_text = source_label(row.files.front());
-        } else {
-            file_text = QStringLiteral("%1 files").arg(row.files.size());
-        }
+        const auto file_text = row.files.size() == 1U
+                                   ? row.first_label
+                                   : QStringLiteral("%1 files").arg(row.files.size());
 
         const auto image = QStringLiteral("%1 · %2 · %3")
                                .arg(mime_label(artwork.mime_type), dimensions(artwork),
@@ -975,11 +933,10 @@ void ArtworkSession::present(const BatchResult& result) {
         }
 
         items_model_->appendRow(
-            {preview, table_item(file_text, file_paths.join(QLatin1Char('\n'))),
+            {preview, table_item(file_text, row.paths.join(QLatin1Char('\n'))),
              table_item(title_case(display_utf8(metadata::artwork_role_name(artwork.role)))),
              table_item(image, image_tool_tip), table_item(origin, origin_tool_tip)});
-        copy_targets_.push_back(ActionTarget{.scope = row.files.front(), .item = artwork});
-        action_targets_.push_back(std::move(row.targets));
+        inventory_rows_.push_back({.item = std::move(row.item), .targets = std::move(row.targets)});
     }
 
     const auto item_count = rows.size();
@@ -1022,7 +979,7 @@ bool ArtworkSession::archiveReady() const {
 }
 
 bool ArtworkSession::openPicker() {
-    if (cover_fetch_running_ || plan_running_ || apply_running_ || !applier_factory_ ||
+    if (cover_fetch_running_ || plan_running_ || apply_progress_ || !applier_factory_ ||
         picker_open_ || (!localCoversOffered() && !archiveReady())) {
         return false;
     }
@@ -1152,11 +1109,11 @@ void ArtworkSession::usePicker(const int row) {
 }
 
 void ArtworkSession::useArchiveImage(const musicbrainz::CoverArtImage& image) {
-    if (cover_fetch_running_ || plan_running_ || apply_running_ || !coverServiceReady() ||
+    if (cover_fetch_running_ || plan_running_ || apply_progress_ || !coverServiceReady() ||
         !cover_release_id_) {
         return;
     }
-    cover_fetch_running_ = true;
+    setCoverFetchRunning(true);
     const auto role = archive_image_role(image);
     setStatus(QStringLiteral("Fetching the %1 image from %2…")
                   .arg(archive_type_text(image), image.source.empty()
@@ -1169,7 +1126,7 @@ void ArtworkSession::useArchiveImage(const musicbrainz::CoverArtImage& image) {
                                    display_utf8(metadata::artwork_role_name(role)));
     const QPointer self{this};
     const auto refused = [self](const QString& text) {
-        self->cover_fetch_running_ = false;
+        self->setCoverFetchRunning(false);
         self->setStatus(text);
         emit self->changed();
         self->finishArchiveFront(false, text);
@@ -1209,7 +1166,7 @@ void ArtworkSession::useArchiveImage(const musicbrainz::CoverArtImage& image) {
                             "The selection changed while fetching; no image was added"));
                         return;
                     }
-                    self->cover_fetch_running_ = false;
+                    self->setCoverFetchRunning(false);
                     const auto encoded = QFile::encodeName(*stored);
                     std::string raw_path{encoded.constData(),
                                          static_cast<std::size_t>(encoded.size())};
@@ -1247,7 +1204,7 @@ void ArtworkSession::coverFromFile(const QString& path,
         then(std::move(original));
         return;
     }
-    cover_fetch_running_ = true;
+    setCoverFetchRunning(true);
     setStatus(QStringLiteral("Reading %1…").arg(QFileInfo{path}.fileName()));
     emit changed();
     const auto identity =
@@ -1259,14 +1216,10 @@ void ArtworkSession::coverFromFile(const QString& path,
         [path]() -> core::Result<QByteArray> {
             QFile file{path};
             if (!file.open(QIODevice::ReadOnly)) {
-                return std::unexpected(core::Error{.code = core::ErrorCode::io,
-                                                   .message = file.errorString().toStdString(),
-                                                   .context = {}});
+                return core::fail(core::ErrorCode::io, file.errorString().toStdString());
             }
             if (file.size() > static_cast<qint64>(operations::maximum_fittable_artwork_bytes)) {
-                return std::unexpected(core::Error{.code = core::ErrorCode::limit_exceeded,
-                                                   .message = "the image is too large",
-                                                   .context = {}});
+                return core::fail(core::ErrorCode::limit_exceeded, "the image is too large");
             }
             return file.readAll();
         },
@@ -1274,7 +1227,7 @@ void ArtworkSession::coverFromFile(const QString& path,
             if (self.isNull()) {
                 return;
             }
-            self->cover_fetch_running_ = false;
+            self->setCoverFetchRunning(false);
             const auto stored =
                 cover ? self->cover_service_.store_image(identity, *cover)
                       : core::Result<QString>{std::unexpected(std::move(cover.error()))};
@@ -1400,70 +1353,56 @@ void ArtworkSession::removeSelected() {
 void ArtworkSession::copySelected() {
     const auto selected = selectedItemRows();
     if (selected.size() != 1U || selected.front() < 0 ||
-        static_cast<std::size_t>(selected.front()) >= copy_targets_.size()) {
+        static_cast<std::size_t>(selected.front()) >= inventory_rows_.size()) {
         return;
     }
-    const auto& donor = copy_targets_[static_cast<std::size_t>(selected.front())].item;
+    const auto& donor = inventory_rows_[static_cast<std::size_t>(selected.front())].item;
     startReview(metadata::ArtworkWritePlanIntentKind::add, donor.raw_source_path, donor.role,
-                donor.description,
-                donor.provenance == metadata::ArtworkProvenance::embedded ? std::optional{donor}
-                                                                          : std::nullopt);
+                donor.description, donor.image_file());
 }
 
 void ArtworkSession::startReview(const metadata::ArtworkWritePlanIntentKind kind,
                                  std::optional<std::string> replacement_raw_path,
                                  const metadata::ArtworkRole added_role,
                                  std::string added_description,
-                                 std::optional<metadata::ArtworkInventoryItem> embedded_donor) {
-    if (!applier_factory_ || plan_running_ || apply_running_) {
+                                 std::optional<metadata::ArtworkImageFile> donor) {
+    if (!applier_factory_ || plan_running_ || apply_progress_) {
         return;
     }
     std::vector<metadata::ArtworkWritePlanIntent> intents;
+    const auto append = [&](const MetadataArtworkScopeSource& source, std::size_t ordinal,
+                            const core::ContentFingerprint& fingerprint) {
+        for (const auto occurrence : source.occurrence_indexes) {
+            intents.push_back(metadata::ArtworkWritePlanIntent{
+                .occurrence_index = occurrence,
+                .raw_media_path = source.raw_path,
+                .expected_media_revision =
+                    source.captured_revision_consistent ? source.captured_revision : std::nullopt,
+                .target_ordinal = ordinal,
+                .expected_target_fingerprint = fingerprint,
+                .kind = kind,
+                .replacement_raw_path = replacement_raw_path,
+                .added_role = added_role,
+                .added_description = added_description,
+                .replacement_donor = donor,
+            });
+        }
+    };
     if (kind == metadata::ArtworkWritePlanIntentKind::add) {
         for (const auto& source : scope_) {
-            if ((embedded_donor && source.raw_path == embedded_donor->raw_source_path) ||
-                !writable_sources_.contains(source.raw_path)) {
-                continue;
-            }
-            for (const auto occurrence_index : source.occurrence_indexes) {
-                intents.push_back(metadata::ArtworkWritePlanIntent{
-                    .occurrence_index = occurrence_index,
-                    .raw_media_path = source.raw_path,
-                    .expected_media_revision = source.captured_revision_consistent
-                                                   ? source.captured_revision
-                                                   : std::nullopt,
-                    .target_ordinal = 0U,
-                    .expected_target_fingerprint = {},
-                    .kind = kind,
-                    .replacement_raw_path = replacement_raw_path,
-                    .added_role = added_role,
-                    .added_description = added_description,
-                    .replacement_embedded_source = embedded_donor,
-                });
+            if ((!donor || source.raw_path != donor->raw_path) &&
+                writable_sources_.contains(source.raw_path)) {
+                append(source, 0U, {});
             }
         }
     } else {
         for (const auto row : selectedItemRows()) {
-            if (row < 0 || static_cast<std::size_t>(row) >= action_targets_.size()) {
+            if (row < 0 || static_cast<std::size_t>(row) >= inventory_rows_.size()) {
                 continue;
             }
-            for (const auto& target : action_targets_[static_cast<std::size_t>(row)]) {
-                for (const auto occurrence_index : target.scope.occurrence_indexes) {
-                    intents.push_back(metadata::ArtworkWritePlanIntent{
-                        .occurrence_index = occurrence_index,
-                        .raw_media_path = target.scope.raw_path,
-                        .expected_media_revision = target.scope.captured_revision_consistent
-                                                       ? target.scope.captured_revision
-                                                       : std::nullopt,
-                        .target_ordinal = target.item.source_ordinal,
-                        .expected_target_fingerprint = target.item.content_fingerprint,
-                        .kind = kind,
-                        .replacement_raw_path = replacement_raw_path,
-                        .added_role = added_role,
-                        .added_description = added_description,
-                        .replacement_embedded_source = std::nullopt,
-                    });
-                }
+            const auto& picture = inventory_rows_[static_cast<std::size_t>(row)];
+            for (const auto& target : picture.targets) {
+                append(target.scope, target.ordinal, picture.item.content_fingerprint);
             }
         }
     }
@@ -1500,7 +1439,7 @@ void ArtworkSession::dispatchReview(std::vector<metadata::ArtworkWritePlanIntent
 // existing embedded front picture where one exists, adding one otherwise —
 // never stacking a second front.
 bool ArtworkSession::reviewFetchedCover(const std::string& replacement_raw_path) {
-    if (!applier_factory_ || plan_running_ || apply_running_ || job_running_ ||
+    if (!applier_factory_ || plan_running_ || apply_progress_ || job_running_ ||
         displayed_generation_ != generation_ || !add_available_) {
         return false;
     }
@@ -1511,21 +1450,29 @@ bool ArtworkSession::reviewFetchedCover(const std::string& replacement_raw_path)
         return false;
     }
     // The front staged for these files goes; another album's stays.
-    std::erase_if(pending_intents_, [this](const auto& intent) {
+    std::unordered_set<std::string_view> scoped_paths;
+    for (const auto& source : scope_) {
+        scoped_paths.insert(source.raw_path);
+    }
+    std::erase_if(pending_intents_, [&](const auto& intent) {
         return intent.kind == metadata::ArtworkWritePlanIntentKind::add &&
                intent.added_role == metadata::ArtworkRole::front &&
-               std::ranges::any_of(scope_, [&intent](const auto& source) {
-                   return source.raw_path == intent.raw_media_path;
-               });
+               scoped_paths.contains(intent.raw_media_path);
     });
     // The fronts each file carries now, replaced by the new one.
-    std::unordered_map<std::string, std::vector<const metadata::ArtworkInventoryItem*>> fronts;
+    struct Front {
+        std::size_t ordinal;
+        core::ContentFingerprint fingerprint;
+    };
+    std::unordered_map<std::string_view, std::vector<Front>> fronts;
     if (policy.embed) {
-        for (const auto& row : action_targets_) {
-            for (const auto& target : row) {
-                if (target.item.role == metadata::ArtworkRole::front) {
-                    fronts[target.scope.raw_path].push_back(&target.item);
-                }
+        for (const auto& row : inventory_rows_) {
+            if (row.item.role != metadata::ArtworkRole::front) {
+                continue;
+            }
+            for (const auto& target : row.targets) {
+                fronts[target.scope.raw_path].push_back(
+                    {target.ordinal, row.item.content_fingerprint});
             }
         }
     }
@@ -1535,23 +1482,20 @@ bool ArtworkSession::reviewFetchedCover(const std::string& replacement_raw_path)
         if (!writable_sources_.contains(source.raw_path)) {
             continue;
         }
-        const auto carried = fronts.find(source.raw_path);
+        const auto& carried = fronts[source.raw_path];
         for (const auto occurrence_index : source.occurrence_indexes) {
-            for (const auto* front :
-                 carried == fronts.end()
-                     ? std::span<const metadata::ArtworkInventoryItem* const>{}
-                     : std::span<const metadata::ArtworkInventoryItem* const>{carried->second}) {
+            for (const auto& front : carried) {
                 intents.push_back(metadata::ArtworkWritePlanIntent{
                     .occurrence_index = occurrence_index,
                     .raw_media_path = source.raw_path,
                     .expected_media_revision = source.captured_revision,
-                    .target_ordinal = front->source_ordinal,
-                    .expected_target_fingerprint = front->content_fingerprint,
+                    .target_ordinal = front.ordinal,
+                    .expected_target_fingerprint = front.fingerprint,
                     .kind = metadata::ArtworkWritePlanIntentKind::remove,
                     .replacement_raw_path = std::nullopt,
                     .added_role = metadata::ArtworkRole::front,
                     .added_description = {},
-                    .replacement_embedded_source = std::nullopt,
+                    .replacement_donor = std::nullopt,
                 });
             }
             intents.push_back(metadata::ArtworkWritePlanIntent{
@@ -1564,7 +1508,7 @@ bool ArtworkSession::reviewFetchedCover(const std::string& replacement_raw_path)
                 .replacement_raw_path = replacement_raw_path,
                 .added_role = metadata::ArtworkRole::front,
                 .added_description = {},
-                .replacement_embedded_source = std::nullopt,
+                .replacement_donor = std::nullopt,
             });
         }
     }
@@ -1584,6 +1528,17 @@ void ArtworkSession::discardPendingChanges() {
     showFront(front_image_, front_mixed_);
 }
 
+void ArtworkSession::clearSavedArtwork(const std::set<std::string>& paths) {
+    if (std::erase_if(pending_intents_, [&paths](const auto& intent) {
+            return paths.contains(intent.raw_media_path);
+        }) > 0U) {
+        updatePendingPresentation();
+        if (!hasPendingChanges()) {
+            showFront(front_image_, front_mixed_);
+        }
+    }
+}
+
 void ArtworkSession::undoSelectedPending() {
     std::set<std::string> targets;
     for (const auto& row : pending_selection_->selectedRows()) {
@@ -1599,12 +1554,18 @@ void ArtworkSession::undoSelectedPending() {
 }
 
 void ArtworkSession::updatePendingPresentation() {
-    ++preview_generation_;
     preview_cancellation_.request_cancellation();
     pending_model_->removeRows(0, pending_model_->rowCount());
     pending_rows_.clear();
     std::set<std::string> displayed;
-    std::set<std::pair<std::string, std::size_t>> removals;
+    using Target = std::pair<std::string_view, std::size_t>;
+    std::set<Target> removals;
+    std::map<Target, std::size_t> original_rows;
+    for (std::size_t row = 0; row < inventory_rows_.size(); ++row) {
+        for (const auto& target : inventory_rows_[row].targets) {
+            original_rows.try_emplace({target.scope.raw_path, target.ordinal}, row);
+        }
+    }
     for (const auto& intent : pending_intents_) {
         if (intent.kind == metadata::ArtworkWritePlanIntentKind::remove) {
             removals.emplace(intent.raw_media_path, intent.target_ordinal);
@@ -1632,33 +1593,30 @@ void ArtworkSession::updatePendingPresentation() {
              table_item(intent.kind == metadata::ArtworkWritePlanIntentKind::remove
                             ? QStringLiteral("Removed")
                             : QStringLiteral("Loading…"))});
-        if (intent.kind != metadata::ArtworkWritePlanIntentKind::add) {
-            for (std::size_t index = 0; index < action_targets_.size(); ++index) {
-                if (std::ranges::any_of(action_targets_[index], [&intent](const auto& target) {
-                        return target.scope.raw_path == intent.raw_media_path &&
-                               target.item.source_ordinal == intent.target_ordinal &&
-                               target.item.content_fingerprint ==
-                                   intent.expected_target_fingerprint;
-                    })) {
-                    auto* before = pending_model_->item(pending_model_->rowCount() - 1, 4);
-                    const auto image =
-                        items_model_->index(static_cast<int>(index), 0).data(Qt::DecorationRole);
-                    if (!image.isNull()) {
-                        before->setText({});
-                        before->setData(image, Qt::DecorationRole);
-                    }
-                    break;
-                }
-            }
+        if (intent.kind == metadata::ArtworkWritePlanIntentKind::add) {
+            continue;
+        }
+        const auto original = original_rows.find({intent.raw_media_path, intent.target_ordinal});
+        if (original == original_rows.end() ||
+            inventory_rows_[original->second].item.content_fingerprint !=
+                intent.expected_target_fingerprint) {
+            continue;
+        }
+        const auto image =
+            items_model_->index(static_cast<int>(original->second), 0).data(Qt::DecorationRole);
+        if (!image.isNull()) {
+            auto* before = pending_model_->item(pending_model_->rowCount() - 1, 4);
+            before->setText({});
+            before->setData(image, Qt::DecorationRole);
         }
     }
     startPendingPreviews();
-    for (std::size_t row = 0; row < action_targets_.size(); ++row) {
+    for (std::size_t row = 0; row < inventory_rows_.size(); ++row) {
         // Struck through once every copy the row stands for goes.
-        const auto& targets = action_targets_[row];
+        const auto& targets = inventory_rows_[row].targets;
         const auto removed =
             !targets.empty() && std::ranges::all_of(targets, [&removals](const auto& target) {
-                return removals.contains({target.scope.raw_path, target.item.source_ordinal});
+                return removals.contains({target.scope.raw_path, target.ordinal});
             });
         for (int column = 0; column < items_model_->columnCount(); ++column) {
             auto* item = items_model_->item(static_cast<int>(row), column);
@@ -1684,65 +1642,48 @@ void ArtworkSession::startPendingPreviews() {
         return;
     }
     preview_running_ = true;
-    preview_job_generation_ = preview_generation_;
     preview_cancellation_ = core::CancellationSource{};
-    preview_watcher_.setFuture(QtConcurrent::run([rows = pending_rows_,
-                                                  token = preview_cancellation_.token(),
-                                                  artwork = tools_.artwork] {
-        std::vector<QImage> images(rows.size());
-        std::unordered_map<std::string, QImage> cache;
-        for (std::size_t index = 0; index < rows.size(); ++index) {
-            if (token.is_cancellation_requested()) {
-                break;
-            }
-            const auto& intent = rows[index];
-            if (intent.kind == metadata::ArtworkWritePlanIntentKind::remove) {
-                continue;
-            }
-            const auto key =
-                intent.replacement_embedded_source
-                    ? intent.replacement_embedded_source->raw_source_path + std::string(1, '\0') +
-                          std::to_string(intent.replacement_embedded_source->source_ordinal)
-                    : intent.replacement_raw_path.value_or("");
-            if (const auto found = cache.find(key); found != cache.end()) {
-                images[index] = found->second;
-                continue;
-            }
-            auto evidence =
-                intent.replacement_embedded_source
-                    ? core::Result<metadata::ArtworkImageFile>{thumbnail_evidence(
-                          *intent.replacement_embedded_source)}
-                    : metadata::read_artwork_image_file(intent.replacement_raw_path.value_or(""),
-                                                        maximum_thumbnail_source_bytes, token);
-            QImage thumbnail;
-            if (evidence) {
-                // A picture copied from another track is the engine's; one
-                // picked or downloaded is this computer's.
-                auto bytes =
-                    intent.replacement_embedded_source
-                        ? artwork.image_bytes(*evidence, maximum_thumbnail_source_bytes, token)
-                        : metadata::read_artwork_image_bytes(*evidence,
-                                                             maximum_thumbnail_source_bytes, token);
-                if (bytes && !token.is_cancellation_requested()) {
-                    thumbnail =
-                        decode_thumbnail(QByteArray{reinterpret_cast<const char*>(bytes->data()),
-                                                    static_cast<qsizetype>(bytes->size())});
+    preview_watcher_.setFuture(QtConcurrent::run(
+        [rows = pending_rows_, token = preview_cancellation_.token(), artwork = tools_.artwork] {
+            std::vector<QImage> images(rows.size());
+            std::unordered_map<std::string, QImage> cache;
+            for (std::size_t index = 0; index < rows.size(); ++index) {
+                if (token.is_cancellation_requested()) {
+                    break;
                 }
+                const auto& intent = rows[index];
+                if (intent.kind == metadata::ArtworkWritePlanIntentKind::remove) {
+                    continue;
+                }
+                const auto& donor = intent.replacement_donor;
+                const auto key = donor ? std::string{"engine:"} + metadata::artwork_fingerprint_hex(
+                                                                      donor->content_fingerprint)
+                                       : "local:" + intent.replacement_raw_path.value_or("");
+                if (const auto found = cache.find(key); found != cache.end()) {
+                    images[index] = found->second;
+                    continue;
+                }
+                // Copied covers belong to the engine. Picked or downloaded images are local.
+                auto bytes =
+                    donor ? artwork.image_bytes(*donor, maximum_thumbnail_source_bytes, token)
+                          : metadata::read_picked_artwork_bytes(
+                                intent.replacement_raw_path.value_or(""),
+                                maximum_thumbnail_source_bytes, token);
+                auto thumbnail = decode_thumbnail(bytes, token);
+                cache.emplace(key, thumbnail);
+                images[index] = std::move(thumbnail);
             }
-            cache.emplace(key, thumbnail);
-            images[index] = std::move(thumbnail);
-        }
-        return images;
-    }));
+            return images;
+        }));
 }
 
 void ArtworkSession::finishPendingPreviews() {
     preview_running_ = false;
-    if (preview_job_generation_ != preview_generation_) {
+    const auto images = preview_watcher_.future().takeResult();
+    if (preview_cancellation_.is_cancellation_requested()) {
         startPendingPreviews();
         return;
     }
-    const auto images = preview_watcher_.result();
     for (std::size_t index = 0; index < images.size() && index < pending_rows_.size(); ++index) {
         if (pending_rows_[index].kind == metadata::ArtworkWritePlanIntentKind::remove) {
             continue;
@@ -1781,10 +1722,10 @@ void ArtworkSession::exportSelected(const QString& directory) {
     requests.reserve(selected.size());
     for (std::size_t position = 0; position < selected.size(); ++position) {
         const auto row = selected[position];
-        if (row < 0 || static_cast<std::size_t>(row) >= copy_targets_.size()) {
+        if (row < 0 || static_cast<std::size_t>(row) >= inventory_rows_.size()) {
             continue;
         }
-        const auto& source = copy_targets_[static_cast<std::size_t>(row)].item;
+        const auto& source = inventory_rows_[static_cast<std::size_t>(row)].item;
         const auto filename = "artwork-" + std::to_string(position + 1U) + "-" +
                               std::string{metadata::artwork_role_name(source.role)} +
                               std::string{export_extension(source.mime_type)};
@@ -1884,7 +1825,7 @@ void ArtworkSession::finishExport() {
 // Saving.
 
 void ArtworkSession::requestStop() {
-    if (stop_requested_ || (!plan_running_ && !apply_running_ && !export_running_)) {
+    if (stop_requested_ || (!plan_running_ && !apply_progress_ && !export_running_)) {
         return;
     }
     stop_requested_ = true;
@@ -1929,7 +1870,7 @@ void ArtworkSession::save() {
                     std::unexpected(std::move(staged.error())));
             }
             return std::make_shared<core::Result<metadata::ArtworkWritePlan>>(
-                operations::plan_artwork_storage(*staged, policy, cancellation,
+                operations::plan_artwork_storage(std::move(*staged), policy, cancellation,
                                                  artworkFitterFor(tools), tools.artwork));
         }));
 }
@@ -1948,12 +1889,7 @@ void ArtworkSession::finishReview() {
     }
     auto plan = std::make_shared<const metadata::ArtworkWritePlan>(std::move(**result));
     if (plan->ready()) {
-        std::vector<metadata::FolderImageWritePlan> folders;
-        for (const auto& source : plan->sources) {
-            if (source.folder_image) {
-                folders.push_back(*source.folder_image);
-            }
-        }
+        auto folders = folderImageReviewRows(*plan);
         emit changed();
         if (folders.empty()) {
             startApply(std::move(plan));
@@ -1999,7 +1935,7 @@ void ArtworkSession::folderImagesReviewed(const bool accepted) {
 }
 
 void ArtworkSession::startApply(std::shared_ptr<const metadata::ArtworkWritePlan> plan) {
-    if (!plan || !plan->ready() || !applier_factory_ || apply_running_) {
+    if (!plan || !plan->ready() || !applier_factory_ || apply_progress_) {
         return;
     }
     auto applier = applier_factory_();
@@ -2010,49 +1946,24 @@ void ArtworkSession::startApply(std::shared_ptr<const metadata::ArtworkWritePlan
     }
     mutation_cancellation_.request_cancellation();
     mutation_cancellation_ = core::CancellationSource{};
-    apply_progress_state_ = std::make_shared<ArtworkApplyProgressState>();
-    apply_progress_state_->states.assign(plan->sources.size(),
-                                         operations::ArtworkApplySourceState::pending);
-    apply_progress_state_->issues.resize(plan->sources.size());
-    apply_running_ = true;
-    emit operationRunningChanged(true);
     const auto total = plan->sources.size();
+    apply_progress_ = std::make_shared<ApplyProgress>(total);
+    emit operationRunningChanged(true);
     setStatus(QStringLiteral("Saving artwork · 0 of %1").arg(total));
     setProgressVisible(true, static_cast<int>(total));
     apply_progress_timer_.start();
     emit changed();
 
-    const auto cancellation = mutation_cancellation_.token();
-    const auto progress_state = apply_progress_state_;
-    apply_watcher_.setFuture(
-        QtConcurrent::run([plan = std::move(plan), applier = std::move(applier), progress_state,
-                           cancellation]() mutable {
-            const operations::ArtworkApplyProgressCallback progress =
-                [progress_state](const operations::ArtworkApplyProgress& update) {
-                    std::scoped_lock lock{progress_state->mutex};
-                    if (update.source_index >= progress_state->states.size()) {
-                        return;
-                    }
-                    progress_state->states[update.source_index] = update.state;
-                    progress_state->issues[update.source_index] = update.issue;
-                    progress_state->completed_sources = update.completed_sources;
-                };
-            return std::make_shared<core::Result<operations::ArtworkApplyResult>>(
-                applier(*plan, progress, cancellation));
-        }));
+    runApply(apply_watcher_, std::move(plan), std::move(applier), apply_progress_,
+             mutation_cancellation_.token());
 }
 
 void ArtworkSession::updateApplyProgress() {
-    if (!apply_running_ || !apply_progress_state_) {
+    if (!apply_progress_) {
         return;
     }
-    std::size_t completed = 0U;
-    std::size_t total = 0U;
-    {
-        std::scoped_lock lock{apply_progress_state_->mutex};
-        completed = apply_progress_state_->completed_sources;
-        total = apply_progress_state_->states.size();
-    }
+    const auto completed = apply_progress_->completed.load();
+    const auto total = apply_progress_->total.load();
     progress_value_ = static_cast<int>(completed);
     setStatus(QStringLiteral("Saving artwork · %1 of %2%3")
                   .arg(completed)
@@ -2062,7 +1973,7 @@ void ArtworkSession::updateApplyProgress() {
 }
 
 void ArtworkSession::finishApply() {
-    apply_running_ = false;
+    apply_progress_.reset();
     apply_progress_timer_.stop();
     setProgressVisible(false);
     emit operationRunningChanged(false);
@@ -2109,7 +2020,7 @@ void ArtworkSession::finishApply() {
         } else {
             std::vector<PreparationFeedbackRow> rows;
             for (const auto& source_result : outcome.sources) {
-                if (source_result.state == operations::ArtworkApplySourceState::committed) {
+                if (source_result.state == operations::MetadataApplySourceState::committed) {
                     continue;
                 }
                 rows.push_back(PreparationFeedbackRow{
@@ -2137,7 +2048,6 @@ void ArtworkSession::finishApply() {
                 std::move(rows));
         }
     }
-    apply_progress_state_.reset();
     emit changed();
 }
 

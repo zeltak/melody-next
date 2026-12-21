@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
+#include "bench/engine_list_sync.hpp"
 #include "workspace/workspace.hpp"
 
 #include "workspace/file_opening.hpp"
@@ -8,9 +9,9 @@
 #include "trackknife/engine/track_description.hpp"
 #include "trackknife/metadata/flac_mapping.hpp"
 #include "uicommon/debug_log.hpp"
-#include "uicommon/list_persistence_service.hpp"
 #include "uicommon/track_view_layout.hpp"
 #include "workspace/list_view_definitions.hpp"
+#include "workspace/preset_service.hpp"
 #include "workspace/tab_store.hpp"
 #include "workspace/workspace_view.hpp"
 
@@ -24,7 +25,6 @@
 #include <iterator>
 #include <ranges>
 #include <span>
-#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -75,18 +75,11 @@ std::vector<LocalTrackRow> rowsOfItems(const std::span<const persistence::ListIt
         row.entry_id = item.entry_id;
         row.raw_path = item.source_reference;
         row.logical_reference = item.logical_reference;
-        if (item.source_selection) {
-            row.selection = formats::AudioSourceSelection{
-                .stream_index = item.source_selection->audio_stream_index,
-                .subsong_index = item.source_selection->subsong_index,
-            };
-        }
-        if (item.segment) {
-            row.segment = formats::SampleRange{.start_sample = item.segment->start_sample,
-                                               .end_sample = item.segment->end_sample};
-        }
+        row.selection = item.source_selection.value_or(formats::AudioSourceSelection{});
+        row.segment = item.segment;
         row.duration_ms = item.duration_ms;
         row.source_revision = item.source_revision;
+        row.metadata.fields.reserve(item.fields.size());
         for (const auto& field : item.fields) {
             const auto canonical_name =
                 field.name.empty()
@@ -107,7 +100,7 @@ std::vector<LocalTrackRow> rowsOfItems(const std::span<const persistence::ListIt
             }
         }
         remove_shadowed_probed_metadata(row.metadata);
-        project_display_metadata(row);
+        row.restoreSnapshotFields();
         row.probed = row.selection.stream_index.has_value() ||
                      row.selection.subsong_index.has_value() || row.segment.has_value() ||
                      row.duration_ms.has_value() || !item.fields.empty();
@@ -127,6 +120,17 @@ Workspace::prepareLists(std::vector<persistence::ListDocument> documents) {
         prepared.push_back({.document = std::move(document), .rows = std::move(rows)});
     }
     return prepared;
+}
+
+ListTab* Workspace::addScratchList(std::string name, const EngineKey& engine, const bool select) {
+    return addList(persistence::ListDocument{.id = core::StableId::random(),
+                                             .kind = persistence::ListKind::scratch,
+                                             .name = std::move(name),
+                                             .pinned = false,
+                                             .dirty = false,
+                                             .items = {},
+                                             .engine = engine.stored()},
+                   select);
 }
 
 ListTab* Workspace::addList(persistence::ListDocument document, const bool select) {
@@ -167,16 +171,15 @@ void Workspace::adoptEngineList(const persistence::ListDocument& document) {
     if (tab == nullptr) {
         return;
     }
-    std::unordered_map<std::string, const LocalTrackRow*> current;
-    for (const auto& row : tab->model->rows()) {
-        current.emplace(row.entry_id.to_string(), &row);
-    }
     auto rows = rowsOfDocument(document);
     for (auto& row : rows) {
-        const auto known = current.find(row.entry_id.to_string());
-        if (known != current.end() && known->second->raw_path == row.raw_path &&
-            known->second->segment == row.segment && known->second->selection == row.selection) {
-            row = *known->second;
+        const auto at = tab->model->rowOfEntry(row.entry_id, -1);
+        if (at >= 0) {
+            const auto& known = tab->model->rows()[static_cast<std::size_t>(at)];
+            if (known.raw_path == row.raw_path && known.segment == row.segment &&
+                known.selection == row.selection) {
+                row = known;
+            }
         }
     }
     tab->model->replaceRows(std::move(rows));
@@ -208,12 +211,10 @@ void Workspace::describeEngineRows(ListTab& tab) {
     // title is its own.
     // And the rows whose files changed since.
     std::vector<core::StableId> entries;
-    std::unordered_set<std::string> again;
-    for (const auto& entry : redescribe_.take(id)) {
-        again.insert(entry.to_string());
-    }
+    const auto pending = redescribe_.take(id);
+    const std::unordered_set<core::StableId> again(pending.begin(), pending.end());
     for (const auto& row : tab.model->rows()) {
-        if (!row.segment && (!row.source_revision || again.contains(row.entry_id.to_string()))) {
+        if (!row.segment && (!row.source_revision || again.contains(row.entry_id))) {
             entries.push_back(row.entry_id);
         }
     }
@@ -244,64 +245,48 @@ void Workspace::describeEngineRowsFrom(const QString& document_id,
     }
     // By path -- a tab is no list of the engine's.
     auto asked = protocol::Json::array();
-    std::vector<std::string> asked_entries;
-    {
-        std::unordered_map<std::string, std::string> path_of;
-        for (const auto& row : tab->model->rows()) {
-            path_of.emplace(row.entry_id.to_string(), row.raw_path);
-        }
-        for (auto index = from; index < std::min(entries.size(), from + part); ++index) {
-            const auto entry = entries[index].to_string();
-            if (const auto path = path_of.find(entry); path != path_of.end()) {
-                asked.push_back(protocol::encode_raw_path(path->second));
-                asked_entries.push_back(entry);
-            }
+    std::vector<std::pair<core::StableId, std::string>> requested;
+    const auto end = std::min(entries.size(), from + part);
+    requested.reserve(end - from);
+    for (auto index = from; index < end; ++index) {
+        const auto row = tab->model->rowOfEntry(entries[index], -1);
+        if (row >= 0) {
+            const auto& path = tab->model->rows()[static_cast<std::size_t>(row)].raw_path;
+            asked.push_back(protocol::encode_raw_path(path));
+            requested.emplace_back(entries[index], path);
         }
     }
     engine->request(
         QStringLiteral("catalogue.describe"), protocol::Json{{"paths", std::move(asked)}},
-        [this, document_id, entries = std::move(entries), from, done,
-         asked_entries =
-             std::move(asked_entries)](const core::Result<protocol::Json>& answer) mutable {
+        [this, document_id, entries = std::move(entries), end, done,
+         requested = std::move(requested)](const core::Result<protocol::Json>& answer) mutable {
             auto* target = tabForDocument(document_id);
-            if (target == nullptr || !answer) {
+            if (target == nullptr || !answer || !answer->contains("items") ||
+                !answer->at("items").is_array()) {
                 done();
                 return;
             }
-            std::unordered_map<std::string, int> row_of;
-            const auto& rows = target->model->rows();
-            for (int row = 0; row < static_cast<int>(rows.size()); ++row) {
-                row_of.emplace(rows[static_cast<std::size_t>(row)].entry_id.to_string(), row);
-            }
             bool described = false;
-            const auto items = answer->value("items", protocol::Json::array());
-            for (std::size_t index = 0; index < items.size(); ++index) {
+            const auto& items = answer->at("items");
+            // Replies are positional. The model resolves each identity again
+            // and verifies that the file we asked about still occupies it.
+            for (std::size_t index = 0; index < std::min(items.size(), requested.size()); ++index) {
                 const auto& item = items[index];
                 const auto library = item.find("library");
-                // The answers come in the order asked.
-                if (index >= asked_entries.size()) {
-                    break;
-                }
-                const auto& entry = asked_entries[index];
-                const auto at = row_of.find(entry);
-                if (library == item.end() || library->is_null() || at == row_of.end()) {
+                if (library == item.end() || library->is_null()) {
                     continue;
                 }
-                const auto& current = rows[static_cast<std::size_t>(at->second)];
-                auto track = engine::described_track(*library, current.raw_path);
-                if (!track) {
-                    continue;
+                auto& [entry, path] = requested[index];
+                if (auto track = engine::described_track(*library, std::move(path))) {
+                    if (target->model->describeRow(entry, cached_library_row(std::move(*track)))) {
+                        described = true;
+                    }
                 }
-                auto row = cached_library_row(*track);
-                row.source_revision = track->revision;
-                described =
-                    target->model->describeRow(at->second, current.entry_id, std::move(row)) ||
-                    described;
             }
             if (described) {
                 syncArtwork(*target);
             }
-            describeEngineRowsFrom(document_id, std::move(entries), from + part);
+            describeEngineRowsFrom(document_id, std::move(entries), end);
         });
 }
 
@@ -332,21 +317,19 @@ void Workspace::openEngineList(const EngineKey& key, const QString& id,
     }
     engine->request(
         QStringLiteral("list.get"), protocol::Json{{"id", id.toStdString()}},
-        [this, key, then = std::move(then)](const core::Result<protocol::Json>& answer) {
+        [this, key, id, then = std::move(then)](const core::Result<protocol::Json>& answer) {
             if (!answer) {
                 view_->showMessage(QStringLiteral("Could not open the list: %1")
                                        .arg(QString::fromStdString(answer.error().message)),
                                    5'000);
                 return;
             }
-            auto document = EngineListSync::documentFromAnswer(*answer, key);
-            if (!document) {
+            if (answer->value("id", std::string{}) != id.toStdString()) {
                 return;
             }
-            if (auto* open = tabForDocument(document->id); open != nullptr) {
+            if (auto* open = tabForDocument(id); open != nullptr) {
                 view_->showList(*open);
-            } else {
-                list_sync_->opened(*answer, key);
+            } else if (auto document = list_sync_->opened(*answer, key)) {
                 if (auto* added = addList(std::move(*document), true)) {
                     describeEngineRows(*added);
                 }
@@ -390,17 +373,8 @@ persistence::ListDocument Workspace::documentOf(const ListTab& tab) const {
             .profile_id = std::nullopt,
             .source_reference = row.raw_path,
             .logical_reference = row.logical_reference,
-            .segment = row.segment ? std::optional{persistence::ListItemSegment{
-                                         .start_sample = row.segment->start_sample,
-                                         .end_sample = row.segment->end_sample,
-                                     }}
-                                   : std::nullopt,
-            .source_selection = row.selection.stream_index || row.selection.subsong_index
-                                    ? std::optional{persistence::ListItemSourceSelection{
-                                          .audio_stream_index = row.selection.stream_index,
-                                          .subsong_index = row.selection.subsong_index,
-                                      }}
-                                    : std::nullopt,
+            .segment = row.segment,
+            .source_selection = persistence::explicit_selection(row.selection),
             .duration_ms = row.duration_ms,
             .source_revision = row.source_revision,
             .fields = {},
@@ -496,7 +470,7 @@ void Workspace::persistNow(const bool wait) {
         }
     }
     if (list_sync_ != nullptr) {
-        list_sync_->update(writes, engineItems());
+        list_sync_->update(writes);
     }
     const auto settle =
         [this](const std::vector<std::pair<core::StableId, ListTab::Saved>>& states) {
@@ -611,14 +585,7 @@ void Workspace::openLocalPaths(std::vector<std::string> raw_paths) {
         });
         tab = local != list_tabs_.end()
                   ? local->get()
-                  : addList(persistence::ListDocument{.id = core::StableId::random(),
-                                                      .kind = persistence::ListKind::scratch,
-                                                      .name = untitled_list_name,
-                                                      .pinned = false,
-                                                      .dirty = false,
-                                                      .items = {},
-                                                      .engine = {}},
-                            true);
+                  : addScratchList(untitled_list_name, EngineKey::local(), true);
         view_->showList(*tab);
     }
     opening_->open(std::move(raw_paths), QString::fromStdString(tab->document.id.to_string()), -1);
@@ -635,16 +602,8 @@ bool Workspace::openLocalPathsInList(const QString& name, std::vector<std::strin
     const auto found = std::ranges::find_if(list_tabs_, [&wanted](const auto& candidate) {
         return EngineKey::of(candidate->document).isLocal() && candidate->document.name == wanted;
     });
-    auto* tab = found != list_tabs_.end()
-                    ? found->get()
-                    : addList(persistence::ListDocument{.id = core::StableId::random(),
-                                                        .kind = persistence::ListKind::scratch,
-                                                        .name = wanted,
-                                                        .pinned = false,
-                                                        .dirty = false,
-                                                        .items = {},
-                                                        .engine = {}},
-                              true);
+    auto* tab =
+        found != list_tabs_.end() ? found->get() : addScratchList(wanted, EngineKey::local(), true);
     view_->showList(*tab);
     opening_->open(std::move(raw_paths), QString::fromStdString(tab->document.id.to_string()), -1);
     return true;
@@ -986,14 +945,7 @@ ListTab* Workspace::transferRowsToNewList(ListTab* source_tab, LocalListModel* s
         return nullptr;
     }
     // The new list is the same engine's as the rows.
-    auto* destination = addList(persistence::ListDocument{.id = core::StableId::random(),
-                                                          .kind = persistence::ListKind::scratch,
-                                                          .name = utf8Bytes(name),
-                                                          .pinned = false,
-                                                          .dirty = false,
-                                                          .items = {},
-                                                          .engine = from.stored()},
-                                false);
+    auto* destination = addScratchList(utf8Bytes(name), from, false);
     const auto id = document_text(destination->document.id);
     if (!transferRows(source_tab, source_model, from, dynamic, std::move(rows), id, move, -1)) {
         return nullptr;
@@ -1003,14 +955,7 @@ ListTab* Workspace::transferRowsToNewList(ListTab* source_tab, LocalListModel* s
 
 ListTab* Workspace::openDynamicResult(const QString& name, std::vector<LocalTrackRow> rows,
                                       const EngineKey& engine, const bool show) {
-    auto* destination = addList(persistence::ListDocument{.id = core::StableId::random(),
-                                                          .kind = persistence::ListKind::scratch,
-                                                          .name = utf8Bytes(name),
-                                                          .pinned = false,
-                                                          .dirty = false,
-                                                          .items = {},
-                                                          .engine = engine.stored()},
-                                false);
+    auto* destination = addScratchList(utf8Bytes(name), engine, false);
     destination->view_layout = defaultTrackViewLayout(ui::TrackViewPresentation::plain_columns);
     destination->model->replaceRows(std::move(rows));
     markTabDirty(*destination);
@@ -1055,7 +1000,7 @@ void Workspace::addImportedList(std::vector<LocalTrackRow> rows, const QString& 
 }
 
 void Workspace::backupWorkspace(const QString& path) {
-    if (persistence_ == nullptr) {
+    if (preset_service_ == nullptr) {
         return;
     }
     const auto settings_path = path + QStringLiteral(".settings.ini");
@@ -1099,7 +1044,7 @@ void Workspace::backupWorkspace(const QString& path) {
         return;
     }
     view_->showMessage(QStringLiteral("Backing up workspace database…"), 0);
-    persistence_->backupDatabase(
+    preset_service_->backupDatabase(
         destination, [this, path, settings_path, temporary_settings](QString error) {
             if (error.isEmpty() && !QFile::rename(temporary_settings, settings_path)) {
                 error = QStringLiteral("database saved, but settings could not be published");

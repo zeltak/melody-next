@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-#include "trackknife/engine/catalogue.hpp"
+#include "trackknife/engine/local_catalogue.hpp"
 #include "trackknife/persistence/local_library.hpp"
 
 #include "track_format.hpp"
@@ -198,7 +198,7 @@ core::Result<std::size_t> LocalCatalogue::refresh(const std::vector<std::string>
             }
         }
         auto after = library->albums_touching(present);
-        Change change{.paths = raw_paths, .albums = {}, .everything = false};
+        CatalogueChange change{.paths = raw_paths, .albums = {}, .everything = false};
         if (before) {
             change.albums = std::move(*before);
         }

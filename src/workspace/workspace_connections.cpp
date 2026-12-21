@@ -5,9 +5,14 @@
 // come and go, and let go of. Nothing here reads the remote files: what they
 // are comes from the engine that has them.
 
+#include "bench/desktop_notifier.hpp"
+#include "bench/engine_list_sync.hpp"
+#include "trackknife/engine/catalogue.hpp"
+#include "trackknife/engine/remote_file_work.hpp"
 #include "uicommon/debug_log.hpp"
 #include "workspace/library_browser.hpp"
 #include "workspace/output_choices.hpp"
+#include "workspace/plugin_triggers.hpp"
 #include "workspace/workspace.hpp"
 
 #include "workspace/file_opening.hpp"
@@ -42,8 +47,7 @@ void Workspace::sayVersion(EnginePlayback& playback) {
 void Workspace::connectLocalEngine() {
     // Built once, before anything that needs a catalogue: the panel, the
     // search dialog and dynamic playlists all take this rather than a path.
-    localEngine().catalogue =
-        std::make_unique<CatalogueSource>(database_path_, CatalogueSource::Role::local);
+    localEngine().catalogue = std::make_unique<CatalogueSource>(CatalogueSource::Role::local);
     // Its own connection: the engine serves one connection in order, so a
     // transport command behind a library query would wait for it.
     localEngine().playback = new EnginePlayback(*localEngine().catalogue, this);
@@ -78,7 +82,7 @@ void Workspace::connectLocalEngine() {
     connect(localPlayback(), &EnginePlayback::albumsAdded, this,
             [this](const std::vector<AlbumArrival>& albums) {
                 if (libraryKey().isLocal()) {
-                    view_->albumsAdded(albums);
+                    triggers_->albumsAdded(albums);
                 }
             });
     connect(localPlayback(), &EnginePlayback::artistImageChanged, this,
@@ -90,7 +94,12 @@ void Workspace::connectLocalEngine() {
     connect(localPlayback(), &EnginePlayback::failed, this, [this](const QString& message) {
         view_->showMessage(QStringLiteral("Engine: %1").arg(message), 8'000);
     });
-    list_sync_ = new EngineListSync(this);
+    list_sync_ = new EngineListSync(
+        [this](const core::StableId& id) {
+            const auto* tab = tabForDocument(id);
+            return tab ? std::optional{engineItemsOf(*tab)} : std::nullopt;
+        },
+        this);
     list_sync_->setEngine(EngineKey::local(), localPlayback());
     connect(list_sync_, &EngineListSync::adopted, this, &Workspace::adoptEngineList);
     connect(list_sync_, &EngineListSync::wantsSave, this, &Workspace::schedulePersist);
@@ -251,8 +260,7 @@ void Workspace::connectRemoteEngine(const RemoteEngineSetting& setting) {
                      : EngineKey::fromText(QStringLiteral("address:") + setting.address);
     added->setting = setting;
     added->password = sharedEnginePassword();
-    added->catalogue =
-        std::make_unique<CatalogueSource>(database_path_, setting.address, added->password);
+    added->catalogue = std::make_unique<CatalogueSource>(setting.address, added->password);
     if (!added->catalogue->configured()) {
         return;
     }
@@ -275,6 +283,33 @@ void Workspace::connectRemoteEngine(const RemoteEngineSetting& setting) {
             view_->engineListsChanged();
         });
     }
+    connect(link->playback, &EnginePlayback::playbackSwitched, this, [this, link] {
+        if (transport_ != link->playback)
+            return;
+        if (auto* tab = tabForDocument(playback_.anchors.document))
+            tab->model->setCurrentSource({}, -1);
+        ++engine_queue_asked_;
+        ++engine_reattach_asked_;
+        playback_.requests = {};
+        view_->refreshUpNext();
+        resetPlaybackTracking();
+        const auto state = transport_->state();
+        engine_consumed_ = state.consumed;
+        engine_queue_revision_ = state.queue_revision;
+        if (auto entry = core::StableId::parse(state.entry.toStdString())) {
+            for (const auto& tab : list_tabs_) {
+                const auto row = tab->model->rowOfEntry(*entry, -1);
+                if (row < 0)
+                    continue;
+                playback_.anchors.document = tab->document.id;
+                playback_.anchors.current = *entry;
+                playback_.row = row;
+                tab->model->setCurrentSource(tab->model->source(row), row);
+                break;
+            }
+        }
+        rememberEngineState(transport_);
+    });
     connect(link->playback, &EnginePlayback::changed, this, [this, link] {
         followIfStartedElsewhere(link->playback);
         if (transport_ == link->playback) {
@@ -296,7 +331,7 @@ void Workspace::connectRemoteEngine(const RemoteEngineSetting& setting) {
     connect(link->playback, &EnginePlayback::albumsAdded, this,
             [this, link](const std::vector<AlbumArrival>& albums) {
                 if (libraryKey() == link->key) {
-                    view_->albumsAdded(albums);
+                    triggers_->albumsAdded(albums);
                 }
             });
     connect(link->playback, &EnginePlayback::artistImageChanged, this,
@@ -332,7 +367,7 @@ void Workspace::connectRemoteEngine(const RemoteEngineSetting& setting) {
         // window was away, or before it restarted, is taken, not overwritten.
         if (link->playback == transport_) {
             engine_requests_revision_.reset();
-            engine_requests_known_ = false;
+            engine_requests_.reset();
         }
         // Its tab, named after it -- by address if it was made while the
         // remote was away, which is renamed now that it has said its name.
@@ -403,8 +438,9 @@ void Workspace::loadListHistory(LocalListModel& model, const EngineKey& engine) 
         return;
     }
     // Asked of the list's engine, off the window's thread.
-    QtConcurrent::run([catalogue = std::shared_ptr{catalogues->openDeferred()},
-                       sources = std::move(sources)] { return catalogue->history_facts(sources); })
+    QtConcurrent::run([catalogue = catalogues->openDeferred(), sources = std::move(sources)] {
+        return catalogue->history_facts(sources);
+    })
         .then(this, [loaded = QPointer{&model}, entries = std::move(entries)](
                         core::Result<std::vector<std::array<std::int64_t, 6>>> history) {
             // Its list closed meanwhile.
@@ -427,7 +463,7 @@ void Workspace::adoptLibraryChange(const EngineKey& engine, const std::vector<st
         found->browser->applyChanges(albums, everything);
     }
     if (engine == libraryKey()) {
-        view_->libraryChanged();
+        triggers_->libraryChanged();
     }
     // A file read again may have brought a rating in its tags,
     // which its engine does not tell as one.
@@ -445,15 +481,28 @@ void Workspace::adoptLibraryChange(const EngineKey& engine, const std::vector<st
         if (auto entries = tab->model->entriesAt(paths, everything); !entries.empty()) {
             describeEngineEntries(*tab, std::move(entries));
         }
-        if (everything) {
-            scheduleMissingCheck(id);
-            continue;
-        }
+        // A cover may have appeared since the list cached a miss. The
+        // album group can stay the same even when the file has changed.
+        bool retry_covers = false;
         std::vector<std::string> touched;
         for (const auto& row : tab->model->rows()) {
-            if (at.covers(row.raw_path)) {
+            if (!everything && !at.covers(row.raw_path)) {
+                continue;
+            }
+            if (!everything) {
                 touched.push_back(row.raw_path);
             }
+            const auto key = LocalListModel::groupKeyOf(row);
+            if (const auto cached = covers_.cached(key); cached && cached->isNull()) {
+                covers_.forget(key);
+                retry_covers = true;
+            }
+        }
+        if (retry_covers) {
+            syncArtwork(*tab);
+        }
+        if (everything) {
+            scheduleMissingCheck(id);
         }
         if (!touched.empty()) {
             checkMissing(id, std::move(touched));
@@ -612,6 +661,72 @@ void Workspace::watchTogether(EngineLink& link) {
             });
 }
 
+void configureTaggerLookups(engine::RemoteFileWork& work, bool include_cleared) {
+    // Connecting leaves unconfigured keys alone. Saving an empty key must
+    // also clear the old value on the engine.
+    const QSettings chosen;
+    const auto send = [&](const char* setting, auto method) {
+        const auto key = QLatin1String(setting);
+        const auto value = chosen.value(key).toString().trimmed();
+        if (!value.isEmpty() || (include_cleared && chosen.contains(key)))
+            static_cast<void>((work.*method)(value.toStdString()));
+    };
+    send(SettingsKeys::acoustid_client_key, &engine::RemoteFileWork::set_acoustid_key);
+    send(SettingsKeys::discogs_token_key, &engine::RemoteFileWork::set_discogs_token);
+    send(SettingsKeys::fanart_api_key, &engine::RemoteFileWork::set_fanart_key);
+    if (chosen.contains(QLatin1String(SettingsKeys::artist_image_store_key)) ||
+        chosen.contains(QLatin1String(SettingsKeys::artist_image_location_key))) {
+        static_cast<void>(work.set_artist_image_storage(
+            chosen.value(QLatin1String(SettingsKeys::artist_image_store_key), false).toBool(),
+            chosen
+                .value(QLatin1String(SettingsKeys::artist_image_location_key),
+                       QStringLiteral("artist-folder"))
+                .toString()
+                .toStdString()));
+    }
+}
+
+std::vector<EngineInterruption> interruptedFiles(const protocol::Json& answer) {
+    std::vector<EngineInterruption> interrupted;
+    for (const auto& entry : answer.value("interrupted", protocol::Json::array())) {
+        auto id = core::StableId::parse(entry.value("id", std::string{}));
+        auto path = protocol::decode_raw_path(entry.value("path", std::string{}));
+        if (!id || !path) {
+            continue;
+        }
+        const auto message = entry.find("message");
+        const bool has_message = message != entry.end() && message->is_string();
+        // A move names where it was going, as this window's
+        // own interrupted moves do.
+        std::optional<std::string> target;
+        if (const auto encoded = entry.value("target", std::string{}); !encoded.empty()) {
+            if (auto decoded = protocol::decode_raw_path(encoded)) {
+                target = std::move(*decoded);
+            }
+        }
+        QString detail;
+        if (has_message) {
+            detail = QString::fromStdString(message->get<std::string>());
+        } else if (target) {
+            detail = QStringLiteral("An interrupted move could not be finished or "
+                                    "safely rolled back");
+        } else {
+            detail = QStringLiteral("An interrupted tag write could not be "
+                                    "finished or safely rolled back; the file "
+                                    "was left untouched");
+        }
+        if (target) {
+            detail += QStringLiteral(" · planned target %1")
+                          .arg(QString::fromStdString(core::display_raw_path(*target)));
+        }
+        interrupted.push_back(EngineInterruption{.id = *id,
+                                                 .raw_path = std::move(*path),
+                                                 .detail = std::move(detail),
+                                                 .move = target.has_value()});
+    }
+    return interrupted;
+}
+
 void Workspace::watchFileWork(EngineLink& link) {
     if (link.playback == nullptr) {
         return;
@@ -632,41 +747,8 @@ void Workspace::watchFileWork(EngineLink& link) {
             std::vector<EngineInterruption> interrupted;
             std::size_t recovered = 0U;
             if (does) {
-                // The engine looks things up with the key kept in
-                // Settings; handed over whenever it connects.
-                const auto key = QSettings{}
-                                     .value(QLatin1String(SettingsKeys::acoustid_client_key))
-                                     .toString()
-                                     .trimmed();
-                if (!key.isEmpty()) {
-                    static_cast<void>(work->set_acoustid_key(key.toStdString()));
-                }
-                // And the Discogs token, the same way.
-                const auto token = QSettings{}
-                                       .value(QLatin1String(SettingsKeys::discogs_token_key))
-                                       .toString()
-                                       .trimmed();
-                if (!token.isEmpty()) {
-                    static_cast<void>(work->set_discogs_token(token.toStdString()));
-                }
-                // And the fanart.tv key and artist-image storage preference.
+                configureTaggerLookups(*work);
                 const QSettings chosen;
-                const auto fanart =
-                    chosen.value(QLatin1String(SettingsKeys::fanart_api_key)).toString().trimmed();
-                if (!fanart.isEmpty()) {
-                    static_cast<void>(work->set_fanart_key(fanart.toStdString()));
-                }
-                if (chosen.contains(QLatin1String(SettingsKeys::artist_image_store_key)) ||
-                    chosen.contains(QLatin1String(SettingsKeys::artist_image_location_key))) {
-                    static_cast<void>(work->set_artist_image_storage(
-                        chosen.value(QLatin1String(SettingsKeys::artist_image_store_key), false)
-                            .toBool(),
-                        chosen
-                            .value(QLatin1String(SettingsKeys::artist_image_location_key),
-                                   QStringLiteral("artist-folder"))
-                            .toString()
-                            .toStdString()));
-                }
                 // Once chosen in Settings, whether ratings go into the files
                 // is the same on every engine this window reaches.
                 if (chosen.contains(QLatin1String(SettingsKeys::ratings_in_tags_key))) {
@@ -688,45 +770,7 @@ void Workspace::watchFileWork(EngineLink& link) {
                 if (auto answer = work->interrupted()) {
                     // What it finished or rolled back at its start, itself.
                     recovered = answer->value("recovered", std::size_t{0U});
-                    for (const auto& entry :
-                         answer->value("interrupted", protocol::Json::array())) {
-                        auto id = core::StableId::parse(entry.value("id", std::string{}));
-                        auto path = protocol::decode_raw_path(entry.value("path", std::string{}));
-                        if (!id || !path) {
-                            continue;
-                        }
-                        const auto message = entry.find("message");
-                        const bool has_message = message != entry.end() && message->is_string();
-                        // A move names where it was going, as this window's
-                        // own interrupted moves do.
-                        std::optional<std::string> target;
-                        if (const auto encoded = entry.value("target", std::string{});
-                            !encoded.empty()) {
-                            if (auto decoded = protocol::decode_raw_path(encoded)) {
-                                target = std::move(*decoded);
-                            }
-                        }
-                        QString detail;
-                        if (has_message) {
-                            detail = QString::fromStdString(message->get<std::string>());
-                        } else if (target) {
-                            detail = QStringLiteral("An interrupted move could not be finished or "
-                                                    "safely rolled back");
-                        } else {
-                            detail = QStringLiteral("An interrupted tag write could not be "
-                                                    "finished or safely rolled back; the file "
-                                                    "was left untouched");
-                        }
-                        if (target) {
-                            detail +=
-                                QStringLiteral(" · planned target %1")
-                                    .arg(QString::fromStdString(core::display_raw_path(*target)));
-                        }
-                        interrupted.push_back(EngineInterruption{.id = *id,
-                                                                 .raw_path = std::move(*path),
-                                                                 .detail = std::move(detail),
-                                                                 .move = target.has_value()});
-                    }
+                    interrupted = interruptedFiles(*answer);
                 }
             }
             postBack(workspace, [workspace, work, does, recovered, outbox = std::move(outbox),

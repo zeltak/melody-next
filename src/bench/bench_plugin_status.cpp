@@ -5,6 +5,8 @@
 // plugin's panel, and files into a list.
 
 #include "bench/bench_main_window.hpp"
+#include "trackknife/engine/catalogue.hpp"
+#include "workspace/plugin_host.hpp"
 #include "workspace/workspace.hpp"
 
 #include "bench/animated_panel_dock.hpp"
@@ -21,13 +23,12 @@
 #include "workspace/plugins.hpp"
 
 #include <QDesktopServices>
+#include <QDialog>
 #include <QDir>
 #include <QFile>
 #include <QLayout>
 #include <QPointer>
-#include <QStatusBar>
 #include <QTabBar>
-#include <QTimer>
 #include <QUrl>
 #include <QUrlQuery>
 #include <QtConcurrent>
@@ -38,101 +39,27 @@
 namespace trackknife::bench {
 
 void BenchMainWindow::buildPluginStatuses() {
-    for (auto& slot : plugin_statuses_) {
-        // Stopped first, so nothing answers into what goes.
-        auto* run = slot->run.data();
-        slot->run = nullptr;
-        delete run;
-        delete slot->button;
-    }
+    qDeleteAll(plugin_statuses_);
     plugin_statuses_.clear();
     plugin_statuses_box_->hide();
-    const auto plugins =
-        plugin_host_ != nullptr ? plugin_host_->enabledPlugins() : enabledPlugins();
-    for (const auto& plugin : plugins) {
+    for (const auto& plugin : plugin_host_->enabledPlugins()) {
         for (const auto& status : plugin.statuses) {
-            auto slot = std::make_unique<PluginStatusSlot>();
-            slot->plugin = plugin;
-            slot->status = status;
-            const auto id = QStringLiteral("%1-%2").arg(plugin.name, status.id);
-            auto* button = new PluginStatusButton(plugin_statuses_box_);
-            button->setObjectName(QStringLiteral("bench-plugin-status-%1").arg(id));
-            button->setToolTip(plugin.title);
-            // Hidden until it has something to say.
-            button->hide();
-            // The plugins' in the order found.
+            auto* button =
+                new PluginStatusButton(*workspace_, plugin, status,
+                                       plugin_host_->settingsFor(plugin), plugin_statuses_box_);
+            plugin_statuses_.push_back(button);
             plugin_statuses_box_->layout()->addWidget(button);
-            slot->button = button;
-            auto* raw = slot.get();
-            connect(button, &QAbstractButton::clicked, this, [this, raw] {
-                if (raw->status.panel.isEmpty() ||
-                    !showPluginPanel(raw->plugin.name, raw->status.panel)) {
-                    askPluginStatus(*raw);
+            connect(button, &QAbstractButton::clicked, this, [this, button, panel = status.panel] {
+                if (panel.isEmpty() || !showPluginPanel(button->pluginName(), panel)) {
+                    button->refresh();
                 }
             });
-            if (const auto minutes = pluginStatusMinutes(plugin, status); minutes > 0) {
-                slot->every = new QTimer(button);
-                slot->every->setInterval(minutes * 60'000);
-                connect(slot->every, &QTimer::timeout, this,
-                        [this, raw] { askPluginStatus(*raw); });
-                slot->every->start();
-            }
-            plugin_statuses_.push_back(std::move(slot));
-        }
-    }
-    // Asked once the window is up, not while it is being made.
-    QTimer::singleShot(0, this, [this] {
-        for (auto& slot : plugin_statuses_) {
-            if (slot->run.isNull()) {
-                askPluginStatus(*slot);
-            }
-        }
-    });
-}
-
-void BenchMainWindow::askPluginStatus(PluginStatusSlot& slot) {
-    // One run at a time; asked meanwhile, once more after.
-    if (!slot.run.isNull()) {
-        slot.again = true;
-        return;
-    }
-    auto* context = new QObject(this);
-    slot.run = context;
-    auto* raw = &slot;
-    const auto told = pluginPlaying(plugin_panel_state_);
-    const auto settings = plugin_host_ != nullptr ? plugin_host_->settingsFor(slot.plugin)
-                                                  : pluginSettings(slot.plugin);
-    runPluginStatus(
-        slot.plugin, slot.status, pluginStatusInput(slot.status, told.engine, settings), context,
-        [this, raw, context](const PluginOutcome& outcome) {
-            if (raw->run != context) {
-                return;
-            }
-            raw->run = nullptr;
-            context->deleteLater();
-            QString problem;
-            const auto content = outcome.succeeded
-                                     ? parsePluginStatus(outcome.text.toUtf8(), &problem)
-                                     : std::nullopt;
-            if (!content) {
-                // What it showed stays, saying why it is not current; it
-                // never answered, it stays away.
-                const auto why = outcome.succeeded ? problem : outcome.text;
-                raw->button->setToolTip(
-                    QStringLiteral("%1 failed: %2").arg(raw->plugin.title, why));
-            } else {
-                raw->button->setContent(content->text, content->count);
-                raw->button->setToolTip(content->detail.isEmpty() ? raw->plugin.title
-                                                                  : content->detail);
-                raw->button->setVisible(content->shown());
-                // None with anything to say: no gap where they would be.
+            connect(button, &PluginStatusButton::visibilityChanged, this, [this] {
                 plugin_statuses_box_->setVisible(std::ranges::any_of(
-                    plugin_statuses_, [](const auto& each) { return !each->button->isHidden(); }));
-            }
-            if (std::exchange(raw->again, false)) {
-                askPluginStatus(*raw);
-            }
-        });
+                    plugin_statuses_, [](const auto* each) { return !each->isHidden(); }));
+            });
+        }
+    }
 }
 
 bool BenchMainWindow::showPluginPanel(const QString& plugin, const QString& panel,
@@ -280,7 +207,7 @@ bool BenchMainWindow::openPluginLink(const QUrl& url, const bool inside) {
         const QString label = !parsed->title.isEmpty()   ? parsed->title
                               : !parsed->album.isEmpty() ? parsed->album
                                                          : parsed->artist;
-        std::shared_ptr<engine::Catalogue> catalogue{source->openDeferred()};
+        auto catalogue = source->openDeferred();
         const QPointer<BenchMainWindow> self{this};
         static_cast<void>(QtConcurrent::run([self, catalogue = std::move(catalogue), library_key,
                                              parsed = *parsed, queries, label] {
@@ -306,11 +233,8 @@ bool BenchMainWindow::openPluginLink(const QUrl& url, const bool inside) {
                 } else if (matched_paths.size() > max_rows) {
                     matched_paths.resize(max_rows);
                 }
-                if (auto cached = catalogue->cached_tracks(matched_paths)) {
-                    rows.reserve(cached->size());
-                    for (auto& track : *cached) {
-                        rows.push_back(cached_library_row(std::move(track)));
-                    }
+                if (auto cached = cached_library_rows(*catalogue, matched_paths)) {
+                    rows = std::move(*cached);
                 }
             }
             std::string first_path = matched_paths.empty() ? std::string{} : matched_paths.front();
@@ -356,7 +280,6 @@ bool BenchMainWindow::openPluginLink(const QUrl& url, const bool inside) {
                 if (parsed.action == PluginLibraryLink::Action::queue) {
                     const auto count = rows.size();
                     self->workspace_->enqueueLocalRequests(std::move(rows), -1, library_key);
-                    self->refreshUpNext();
                     self->showMessage(count == 1U
                                           ? QStringLiteral("Queued %1 in Up Next").arg(label)
                                           : QStringLiteral("Queued %1 tracks (%2) in Up Next")

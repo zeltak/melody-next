@@ -6,6 +6,7 @@
 #include "trackknife/core/result.hpp"
 #include "trackknife/metadata/document.hpp"
 
+#include <compare>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -51,7 +52,7 @@ struct StagedLogicalIdentity {
     std::optional<std::int64_t> start_sample;
     std::optional<std::int64_t> end_sample;
 
-    friend bool operator==(const StagedLogicalIdentity&, const StagedLogicalIdentity&) = default;
+    friend auto operator<=>(const StagedLogicalIdentity&, const StagedLogicalIdentity&) = default;
 };
 
 // Immutable baseline captured when a properties workspace opens. Later staged
@@ -69,6 +70,10 @@ struct StagedMetadataSource {
     // A cache-only physical occurrence needs a worker-side native read before
     // becoming an editable baseline. Other revisionless previews stay read-only.
     bool needs_metadata_capture{false};
+
+    [[nodiscard]] bool needs_read() const noexcept {
+        return needs_metadata_capture && !source_revision && !logical_track;
+    }
 
     friend bool operator==(const StagedMetadataSource&, const StagedMetadataSource&) = default;
 };

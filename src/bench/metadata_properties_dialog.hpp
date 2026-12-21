@@ -4,9 +4,9 @@
 
 #include "bench/metadata_artwork_section.hpp"
 #include "bench/musicbrainz_identify_dialog.hpp"
-#include "bench/output_profiles_widget.hpp"
+#include "bench/output_profile_store.hpp"
 #include "bench/preparation_feedback_dialog.hpp"
-#include "bench/settings_dialog.hpp"
+#include "workspace/settings_page.hpp"
 #include "workspace/tagger_session.hpp"
 
 #include <QByteArray>
@@ -43,9 +43,6 @@ class QVBoxLayout;
 
 namespace trackknife::bench {
 
-// The Settings page a tagger asks for.
-[[nodiscard]] SettingsDialog::Page settingsPage(TaggerSession::SettingsPage page);
-
 class ApplyActionsPopover;
 class FileScopeView;
 
@@ -60,7 +57,8 @@ class MetadataPropertiesDialog final : public QDialog {
   signals:
     // The Actions menu and Edit buttons ask the bench
     // window to open Settings on a specific page.
-    void openSettingsRequested(SettingsDialog::Page page);
+    void openSettingsRequested(SettingsPage page);
+    void openFilesRequested();
     // The move destinations of the engine these tracks are on -- not the
     // naming layouts, which openSettingsRequested(naming) shows.
     void openDestinationsRequested();
@@ -92,6 +90,7 @@ class MetadataPropertiesDialog final : public QDialog {
     // window; the dialog reclaims the widget on close.
     [[nodiscard]] QTableView* fileListView();
     void refreshFileListScope();
+    void enableStandaloneActions(QObject* file_drop_filter);
     // Refreshes the layout/destination selectors after Settings
     // edits profiles.
     void reloadOutputProfiles();
@@ -184,7 +183,6 @@ class MetadataPropertiesDialog final : public QDialog {
     QTableView* fields_{nullptr};
     MetadataFieldReviewBar* field_review_bar_{nullptr};
     QPointer<FileScopeView> file_list_;
-    QLabel* technical_status_{nullptr};
     QTabWidget* metadata_sections_{nullptr};
     MetadataArtworkSection* artwork_section_{nullptr};
     MetadataTextSection* text_section_{nullptr};
@@ -196,5 +194,12 @@ class MetadataPropertiesDialog final : public QDialog {
     QPointer<QDialog> feedback_dialog_;
     QByteArray pending_metadata_splitter_state_;
 };
+
+// Shared by Edit tags and the standalone file opener. The host connects
+// its settings and feedback before showing the window.
+[[nodiscard]] MetadataPropertiesDialog* createTaggerWindow(std::size_t selected_row_count,
+                                                           MetadataPropertiesSourceReader reader,
+                                                           TaggerOpening opening,
+                                                           QWidget* parent = nullptr);
 
 } // namespace trackknife::bench

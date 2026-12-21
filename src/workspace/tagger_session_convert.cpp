@@ -5,6 +5,8 @@
 // the file it is made from; the editor then holds what was made, the draft
 // carried onto it, and the rest of Apply is done to that.
 
+#include "trackknife/persistence/saved_encoder_preset.hpp"
+#include "workspace/apply_progress.hpp"
 #include "workspace/tagger_session.hpp"
 
 #include "bench/metadata_dialog_helpers.hpp"
@@ -16,7 +18,6 @@
 #include <QtConcurrent/QtConcurrentRun>
 
 #include <algorithm>
-#include <map>
 #include <ranges>
 #include <set>
 #include <utility>
@@ -129,34 +130,16 @@ void TaggerSession::startConversion() {
     if (paths.empty()) {
         return;
     }
-    apply_cancellation_.request_cancellation();
-    apply_cancellation_ = core::CancellationSource{};
-    apply_progress_state_.reset();
-    file_apply_progress_state_.reset();
-    apply_running_ = true;
-    converting_ = true;
-    apply_stop_requested_ = false;
-    awake_ = KeepAwake::hold(QStringLiteral("Converting"));
-    if (artwork_ != nullptr) {
-        artwork_->setWorking(true);
-    }
-    convert_completed_ = std::make_shared<std::atomic_size_t>(0U);
-    convert_total_ = std::make_shared<std::atomic_size_t>(paths.size());
-    progress_maximum_ = static_cast<int>(paths.size());
-    progress_value_ = 0;
-    setStatus(QStringLiteral("Converting · 0 of %1 files").arg(paths.size()));
-    apply_progress_timer_.start();
-    emit changed();
+    beginApply(ApplyKind::convert, paths.size());
     convert_watcher_.setFuture(QtConcurrent::run(
         [convert = services_.convert, paths = std::move(paths), preset = std::move(*preset),
-         completed = convert_completed_, total = convert_total_,
-         cancellation = apply_cancellation_.token()]() mutable {
+         progress = apply_progress_, cancellation = apply_cancellation_.token()]() mutable {
             return std::make_shared<core::Result<engine::ConvertedFiles>>(convert(
                 std::move(paths), std::move(preset),
-                [completed, total](const std::size_t done, const std::size_t of) {
-                    completed->store(done);
+                [progress](const std::size_t done, const std::size_t of) {
+                    progress->completed.store(done);
                     if (of > 0U) {
-                        total->store(of);
+                        progress->total.store(of);
                     }
                 },
                 cancellation));
@@ -164,13 +147,7 @@ void TaggerSession::startConversion() {
 }
 
 void TaggerSession::finishConversion() {
-    apply_progress_timer_.stop();
-    apply_running_ = false;
-    converting_ = false;
-    awake_.reset();
-    if (artwork_ != nullptr) {
-        artwork_->setWorking(false);
-    }
+    endApply();
     const auto outcome = convert_watcher_.result();
     if (close_waiting_) {
         // Closing: nothing more is begun.
@@ -187,7 +164,7 @@ void TaggerSession::finishConversion() {
         return;
     }
     const auto& made = **outcome;
-    std::map<std::string, std::string> converted;
+    RereadPaths converted;
     std::vector<PreparationFeedbackRow> rows;
     for (const auto& file : made.files) {
         if (file.converted) {
@@ -202,24 +179,20 @@ void TaggerSession::finishConversion() {
         rows.push_back(PreparationFeedbackRow{.file = {}, .detail = display_utf8(problem)});
     }
     const auto& selection = grid_model_->selection();
-    std::vector<Rewritten> moved;
     for (std::size_t item = 0U; item < selection.item_count(); ++item) {
-        const auto found = converted.find(selection.source(item).raw_path);
-        if (found == converted.end()) {
+        if (!converted.contains(selection.source(item).raw_path)) {
             if (rows.empty()) {
                 rows.push_back(PreparationFeedbackRow{
                     .file = QString::fromStdString(
                         core::display_raw_path(selection.source(item).raw_path)),
                     .detail = QStringLiteral("The engine did not say what it made of it")});
             }
-            moved.clear();
             break;
         }
-        moved.push_back({.item = item, .raw_path = found->second});
     }
     // All or nothing: the editor goes on with what was made only when every
     // file was. What was made stays beside its original either way.
-    if (!rows.empty() || moved.empty()) {
+    if (!rows.empty() || selection.item_count() == 0U) {
         const auto summary =
             QStringLiteral("%1 of %2 files converted. Nothing else was done; the files below "
                            "were not converted, and those that were are beside their originals.")
@@ -238,28 +211,7 @@ void TaggerSession::finishConversion() {
             .arg(converted.size())
             .arg(pluralized(converted.size(), QStringLiteral("file"), QStringLiteral("files")));
     // Read where they were made, the draft kept for them; Apply goes on.
-    const auto& current = grid_model_->selection();
-    sources_.clear();
-    sources_.reserve(current.item_count());
-    for (std::size_t item = 0U; item < current.item_count(); ++item) {
-        sources_.push_back(current.source(item));
-    }
-    converted_items_.clear();
-    for (auto& item : moved) {
-        converted_items_.push_back(item.item);
-        auto& source = sources_[item.item];
-        source.raw_path = std::move(item.raw_path);
-        source.source_revision.reset();
-        source.needs_metadata_capture = true;
-    }
-    rewritten_items_.clear();
-    reading_converted_ = true;
-    apply_after_convert_ = true;
-    provisional_ = true;
-    updateApplySummary();
-    setStatus(converted_status_ + QStringLiteral(" · reading them…"));
-    emit changed();
-    startSelection();
+    readAgain(metadata::MetadataReread::converted, converted);
 }
 
 } // namespace trackknife::bench

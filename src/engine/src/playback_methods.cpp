@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 #include "trackknife/engine/playback_methods.hpp"
+#include "trackknife/engine/catalogue.hpp"
 
+#include "trackknife/output/source_wire.hpp"
 #include "trackknife/protocol/message.hpp"
 
 #include <string>
@@ -44,147 +46,26 @@ format_queue_entries(const Catalogue* catalogue, const std::vector<QueueEntry>& 
                        .context = {{.key = "param", .value = std::move(member)}}};
 }
 
-[[nodiscard]] Json modes_to_json(const audio::PlaybackModes& modes) {
-    Json rendered = Json::object();
-    rendered["repeat"] = modes.repeat;
-    rendered["random"] = modes.random;
-    rendered["album_random"] = modes.album_random;
-    rendered["single"] = static_cast<int>(modes.single);
-    rendered["consume"] = static_cast<int>(modes.consume);
-    return rendered;
-}
-
-// An explicit override, sent only when the client has one.
-// Every member is optional on its own -- a sidecar may carry a track gain and
-// no album peak -- so each is read independently rather than demanding a
-// complete set.
-[[nodiscard]] core::Result<std::optional<formats::ReplayGainInfo>>
-replay_gain_from_json(const Json& value) {
-    if (value.is_null()) {
-        return std::optional<formats::ReplayGainInfo>{};
+[[nodiscard]] core::Result<std::vector<QueueEntry>> entries_from_json(const Json& params) {
+    const auto entries = params.find("entries");
+    if (entries == params.end() || !entries->is_array()) {
+        return std::unexpected(bad_params("an array of entries is required", "entries"));
     }
-    if (!value.is_object()) {
-        return std::unexpected(bad_params("replay_gain must be an object", "replay_gain"));
-    }
-    formats::ReplayGainInfo info;
-    const auto number = [&value](const char* member,
-                                 std::optional<double>& into) -> core::Result<void> {
-        const auto found = value.find(member);
-        if (found == value.end() || found->is_null()) {
-            return {};
+    std::vector<QueueEntry> queue;
+    queue.reserve(entries->size());
+    for (const auto& value : *entries) {
+        auto entry = queue_entry_from_json(value);
+        if (!entry) {
+            return std::unexpected(std::move(entry.error()));
         }
-        if (!found->is_number()) {
-            return std::unexpected(
-                bad_params(std::string{member} + " must be a number", "replay_gain"));
-        }
-        into = found->get<double>();
-        return {};
-    };
-    if (auto read = number("track_gain_db", info.track_gain_db); !read) {
-        return std::unexpected(std::move(read.error()));
+        queue.push_back(std::move(*entry));
     }
-    if (auto read = number("track_peak", info.track_peak); !read) {
-        return std::unexpected(std::move(read.error()));
-    }
-    if (auto read = number("album_gain_db", info.album_gain_db); !read) {
-        return std::unexpected(std::move(read.error()));
-    }
-    if (auto read = number("album_peak", info.album_peak); !read) {
-        return std::unexpected(std::move(read.error()));
-    }
-    // An object naming nothing is the same as sending nothing, rather than an
-    // override that overrides no value and suppresses the decoder's tags.
-    if (!info.track_gain_db && !info.track_peak && !info.album_gain_db && !info.album_peak) {
-        return std::optional<formats::ReplayGainInfo>{};
-    }
-    return std::optional{info};
+    return queue;
 }
 
-[[nodiscard]] Json replay_gain_to_json(const std::optional<formats::ReplayGainInfo>& info) {
-    if (!info) {
-        return Json(nullptr);
-    }
-    Json rendered = Json::object();
-    const auto number = [&rendered](const char* member, const std::optional<double>& value) {
-        rendered[member] = value ? Json(*value) : Json(nullptr);
-    };
-    number("track_gain_db", info->track_gain_db);
-    number("track_peak", info->track_peak);
-    number("album_gain_db", info->album_gain_db);
-    number("album_peak", info->album_peak);
-    return rendered;
-}
+} // namespace
 
-// A selection names which audio a container holds -- a stream, a subsong --
-// and a segment names a range within it, which is how one file carries a CUE
-// album. Without them a segmented entry plays the whole file from the start,
-// so they belong on the wire with the path rather than being a local detail.
-[[nodiscard]] core::Result<formats::AudioSourceSelection> selection_from_json(const Json& value) {
-    if (!value.is_object()) {
-        return std::unexpected(bad_params("selection must be an object", "selection"));
-    }
-    formats::AudioSourceSelection selection;
-    const auto index = [&value](const char* member,
-                                std::optional<int>& into) -> core::Result<void> {
-        const auto found = value.find(member);
-        if (found == value.end() || found->is_null()) {
-            return {};
-        }
-        if (!found->is_number_integer()) {
-            return std::unexpected(
-                bad_params(std::string{member} + " must be an integer", "selection"));
-        }
-        into = static_cast<int>(found->get<std::int64_t>());
-        return {};
-    };
-    if (auto read = index("stream_index", selection.stream_index); !read) {
-        return std::unexpected(std::move(read.error()));
-    }
-    if (auto read = index("subsong_index", selection.subsong_index); !read) {
-        return std::unexpected(std::move(read.error()));
-    }
-    return selection;
-}
-
-[[nodiscard]] Json selection_to_json(const formats::AudioSourceSelection& selection) {
-    Json rendered = Json::object();
-    rendered["stream_index"] =
-        selection.stream_index ? Json(*selection.stream_index) : Json(nullptr);
-    rendered["subsong_index"] =
-        selection.subsong_index ? Json(*selection.subsong_index) : Json(nullptr);
-    return rendered;
-}
-
-[[nodiscard]] core::Result<formats::SampleRange> segment_from_json(const Json& value) {
-    if (!value.is_object()) {
-        return std::unexpected(bad_params("segment must be an object", "segment"));
-    }
-    const auto start = value.find("start_sample");
-    if (start == value.end() || !start->is_number_integer()) {
-        return std::unexpected(bad_params("a segment needs start_sample", "segment"));
-    }
-    formats::SampleRange segment;
-    segment.start_sample = start->get<std::int64_t>();
-    if (const auto end = value.find("end_sample"); end != value.end() && !end->is_null()) {
-        if (!end->is_number_integer()) {
-            return std::unexpected(bad_params("end_sample must be an integer", "segment"));
-        }
-        segment.end_sample = end->get<std::int64_t>();
-    }
-    return segment;
-}
-
-[[nodiscard]] Json segment_to_json(const std::optional<formats::SampleRange>& segment) {
-    if (!segment) {
-        return Json(nullptr);
-    }
-    Json rendered = Json::object();
-    rendered["start_sample"] = segment->start_sample;
-    rendered["end_sample"] = segment->end_sample ? Json(*segment->end_sample) : Json(nullptr);
-    return rendered;
-}
-
-[[nodiscard]] core::Result<QueueEntry> entry_from_json(const Json& value) {
+core::Result<QueueEntry> queue_entry_from_json(const Json& value) {
     if (!value.is_object()) {
         return std::unexpected(bad_params("each entry must be an object", "entries"));
     }
@@ -192,24 +73,38 @@ replay_gain_from_json(const Json& value) {
     if (path == value.end() || !path->is_string()) {
         return std::unexpected(bad_params("each entry needs an encoded path", "entries"));
     }
-    auto raw_path = protocol::decode_raw_path(path->get<std::string>());
+    auto raw_path = protocol::decode_raw_path(path->get_ref<const std::string&>());
     if (!raw_path) {
         return std::unexpected(std::move(raw_path.error()));
     }
-    QueueEntry entry;
-    entry.source.raw_path = std::move(*raw_path);
+    core::StableId id;
     // An identity supplied by the client is honoured, so a client can name its
     // own entries and recognise them coming back; otherwise one is minted.
     if (const auto identity = value.find("entry"); identity != value.end()) {
         if (!identity->is_string()) {
             return std::unexpected(bad_params("an entry identity must be a string", "entries"));
         }
-        auto parsed = core::StableId::parse(identity->get<std::string>());
+        auto parsed = core::StableId::parse(identity->get_ref<const std::string&>());
         if (!parsed) {
             return std::unexpected(bad_params("an entry identity must be an identity", "entries"));
         }
-        entry.entry_id = *parsed;
+        id = *parsed;
+    } else {
+        id = core::StableId::random();
     }
+    auto fields = output::audio_fields(value);
+    if (!fields) {
+        return std::unexpected(std::move(fields.error()));
+    }
+    QueueEntry entry{
+        .entry_id = id,
+        .source = {.raw_path = std::move(*raw_path),
+                   .selection = fields->selection.value_or(formats::AudioSourceSelection{}),
+                   .segment = fields->segment},
+        .duration_ms = {},
+        .group = {},
+        .title = {},
+        .replay_gain = fields->replay_gain};
     if (const auto duration = value.find("duration_ms");
         duration != value.end() && duration->is_number_integer()) {
         entry.duration_ms = duration->get<std::int64_t>();
@@ -218,36 +113,20 @@ replay_gain_from_json(const Json& value) {
         entry.title = title->get<std::string>();
     }
     if (const auto found = value.find("group"); found != value.end() && found->is_object()) {
-        entry.group.album_artist = found->value("album_artist", std::string{});
-        entry.group.artist = found->value("artist", std::string{});
-        entry.group.album = found->value("album", std::string{});
-        entry.group.date = found->value("date", std::string{});
-    }
-    if (const auto found = value.find("selection"); found != value.end() && !found->is_null()) {
-        auto parsed = selection_from_json(*found);
-        if (!parsed) {
-            return std::unexpected(std::move(parsed.error()));
+        for (const auto& [name, text] :
+             {std::pair{"album_artist", &entry.group.album_artist},
+              std::pair{"artist", &entry.group.artist}, std::pair{"album", &entry.group.album},
+              std::pair{"date", &entry.group.date}}) {
+            if (const auto field = found->find(name); field != found->end()) {
+                if (!field->is_string()) {
+                    return std::unexpected(bad_params("an album group needs text", "group"));
+                }
+                field->get_to(*text);
+            }
         }
-        entry.source.selection = *parsed;
-    }
-    if (const auto found = value.find("segment"); found != value.end() && !found->is_null()) {
-        auto parsed = segment_from_json(*found);
-        if (!parsed) {
-            return std::unexpected(std::move(parsed.error()));
-        }
-        entry.source.segment = *parsed;
-    }
-    if (const auto gain = value.find("replay_gain"); gain != value.end()) {
-        auto parsed = replay_gain_from_json(*gain);
-        if (!parsed) {
-            return std::unexpected(std::move(parsed.error()));
-        }
-        entry.replay_gain = *parsed;
     }
     return entry;
 }
-
-} // namespace
 
 Json to_json(const QueueEntry& entry) {
     Json rendered = Json::object();
@@ -261,15 +140,40 @@ Json to_json(const QueueEntry& entry) {
     group["date"] = entry.group.date;
     rendered["group"] = std::move(group);
     rendered["title"] = entry.title;
-    rendered["selection"] = selection_to_json(entry.source.selection);
-    rendered["segment"] = segment_to_json(entry.source.segment);
-    rendered["replay_gain"] = replay_gain_to_json(entry.replay_gain);
+    rendered["selection"] = output::selection_json(entry.source.selection);
+    rendered["segment"] =
+        entry.source.segment ? output::segment_json(*entry.source.segment) : Json(nullptr);
+    rendered["replay_gain"] =
+        entry.replay_gain ? output::gain_json(*entry.replay_gain) : Json(nullptr);
     return rendered;
 }
 
-core::Result<QueueEntry> queue_entry_from_json(const Json& value) { return entry_from_json(value); }
+Json queue_json(const std::vector<QueueEntry>& entries) {
+    Json::array_t result;
+    result.reserve(entries.size());
+    for (const auto& entry : entries) {
+        result.push_back(to_json(entry));
+    }
+    return result;
+}
 
-Json to_json(const audio::PlaybackModes& modes) { return modes_to_json(modes); }
+Json gain_settings_json(audio::ReplayGainMode mode, audio::ReplayGainPreamps preamps) {
+    return Json{{"mode", mode == audio::ReplayGainMode::track   ? "track"
+                         : mode == audio::ReplayGainMode::album ? "album"
+                                                                : "off"},
+                {"preamp_with_gain_db", preamps.with_gain_db},
+                {"preamp_without_gain_db", preamps.without_gain_db}};
+}
+
+Json to_json(const audio::PlaybackModes& modes) {
+    Json rendered = Json::object();
+    rendered["repeat"] = modes.repeat;
+    rendered["random"] = modes.random;
+    rendered["album_random"] = modes.album_random;
+    rendered["single"] = static_cast<int>(modes.single);
+    rendered["consume"] = static_cast<int>(modes.consume);
+    return rendered;
+}
 
 audio::PlaybackModes modes_from_json(const Json& value) {
     audio::PlaybackModes modes;
@@ -298,7 +202,7 @@ Json to_json(const Player::State& state) {
     rendered["dynamic_rule"] = state.queue_rule.empty() ? Json(nullptr) : Json(state.queue_rule);
     rendered["requests"] = state.requests;
     rendered["requests_revision"] = state.requests_revision;
-    rendered["modes"] = modes_to_json(state.modes);
+    rendered["modes"] = to_json(state.modes);
     rendered["volume_percent"] = state.volume_percent;
     rendered["instance"] = state.instance;
     rendered["queue_revision"] = state.queue_revision;
@@ -307,13 +211,7 @@ Json to_json(const Player::State& state) {
         state.consumed.is_nil() ? Json(nullptr) : Json(state.consumed.to_string());
     rendered["gapless_entry"] =
         state.gapless_entry.is_nil() ? Json(nullptr) : Json(state.gapless_entry.to_string());
-    Json gain = Json::object();
-    gain["mode"] = state.replay_gain_mode == audio::ReplayGainMode::track   ? "track"
-                   : state.replay_gain_mode == audio::ReplayGainMode::album ? "album"
-                                                                            : "off";
-    gain["preamp_with_gain_db"] = state.replay_gain_preamps.with_gain_db;
-    gain["preamp_without_gain_db"] = state.replay_gain_preamps.without_gain_db;
-    rendered["replay_gain"] = std::move(gain);
+    rendered["replay_gain"] = gain_settings_json(state.replay_gain_mode, state.replay_gain_preamps);
     Json output = Json::object();
     output["target"] = state.output_target ? Json(*state.output_target) : Json(nullptr);
     output["default"] = state.default_output ? Json(*state.default_output) : Json(nullptr);
@@ -342,10 +240,7 @@ void register_playback_methods(protocol::Dispatcher& dispatcher, Player& player,
     // With a format, each entry also as one line of text.
     const auto rendered = [catalogue](const std::vector<QueueEntry>& queue,
                                       const Json& params) -> core::Result<Json> {
-        auto entries = Json::array();
-        for (const auto& entry : queue) {
-            entries.push_back(to_json(entry));
-        }
+        auto entries = queue_json(queue);
         const auto format = params.find("format");
         if (format == params.end()) {
             return entries;
@@ -371,83 +266,53 @@ void register_playback_methods(protocol::Dispatcher& dispatcher, Player& player,
         // The list the queue plays from, if any.
         const auto list = player.queue_list();
         const auto rule = player.queue_rule();
-        return Json{{"entries", std::move(*entries)},
-                    {"list", list.empty() ? Json(nullptr) : Json(list)},
+        Json answer{{"list", list.empty() ? Json(nullptr) : Json(list)},
                     {"dynamic_rule", rule.empty() ? Json(nullptr) : Json(rule)}};
+        answer["entries"] = std::move(*entries);
+        return answer;
     });
 
     dispatcher.on("playback.replace_queue", [&player](const Json& params) -> core::Result<Json> {
-        const auto entries = params.find("entries");
-        if (entries == params.end() || !entries->is_array()) {
-            return std::unexpected(bad_params("an array of entries is required", "entries"));
-        }
-        std::vector<QueueEntry> queue;
-        queue.reserve(entries->size());
-        for (const auto& value : *entries) {
-            auto entry = entry_from_json(value);
-            if (!entry) {
-                return std::unexpected(std::move(entry.error()));
-            }
-            queue.push_back(std::move(*entry));
+        auto queue = entries_from_json(params);
+        if (!queue) {
+            return std::unexpected(std::move(queue.error()));
         }
         // The list it was played from, when the client says.
         auto list = params.value("list", std::string{});
         if (!list.empty() && !core::StableId::parse(list)) {
             return std::unexpected(bad_params("a list is named by its identity", "list"));
         }
-        player.replace_queue(std::move(queue), std::move(list));
+        if (!player.replace_queue(std::move(*queue), std::move(list), {},
+                                  params.value("require_empty", false)))
+            return core::fail(
+                core::ErrorCode::conflict,
+                "Another controller started a queue here. Check it before replacing it.");
         return to_json(player.state());
     });
 
-    dispatcher.on("playback.play", [&player](const Json& params) -> core::Result<Json> {
-        const auto identity = params.find("entry");
-        if (identity == params.end() || !identity->is_string()) {
-            return std::unexpected(bad_params("an entry identity is required", "entry"));
-        }
-        auto entry_id = core::StableId::parse(identity->get<std::string>());
-        if (!entry_id) {
-            return std::unexpected(bad_params("entry is not an identity", "entry"));
-        }
-        auto played = player.play_entry(*entry_id);
-        if (!played) {
-            return std::unexpected(std::move(played.error()));
-        }
-        return to_json(player.state());
-    });
-
-    // Up-next. A request names an entry the engine already holds, so the
-    // client sends an identity rather than a source.
-    dispatcher.on("playback.request", [&player](const Json& params) -> core::Result<Json> {
-        const auto identity = params.find("entry");
-        if (identity == params.end() || !identity->is_string()) {
-            return std::unexpected(bad_params("an entry identity is required", "entry"));
-        }
-        auto entry_id = core::StableId::parse(identity->get<std::string>());
-        if (!entry_id) {
-            return std::unexpected(bad_params("entry is not an identity", "entry"));
-        }
-        auto requested = player.request(*entry_id);
-        if (!requested) {
-            return std::unexpected(std::move(requested.error()));
-        }
-        return to_json(player.state());
-    });
+    const auto by_entry = [&player](auto action) {
+        return [&player, action](const Json& params) -> core::Result<Json> {
+            const auto identity = params.find("entry");
+            if (identity == params.end() || !identity->is_string()) {
+                return std::unexpected(bad_params("an entry identity is required", "entry"));
+            }
+            auto entry = core::StableId::parse(identity->get_ref<const std::string&>());
+            if (!entry) {
+                return std::unexpected(bad_params("entry is not an identity", "entry"));
+            }
+            return (player.*action)(*entry).transform(
+                [&player] { return to_json(player.state()); });
+        };
+    };
+    dispatcher.on("playback.play", by_entry(&Player::play_entry));
+    dispatcher.on("playback.request", by_entry(&Player::request));
 
     dispatcher.on("playback.enqueue", [&player](const Json& params) -> core::Result<Json> {
-        const auto entries = params.find("entries");
-        if (entries == params.end() || !entries->is_array()) {
-            return std::unexpected(bad_params("an array of entries is required", "entries"));
+        auto queue = entries_from_json(params);
+        if (!queue) {
+            return std::unexpected(std::move(queue.error()));
         }
-        std::vector<QueueEntry> appended;
-        appended.reserve(entries->size());
-        for (const auto& value : *entries) {
-            auto entry = entry_from_json(value);
-            if (!entry) {
-                return std::unexpected(std::move(entry.error()));
-            }
-            appended.push_back(std::move(*entry));
-        }
-        player.enqueue(std::move(appended));
+        player.enqueue(std::move(*queue));
         return to_json(player.state());
     });
 
@@ -649,46 +514,25 @@ void register_playback_methods(protocol::Dispatcher& dispatcher, Player& player,
         auto modes = player.modes();
         // Absent members leave a mode alone, so a client can change one
         // without restating the rest and racing another client's change.
-        if (const auto value = params.find("repeat"); value != params.end()) {
-            if (!value->is_boolean()) {
-                return std::unexpected(bad_params("repeat must be a boolean", "repeat"));
+        for (const auto& [name, flag] :
+             {std::pair{"repeat", &modes.repeat}, std::pair{"random", &modes.random},
+              std::pair{"album_random", &modes.album_random}}) {
+            if (const auto value = params.find(name); value != params.end()) {
+                if (!value->is_boolean()) {
+                    return std::unexpected(
+                        bad_params(std::string{name} + " must be a boolean", name));
+                }
+                *flag = value->get<bool>();
             }
-            modes.repeat = value->get<bool>();
         }
-        if (const auto value = params.find("random"); value != params.end()) {
-            if (!value->is_boolean()) {
-                return std::unexpected(bad_params("random must be a boolean", "random"));
+        for (const auto& [name, mode] :
+             {std::pair{"single", &modes.single}, std::pair{"consume", &modes.consume}}) {
+            if (const auto value = params.find(name); value != params.end()) {
+                if (!value->is_number_integer() || *value < 0 || *value > 2) {
+                    return std::unexpected(bad_params("a tri-state mode is 0, 1 or 2", name));
+                }
+                *mode = audio::mode_state_from_int(value->get<int>());
             }
-            modes.random = value->get<bool>();
-        }
-        if (const auto value = params.find("album_random"); value != params.end()) {
-            if (!value->is_boolean()) {
-                return std::unexpected(
-                    bad_params("album_random must be a boolean", "album_random"));
-            }
-            modes.album_random = value->get<bool>();
-        }
-        const auto tri_state = [&params](const char* name,
-                                         audio::ModeState& slot) -> core::Result<void> {
-            const auto value = params.find(name);
-            if (value == params.end()) {
-                return {};
-            }
-            if (!value->is_number_integer()) {
-                return std::unexpected(bad_params("a tri-state mode is 0, 1 or 2", name));
-            }
-            const auto raw = value->get<std::int64_t>();
-            if (raw < 0 || raw > 2) {
-                return std::unexpected(bad_params("a tri-state mode is 0, 1 or 2", name));
-            }
-            slot = audio::mode_state_from_int(static_cast<int>(raw));
-            return {};
-        };
-        if (auto set = tri_state("single", modes.single); !set) {
-            return std::unexpected(std::move(set.error()));
-        }
-        if (auto set = tri_state("consume", modes.consume); !set) {
-            return std::unexpected(std::move(set.error()));
         }
         player.set_modes(modes);
         return to_json(player.state());
@@ -699,53 +543,28 @@ PlaybackWatcher::PlaybackWatcher(Player& player, EventSink sink,
                                  const std::chrono::milliseconds interval)
     : player_(&player), sink_(std::move(sink)), interval_(interval) {}
 
-PlaybackWatcher::~PlaybackWatcher() { stop(); }
-
 void PlaybackWatcher::start() {
-    if (running_.exchange(true)) {
-        return;
-    }
-    pause_.reset();
-    worker_ = std::thread{[this] {
-        Json previous;
-        bool first = true;
-        while (running_.load()) {
-            // The engine advances itself. This is the only thread sampling the
-            // player at a fixed interval, and a second clock for the same job
-            // would be two things to keep in step; an advance shows up in the
-            // very next comparison below, so the change is pushed at once.
-            static_cast<void>(player_->advance_if_ended());
-            if (tick_) {
-                tick_();
-            }
-            auto current = to_json(player_->state());
-            // Position is dropped before comparing: it moves continuously and
-            // emitting on it would be a broadcast storm carrying nothing a
-            // client could not work out for itself.
-            // So is the sequence, which every state has anew.
-            auto comparable = current;
-            comparable.erase("position_ms");
-            comparable.erase("sequence");
-            if (first || comparable != previous) {
-                first = false;
-                previous = std::move(comparable);
-                if (sink_) {
-                    sink_(protocol::Event{.name = "playback.changed", .data = current});
-                }
-            }
-            static_cast<void>(pause_.wait(interval_));
+    worker_.start(interval_, [this, previous = Json{}]() mutable {
+        // Advance before comparing states so clients hear the new track immediately.
+        static_cast<void>(player_->advance_if_ended());
+        if (tick_) {
+            tick_();
         }
-    }};
-}
-
-void PlaybackWatcher::stop() {
-    if (!running_.exchange(false)) {
-        return;
-    }
-    pause_.interrupt();
-    if (worker_.joinable()) {
-        worker_.join();
-    }
+        auto current = to_json(player_->state());
+        // Position is dropped before comparing: it moves continuously and
+        // emitting on it would be a broadcast storm carrying nothing a
+        // client could not work out for itself.
+        // So is the sequence, which every state has anew.
+        auto comparable = current;
+        comparable.erase("position_ms");
+        comparable.erase("sequence");
+        if (comparable != previous) {
+            previous = std::move(comparable);
+            if (sink_) {
+                sink_(protocol::Event{.name = "playback.changed", .data = current});
+            }
+        }
+    });
 }
 
 } // namespace trackknife::engine

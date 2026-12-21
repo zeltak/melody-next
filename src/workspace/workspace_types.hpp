@@ -10,7 +10,6 @@
 #include "bench/local_list_model.hpp"
 #include "bench/remote_engines.hpp"
 #include "trackknife/core/stable_id.hpp"
-#include "trackknife/engine/remote_file_work.hpp"
 #include "trackknife/persistence/list_types.hpp"
 #include "trackknife/protocol/message.hpp"
 #include "uicommon/track_view_layout.hpp"
@@ -28,6 +27,10 @@
 #include <vector>
 
 class QTableView;
+
+namespace trackknife::engine {
+class RemoteFileWork;
+}
 
 namespace trackknife::bench {
 
@@ -150,6 +153,10 @@ struct EngineInterruption {
     QString detail;
     bool move{false};
 };
+
+// Read engine settings and recovery reports off the UI thread.
+void configureTaggerLookups(engine::RemoteFileWork& work, bool include_cleared = false);
+[[nodiscard]] std::vector<EngineInterruption> interruptedFiles(const protocol::Json& answer);
 
 // How a playback mode's button reads.
 struct ModeText {

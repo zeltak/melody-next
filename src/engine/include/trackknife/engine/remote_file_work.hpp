@@ -5,6 +5,7 @@
 #include "trackknife/core/cancellation.hpp"
 #include "trackknife/core/result.hpp"
 #include "trackknife/engine/convert_wire.hpp"
+#include "trackknife/engine/file_technicals.hpp"
 #include "trackknife/engine/metadata_services.hpp"
 #include "trackknife/engine/replaygain_round.hpp"
 #include "trackknife/lists/m3u8.hpp"
@@ -17,36 +18,19 @@
 #include "trackknife/operations/preparation_plan.hpp"
 #include "trackknife/operations/undo.hpp"
 #include "trackknife/persistence/list_types.hpp"
-#include "trackknife/persistence/saved_presets.hpp"
+#include "trackknife/persistence/saved_profiles.hpp"
 #include "trackknife/protocol/client.hpp"
 
 #include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
 #include <vector>
 
 namespace trackknife::engine {
-
-// A file's best audio stream, as the tagger's technical panel shows it.
-struct FileTechnicals {
-    std::string codec;
-    int sample_rate{0};
-    int bits{0};
-    int channels{0};
-    std::int64_t bit_rate{0};
-    std::int64_t duration_ms{-1};
-
-    friend bool operator==(const FileTechnicals&, const FileTechnicals&) = default;
-};
-
-// This process's reading of it: formats::probe_local_media.
-[[nodiscard]] core::Result<FileTechnicals>
-probe_local_technicals(const std::string& raw_path, const core::CancellationToken& cancellation);
 
 // The file tools' reads, measurements and writes, done by the
 // engine that holds the files. The tools keep their own code and their own
@@ -57,9 +41,9 @@ probe_local_technicals(const std::string& raw_path, const core::CancellationToke
 // Its own connection, made on first use and again after it drops, so a scan
 // never waits behind playback. Safe to use from several worker threads; every
 // call blocks, so none may run on a UI thread.
-// The most one loudness.scan or metadata.apply job carries, in bytes of JSON:
-// half the engine's line limit. A larger one goes as several jobs -- a scan
-// with each album whole in one.
+
+// Target JSON payload per job. A scan keeps each album whole. A metadata
+// edit larger than the target travels alone, subject to the engine limit.
 inline constexpr std::size_t remote_job_bytes = 512U * 1024U;
 
 // Files and folders opened on an engine's machine, as list items
@@ -76,7 +60,6 @@ class RemoteFileWork final {
     explicit RemoteFileWork(protocol::Endpoint endpoint);
     RemoteFileWork(const RemoteFileWork&) = delete;
     RemoteFileWork& operator=(const RemoteFileWork&) = delete;
-    ~RemoteFileWork();
 
     // read: the file's tags as the engine reads them. revision: a file's
     // revision there -- one with no tags to read, a CUE sheet.
@@ -117,7 +100,7 @@ class RemoteFileWork final {
     stage(std::span<const unsigned char> bytes);
     [[nodiscard]] core::Result<operations::ArtworkApplyResult>
     artwork_apply(const metadata::ArtworkWritePlan& plan,
-                  const operations::ArtworkApplyProgressCallback& progress,
+                  const operations::MetadataApplyProgressCallback& progress,
                   const core::CancellationToken& cancellation, bool keep_undo = false);
 
     // Stage 5, moves and renames: a path plan built here, looked at on the
@@ -292,22 +275,15 @@ class RemoteFileWork final {
     // Whether the engine has answered: asked until it does, then remembered.
     [[nodiscard]] bool reached();
 
-    // The most one scan or apply job carries (remote_job_bytes unless told).
+    // Override the target batch size for scans and writes.
     void limitJobs(std::size_t bytes) noexcept { job_bytes_ = bytes; }
 
   private:
     [[nodiscard]] core::Result<std::shared_ptr<protocol::Client>> client();
-    // Files read a batch to a request, in order, one result each.
-    [[nodiscard]] core::Result<std::vector<core::Result<metadata::LocalMetadataRead>>>
-    read_many(const std::vector<std::string>& raw_paths,
-              const core::CancellationToken& cancellation);
-    [[nodiscard]] core::Result<protocol::Json>
-    read_one(const std::string& raw_path, const core::CancellationToken& cancellation);
-
-    protocol::Endpoint endpoint_;
+    // Metadata and artwork readers can finish after the window releases its tools.
+    struct Link;
+    std::shared_ptr<Link> link_;
     std::size_t job_bytes_{remote_job_bytes};
-    std::mutex mutex_;
-    std::shared_ptr<protocol::Client> client_;
     bool reached_{false};
 };
 

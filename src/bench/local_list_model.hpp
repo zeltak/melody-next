@@ -20,12 +20,10 @@
 #include <QSet>
 
 class QTimer;
-namespace trackknife::ui {
-class ListPersistenceService;
-}
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -34,6 +32,14 @@ class ListPersistenceService;
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
+namespace trackknife::metadata {
+struct StagedLogicalIdentity;
+}
+namespace trackknife::operations {
+struct CueReplayGainCommitResult;
+struct LoudnessSidecarCommitResult;
+} // namespace trackknife::operations
 
 namespace trackknife::bench {
 
@@ -123,6 +129,12 @@ struct LocalTrackRow {
     bool history_requested{false};
     bool history_loaded{false};
 
+    // A snapshot supplies the rating keys. Tag edits refresh only the displayed columns.
+    void restoreSnapshotFields();
+    void refreshDisplayFields();
+    [[nodiscard]] metadata::StagedLogicalIdentity logicalIdentity() const;
+    [[nodiscard]] persistence::LibraryHistorySource historySource() const;
+
     friend bool operator==(const LocalTrackRow& left, const LocalTrackRow& right) {
         const auto salient = [](const LocalTrackRow& row) {
             return std::tie(row.raw_path, row.logical_reference, row.selection, row.segment,
@@ -156,23 +168,6 @@ class RawPathsAt final {
 // that playback state holding one can leave the widget layer. The alias keeps
 // the established spelling at the several hundred call sites in src/bench.
 using LocalTrackSource = audio::TrackSource;
-
-class LocalListModel;
-
-// The engine's narrow view of a playing list. The model owns
-// presentation; this exposes only what choosing the next track needs, so the
-// advance rules can run without a widget in sight.
-class LocalListPlaybackView final : public audio::PlaybackList {
-  public:
-    explicit LocalListPlaybackView(const LocalListModel& model) : model_(&model) {}
-
-    [[nodiscard]] int row_count() const override;
-    [[nodiscard]] int row_of_entry(const core::StableId& entry, int hint_row) const override;
-    [[nodiscard]] audio::TrackSource source_at(int row) const override;
-
-  private:
-    const LocalListModel* model_;
-};
 
 // Table model over one Trackknife working list, implementing the shared
 // album-grouped semantic role contract (uicommon/track_row_roles.hpp). Its
@@ -218,42 +213,29 @@ class LocalListModel final : public QAbstractTableModel {
     // several logical chapter rows. The first row keeps the original model
     // position and any following rows are inserted directly after it.
     bool applyProbeRows(const std::string& raw_path, int hint_row, std::vector<LocalTrackRow> rows);
-    // The row at `row`, when it is still entry `entry`, takes what
-    // its engine's library knows of its file; its place, identity and the
-    // part of the file it plays stay. False when it is not that entry.
-    bool describeRow(int row, const core::StableId& entry, LocalTrackRow described);
+    // Resolve the entry at reply time and ignore a description for a
+    // replaced file. Keep its identity, position and stream selection.
+    bool describeRow(const core::StableId& entry, LocalTrackRow described);
     // The rows at these paths -- or under them, a folder; or,
     // `everything`, every row -- whose files changed, to be described again.
     // A CUE track is described by its sheet, and is left out.
     [[nodiscard]] std::vector<core::StableId> entriesAt(const std::vector<std::string>& raw_paths,
                                                         bool everything) const;
-    // Refreshes every duplicate/logical occurrence of one verified physical
-    // source while retaining annotation, segment, and sidecar layers.
-    [[nodiscard]] core::Result<std::size_t>
-    applyCommittedMetadata(const std::string& raw_path, const metadata::MetadataDocument& document,
-                           const core::LocalSourceRevision& published_revision);
-    // Refreshes segment-provenance ReplayGain projections after
-    // a committed CUE sheet rewrite. Prefix matching addresses every
-    // logical track of one sheet (album values), exact matching one track.
-    struct CueReplayGainFieldUpdate {
-        std::string display_name;
-        std::string canonical_name;
-        std::optional<std::string> value;
+    // Include removed rows so undo also sees writes made while they were out.
+    void visitSourcePaths(const std::function<void(const std::string&)>& visit) const;
+    // Borrowed from a completed read or write for the synchronous list update.
+    struct PublishedTags {
+        const metadata::MetadataDocument& document;
+        const core::LocalSourceRevision& revision;
     };
-    std::size_t applyCueReplayGain(const std::string& reference, bool prefix_match,
-                                   const std::vector<CueReplayGainFieldUpdate>& fields);
-    // Refreshes sidecar-provenance ReplayGain projections for
-    // the rows matching one in-file logical identity after a committed
-    // sidecar merge.
-    struct SidecarRowIdentity {
-        std::optional<int> stream_index;
-        std::optional<int> subsong_index;
-        std::optional<std::int64_t> start_sample;
-        std::optional<std::int64_t> end_sample;
+    using MetadataByPath = std::unordered_map<std::string_view, PublishedTags>;
+    struct RefreshResult {
+        std::size_t visible;
+        std::optional<core::Error> issue;
     };
-    std::size_t applySidecarLoudness(const std::string& raw_path,
-                                     const SidecarRowIdentity& identity,
-                                     const std::vector<CueReplayGainFieldUpdate>& fields);
+    RefreshResult applyReadMetadata(const MetadataByPath& updates);
+    void applyCueReplayGain(const operations::CueReplayGainCommitResult& result);
+    void applySidecarLoudness(const operations::LoudnessSidecarCommitResult& result);
     // Advances every in-memory occurrence of one durably relocated physical
     // source while retaining logical identities and playback selection.
     [[nodiscard]] core::Result<std::size_t>
@@ -273,6 +255,7 @@ class LocalListModel final : public QAbstractTableModel {
     [[nodiscard]] static QString groupKeyOf(const LocalTrackRow& track);
     [[nodiscard]] bool hasArtwork(const QString& key) const { return artwork_.contains(key); }
     void setArtwork(const QString& key, QImage image);
+    void clearArtwork(const QSet<QString>& keys);
     [[nodiscard]] QImage artwork(const QString& key) const { return artwork_.value(key); }
     [[nodiscard]] const QHash<QString, QImage>& artworks() const noexcept { return artwork_; }
     [[nodiscard]] const std::vector<LocalTrackRow>& rows() const noexcept { return rows_; }
@@ -372,7 +355,8 @@ class LocalListModel final : public QAbstractTableModel {
     void replayEdit(Edit& edit, bool undo);
     void removePositions(const std::vector<int>& positions, std::vector<LocalTrackRow>* detached);
     void applyOrder(const std::vector<int>& order);
-    [[nodiscard]] std::vector<LocalTrackRow*> retainedRows();
+    void discardStaleHistory(auto stale, const char* reason);
+    std::size_t updateRows(auto update);
     void touched() {
         ++content_revision_;
         scheduleEvaluation();
@@ -436,10 +420,12 @@ class LocalListModel final : public QAbstractTableModel {
     std::vector<Edit> history_;
     std::size_t history_cursor_{0};
     void refreshCurrentRow();
+    void emitArtworkChanged();
     void emitRowChanged(int row);
     void emitCurrentRowChanged(int row);
 
     std::vector<LocalTrackRow> rows_;
+    audio::EntryRows<LocalTrackRow> entry_rows_{rows_};
     QHash<QString, QImage> artwork_;
     LocalTrackSource current_source_;
     int current_row_{-1};

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 #include "trackknife/engine/file_work_methods.hpp"
+#include "metadata_writes.hpp"
 
 #include "cue_items.hpp"
 #include "trackknife/core/local_sources.hpp"
@@ -28,7 +29,6 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <charconv>
 #include <chrono>
 #include <ctime>
 #include <fstream>
@@ -103,11 +103,8 @@ published_document(const operations::FilePublicationCommitResult& result) {
         return std::unexpected(std::move(read.error()));
     }
     if (read->source_revision != result.target_revision) {
-        return std::unexpected(core::Error{
-            .code = core::ErrorCode::conflict,
-            .message = "Published destination artifact changed before metadata reconciliation",
-            .context = {},
-        });
+        return core::fail(core::ErrorCode::conflict,
+                          "Published destination artifact changed before metadata reconciliation");
     }
     return std::move(read->document);
 }
@@ -141,12 +138,9 @@ FileWorkRecovery recover_file_work(const std::filesystem::path& database, LocalC
         return recovery;
     }
     auto journal = std::move(*opened);
-    const operations::MetadataDependentStateCommitter dependent =
-        [&catalogue](const operations::MetadataCommitResult& result) -> core::Result<void> {
-        auto refreshed = catalogue.refresh({result.source_raw_path});
-        return refreshed ? core::Result<void>{} : std::unexpected(std::move(refreshed.error()));
-    };
-    if (auto recovered = operations::recover_metadata_operations(journal, dependent); !recovered) {
+    if (auto recovered =
+            operations::recover_metadata_operations(journal, refresh_after_write(catalogue));
+        !recovered) {
         remember(std::move(recovered.error()));
     } else {
         for (const auto& result : *recovered) {
@@ -297,9 +291,8 @@ constexpr std::string_view location_key = "backups.location";
         return Json{{"place", place}};
     }
     if (place != "folder") {
-        return std::unexpected(core::Error{.code = core::ErrorCode::invalid_argument,
-                                           .message = "place is engine, folder or beside",
-                                           .context = {{.key = "param", .value = "place"}}});
+        return core::fail(core::ErrorCode::invalid_argument, "place is engine, folder or beside",
+                          {{.key = "param", .value = "place"}});
     }
     const auto folder = document.find("folder");
     auto raw = folder != document.end() && folder->is_string()
@@ -307,9 +300,8 @@ constexpr std::string_view location_key = "backups.location";
                    : core::Result<std::string>{std::unexpected(core::Error{
                          .code = core::ErrorCode::invalid_argument, .message = {}, .context = {}})};
     if (!raw || !std::filesystem::path{*raw}.is_absolute()) {
-        return std::unexpected(core::Error{.code = core::ErrorCode::invalid_argument,
-                                           .message = "a folder is an absolute path",
-                                           .context = {{.key = "param", .value = "folder"}}});
+        return core::fail(core::ErrorCode::invalid_argument, "a folder is an absolute path",
+                          {{.key = "param", .value = "folder"}});
     }
     return Json{{"place", "folder"}, {"folder", protocol::encode_raw_path(*raw)}};
 }
@@ -383,10 +375,9 @@ void register_backup_methods(protocol::Dispatcher& dispatcher, std::filesystem::
     dispatcher.on("backups.release", [database](const Json& params) -> core::Result<Json> {
         const auto given = params.find("operations");
         if (given == params.end()) {
-            return std::unexpected(
-                core::Error{.code = core::ErrorCode::invalid_argument,
-                            .message = "the writes whose undo copies go are required",
-                            .context = {{.key = "param", .value = "operations"}}});
+            return core::fail(core::ErrorCode::invalid_argument,
+                              "the writes whose undo copies go are required",
+                              {{.key = "param", .value = "operations"}});
         }
         auto requests = wire::decode_undo_requests(*given);
         if (!requests) {
@@ -429,25 +420,6 @@ constexpr std::size_t opened_item_limit = 100'000U;
     return found == track.remarks.rend() ? std::string{} : found->value;
 }
 
-// A sheet's REM REPLAYGAIN_* value ("-6.02 dB", "0.98"), as a number.
-[[nodiscard]] std::optional<double> cue_gain(const formats::CueLogicalTrack& track,
-                                             const std::string_view name) {
-    auto text = cue_remark(track, name);
-    if (const auto unit = text.find("dB"); unit != std::string::npos) {
-        text.resize(unit);
-    }
-    while (!text.empty() && text.back() == ' ') {
-        text.pop_back();
-    }
-    double value = 0.0;
-    const auto* end = text.data() + text.size();
-    const auto [stop, error] = std::from_chars(text.data(), end, value);
-    if (text.empty() || error != std::errc{} || stop != end) {
-        return std::nullopt;
-    }
-    return value;
-}
-
 // A sheet's track as a list item: the sheet's words where it has them, the
 // audio file's own tags where it has not.
 [[nodiscard]] persistence::EngineListItem cue_item(const formats::ResolvedCueSheet& sheet,
@@ -471,8 +443,7 @@ constexpr std::size_t opened_item_limit = 100'000U;
         .raw_path = resolved.raw_source_path,
         .logical_reference = formats::cue_track_logical_reference(sheet.raw_cue_path,
                                                                   cue.file_index, cue.track_index),
-        .segment = persistence::ListItemSegment{.start_sample = resolved.sample_range.start_sample,
-                                                .end_sample = resolved.sample_range.end_sample},
+        .segment = resolved.sample_range,
         .source_selection = std::nullopt,
         .duration_ms = resolved.duration_ms,
         .title = pick(cue.title, "title"),
@@ -482,16 +453,8 @@ constexpr std::size_t opened_item_limit = 100'000U;
         .date = std::move(date),
         // A sheet's ReplayGain is not in the file; the engine plays
         // it from the item.
-        .replay_gain = [&cue] {
-            persistence::ListItemReplayGain gain{
-                .track_gain_db = cue_gain(cue, "REPLAYGAIN_TRACK_GAIN"),
-                .track_peak = cue_gain(cue, "REPLAYGAIN_TRACK_PEAK"),
-                .album_gain_db = cue_gain(cue, "REPLAYGAIN_ALBUM_GAIN"),
-                .album_peak = cue_gain(cue, "REPLAYGAIN_ALBUM_PEAK")};
-            return gain.track_gain_db || gain.album_gain_db
-                       ? std::optional{gain}
-                       : std::optional<persistence::ListItemReplayGain>{};
-        }()};
+        .replay_gain = formats::cue_replay_gain(
+            [&cue](std::string_view name) { return cue_remark(cue, name); })};
 }
 
 struct OpenedPaths {
@@ -629,9 +592,8 @@ void register_file_work_methods(protocol::Dispatcher& dispatcher, std::filesyste
     dispatcher.on("files.open", [](const Json& params) -> core::Result<Json> {
         const auto paths = params.find("paths");
         if (paths == params.end() || !paths->is_array()) {
-            return std::unexpected(core::Error{.code = core::ErrorCode::invalid_argument,
-                                               .message = "paths are required",
-                                               .context = {{.key = "param", .value = "paths"}}});
+            return core::fail(core::ErrorCode::invalid_argument, "paths are required",
+                              {{.key = "param", .value = "paths"}});
         }
         std::vector<std::string> raw_paths;
         raw_paths.reserve(paths->size());
@@ -640,10 +602,9 @@ void register_file_work_methods(protocol::Dispatcher& dispatcher, std::filesyste
                            ? protocol::decode_raw_path(encoded.get<std::string>())
                            : core::Result<std::string>{std::unexpected(core::Error{})};
             if (!raw) {
-                return std::unexpected(
-                    core::Error{.code = core::ErrorCode::invalid_argument,
-                                .message = "a path is not an encoded path",
-                                .context = {{.key = "param", .value = "paths"}}});
+                return core::fail(core::ErrorCode::invalid_argument,
+                                  "a path is not an encoded path",
+                                  {{.key = "param", .value = "paths"}});
             }
             raw_paths.push_back(std::move(*raw));
         }
@@ -670,9 +631,9 @@ void register_file_work_methods(protocol::Dispatcher& dispatcher, std::filesyste
                        ? protocol::decode_raw_path(path->get<std::string>())
                        : core::Result<std::string>{std::unexpected(core::Error{})};
         if (!raw) {
-            return std::unexpected(core::Error{.code = core::ErrorCode::invalid_argument,
-                                               .message = "an encoded playlist path is required",
-                                               .context = {{.key = "param", .value = "path"}}});
+            return core::fail(core::ErrorCode::invalid_argument,
+                              "an encoded playlist path is required",
+                              {{.key = "param", .value = "path"}});
         }
         auto entries = lists::read_m3u8(*raw);
         if (!entries) {
@@ -694,10 +655,9 @@ void register_file_work_methods(protocol::Dispatcher& dispatcher, std::filesyste
         constexpr std::size_t limit = 5'000U;
         const auto paths = params.find("paths");
         if (paths == params.end() || !paths->is_array() || paths->size() > limit) {
-            return std::unexpected(
-                core::Error{.code = core::ErrorCode::invalid_argument,
-                            .message = "up to " + std::to_string(limit) + " paths are required",
-                            .context = {{.key = "param", .value = "paths"}}});
+            return core::fail(core::ErrorCode::invalid_argument,
+                              "up to " + std::to_string(limit) + " paths are required",
+                              {{.key = "param", .value = "paths"}});
         }
         auto missing = Json::array();
         for (const auto& encoded : *paths) {
@@ -720,10 +680,10 @@ void register_file_work_methods(protocol::Dispatcher& dispatcher, std::filesyste
     dispatcher.on("media.probe", [](const Json& params) -> core::Result<Json> {
         const auto paths = params.find("paths");
         if (paths == params.end() || !paths->is_array() || paths->size() > metadata_read_limit) {
-            return std::unexpected(core::Error{
-                .code = core::ErrorCode::invalid_argument,
-                .message = "up to " + std::to_string(metadata_read_limit) + " paths are required",
-                .context = {{.key = "param", .value = "paths"}}});
+            return core::fail(core::ErrorCode::invalid_argument,
+                              "up to " + std::to_string(metadata_read_limit) +
+                                  " paths are required",
+                              {{.key = "param", .value = "paths"}});
         }
         auto files = Json::array();
         for (const auto& encoded : *paths) {
@@ -731,10 +691,9 @@ void register_file_work_methods(protocol::Dispatcher& dispatcher, std::filesyste
                                       ? protocol::decode_raw_path(encoded.get<std::string>())
                                       : core::Result<std::string>{std::unexpected(core::Error{})};
             if (!raw_path) {
-                return std::unexpected(
-                    core::Error{.code = core::ErrorCode::invalid_argument,
-                                .message = "a path is not an encoded path",
-                                .context = {{.key = "param", .value = "paths"}}});
+                return core::fail(core::ErrorCode::invalid_argument,
+                                  "a path is not an encoded path",
+                                  {{.key = "param", .value = "paths"}});
             }
             Json file = Json::object();
             if (auto facts = probe_local_technicals(*raw_path, {})) {
@@ -813,31 +772,27 @@ void register_file_work_methods(protocol::Dispatcher& dispatcher, std::filesyste
     dispatcher.on("metadata.read", [](const Json& params) -> core::Result<Json> {
         const auto paths = params.find("paths");
         if (paths == params.end() || !paths->is_array()) {
-            return std::unexpected(core::Error{.code = core::ErrorCode::invalid_argument,
-                                               .message = "paths to read are required",
-                                               .context = {{.key = "param", .value = "paths"}}});
+            return core::fail(core::ErrorCode::invalid_argument, "paths to read are required",
+                              {{.key = "param", .value = "paths"}});
         }
         if (paths->size() > metadata_read_limit) {
-            return std::unexpected(core::Error{
-                .code = core::ErrorCode::limit_exceeded,
-                .message = "at most " + std::to_string(metadata_read_limit) + " paths per read",
-                .context = {{.key = "param", .value = "paths"}}});
+            return core::fail(core::ErrorCode::limit_exceeded,
+                              "at most " + std::to_string(metadata_read_limit) + " paths per read",
+                              {{.key = "param", .value = "paths"}});
         }
         std::vector<std::string> raw_paths;
         raw_paths.reserve(paths->size());
         for (const auto& encoded : *paths) {
             if (!encoded.is_string()) {
-                return std::unexpected(
-                    core::Error{.code = core::ErrorCode::invalid_argument,
-                                .message = "a path is not an encoded path",
-                                .context = {{.key = "param", .value = "paths"}}});
+                return core::fail(core::ErrorCode::invalid_argument,
+                                  "a path is not an encoded path",
+                                  {{.key = "param", .value = "paths"}});
             }
             auto raw_path = protocol::decode_raw_path(encoded.get<std::string>());
             if (!raw_path) {
-                return std::unexpected(
-                    core::Error{.code = core::ErrorCode::invalid_argument,
-                                .message = "a path is not an encoded path",
-                                .context = {{.key = "param", .value = "paths"}}});
+                return core::fail(core::ErrorCode::invalid_argument,
+                                  "a path is not an encoded path",
+                                  {{.key = "param", .value = "paths"}});
             }
             raw_paths.push_back(std::move(*raw_path));
         }
@@ -930,17 +885,13 @@ namespace {
 [[nodiscard]] core::Result<Json> keep_staged(const std::filesystem::path& staging,
                                              const std::string& image_bytes) {
     if (image_bytes.size() > operations::maximum_fittable_artwork_bytes) {
-        return std::unexpected(core::Error{.code = core::ErrorCode::limit_exceeded,
-                                           .message = "the image is too large",
-                                           .context = {}});
+        return core::fail(core::ErrorCode::limit_exceeded, "the image is too large");
     }
     const auto* data = reinterpret_cast<const unsigned char*>(image_bytes.data());
     const auto inspected =
         metadata::inspect_encoded_image_bytes(std::span{data, image_bytes.size()});
     if (!inspected) {
-        return std::unexpected(core::Error{.code = core::ErrorCode::unsupported,
-                                           .message = "only PNG and JPEG images are taken",
-                                           .context = {}});
+        return core::fail(core::ErrorCode::unsupported, "only PNG and JPEG images are taken");
     }
     std::error_code ignored;
     std::filesystem::create_directories(staging, ignored);
@@ -960,8 +911,7 @@ namespace {
         std::filesystem::rename(partial, target, renamed);
         if (written != static_cast<ssize_t>(image_bytes.size()) || renamed) {
             std::filesystem::remove(partial, ignored);
-            return std::unexpected(core::Error{
-                .code = core::ErrorCode::io, .message = "could not keep the image", .context = {}});
+            return core::fail(core::ErrorCode::io, "could not keep the image");
         }
     }
     // Staged before, it is left as it is: a plan made from the first
@@ -1087,16 +1037,12 @@ void register_artwork_methods(protocol::Dispatcher& dispatcher, std::filesystem:
         // In order, and never past what any image may be: a part out of
         // place starts nothing over, it is refused.
         if (offset != held) {
-            return std::unexpected(
-                core::Error{.code = core::ErrorCode::conflict,
-                            .message = "the upload holds " + std::to_string(held) + " bytes",
-                            .context = {}});
+            return core::fail(core::ErrorCode::conflict,
+                              "the upload holds " + std::to_string(held) + " bytes");
         }
         if (held + bytes->size() > operations::maximum_fittable_artwork_bytes) {
             std::filesystem::remove(part, ignored);
-            return std::unexpected(core::Error{.code = core::ErrorCode::limit_exceeded,
-                                               .message = "the image is too large",
-                                               .context = {}});
+            return core::fail(core::ErrorCode::limit_exceeded, "the image is too large");
         }
         {
             const auto descriptor =
@@ -1108,9 +1054,7 @@ void register_artwork_methods(protocol::Dispatcher& dispatcher, std::filesystem:
             }
             if (written != static_cast<ssize_t>(bytes->size())) {
                 std::filesystem::remove(part, ignored);
-                return std::unexpected(core::Error{.code = core::ErrorCode::io,
-                                                   .message = "could not keep the image",
-                                                   .context = {}});
+                return core::fail(core::ErrorCode::io, "could not keep the image");
             }
         }
         if (!params.value("last", false)) {

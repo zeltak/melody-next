@@ -200,10 +200,12 @@ struct FoundPlugin {
 [[nodiscard]] bool isPluginSecretKey(const QString& settings_key);
 [[nodiscard]] QString pluginSecretsFile();
 void savePluginSecret(const QString& settings_key, const QString& value);
-// What it is set to, else its fallback.
-[[nodiscard]] QVariant pluginSettingValue(const QString& plugin, const PluginSetting& setting);
+// The values shown in Settings, including defaults for missing or invalid values.
+[[nodiscard]] QVariantMap pluginSettingValues(const Plugin& plugin);
 // Every one of the plugin's, by key, as a run is given them.
 [[nodiscard]] QJsonObject pluginSettings(const Plugin& plugin);
+// Read both settings files once per reload, opening secrets only if requested.
+[[nodiscard]] std::map<QString, QJsonObject> pluginSettings(const std::vector<Plugin>& plugins);
 
 // What a plugin is told about the tracks it is run for.
 struct PluginTrack {
@@ -220,6 +222,12 @@ struct PluginEngine {
     QString name;
     QString address;
     bool here{true};
+};
+
+// Actions and triggers both receive the source library's engine and roots.
+struct PluginLibrary {
+    PluginEngine engine;
+    std::vector<std::string> music_folders;
 };
 
 // The tracks as albums -- by album artist, album and date, else by folder --
@@ -527,23 +535,24 @@ pluginProcessEnvironment(QProcessEnvironment base, const QString& state_dir,
                          const QString& melody_cli, const QString& engine_address = {},
                          const QString& engine_password = {});
 
-// Runs the action once with `input`, off the UI thread, and answers on
-// `context`'s: its stdout, or its failure -- a non-zero exit with what it
-// said on stderr, a program not found, its time limit. Stopped when
-// `context` goes.
-void runPluginAction(const Plugin& plugin, const PluginAction& action, QByteArray input,
-                     QObject* context, std::function<void(PluginOutcome)> done);
-// The same for a panel. Deleting `context` stops it.
-void runPluginPanel(const Plugin& plugin, const PluginPanel& panel, QByteArray input,
-                    QObject* context, std::function<void(PluginOutcome)> done);
-// And for a provider.
-void runPluginProvider(const Plugin& plugin, const PluginProvider& provider, QByteArray input,
-                       QObject* context, std::function<void(PluginOutcome)> done);
-// And for a trigger.
-void runPluginTrigger(const Plugin& plugin, const PluginTrigger& trigger, QByteArray input,
-                      QObject* context, std::function<void(PluginOutcome)> done);
-// And for a status.
-void runPluginStatus(const Plugin& plugin, const PluginStatus& status, QByteArray input,
-                     QObject* context, std::function<void(PluginOutcome)> done);
+// Everything a queued program needs from the manifest, even after a reload.
+// Destroying its context stops the process and discards the reply.
+struct PluginProgram {
+    QString name;
+    QString title;
+    QString folder;
+    QStringList run;
+    int timeout_seconds{};
+
+    void start(QByteArray input, QObject& context, std::function<void(PluginOutcome)> done) const;
+};
+
+[[nodiscard]] inline PluginProgram pluginProgram(const Plugin& plugin, const auto& command) {
+    return {.name = plugin.name,
+            .title = plugin.title,
+            .folder = plugin.folder,
+            .run = command.run,
+            .timeout_seconds = command.timeout_seconds};
+}
 
 } // namespace trackknife::bench

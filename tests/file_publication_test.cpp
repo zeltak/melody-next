@@ -338,6 +338,20 @@ void changedSourceOrAppearedTargetFailsBeforeJournalCreation() {
                 occupied_journal.load_incomplete()->empty() &&
                 read_file(occupied_source) == "source" && read_file(occupied_target) == "intruder",
             "appeared target must fail before journal creation without replacement");
+
+    bool prepared = false;
+    const auto artifact = operations::commit_destination_artifact_publication(
+        occupied, 0U, occupied_journal,
+        [&](const std::string&,
+            const core::CancellationToken&) -> core::Result<core::LocalSourceRevision> {
+            prepared = true;
+            return core::fail(core::ErrorCode::invariant, "unexpected artifact preparation");
+        },
+        successful_dependent_commit);
+    require(!artifact && artifact.error().code == core::ErrorCode::conflict && !prepared &&
+                occupied_journal.load_incomplete()->empty() &&
+                read_file(occupied_source) == "source" && read_file(occupied_target) == "intruder",
+            "a newly occupied target also blocks a move with edits before preparation");
 }
 
 void recoversBothSidesOfTheAtomicJournalBoundary() {
@@ -468,6 +482,15 @@ void ambiguousRecoveryNeverDeletesEitherPath() {
         operations::make_file_publication_journal_record(checked, 0U, core::StableId::random());
     require(record && journal.create(*record), "ambiguous record must be durable");
     write_file(target, "unrelated target");
+    FailingOnceTransitionJournal failing{journal, State::needs_reconciliation};
+    const auto first =
+        operations::recover_same_filesystem_publications(failing, successful_dependent_commit);
+    const auto pending = journal.load(record->id);
+    require(
+        !first && first.error().code == core::ErrorCode::database && pending && *pending &&
+            (**pending).state == State::planned && read_file(source) == "source bytes" &&
+            read_file(target) == "unrelated target",
+        "a failed reconciliation transition must leave both files and the journal ready for retry");
     const auto recovered =
         operations::recover_same_filesystem_publications(journal, successful_dependent_commit);
     require(recovered && recovered->size() == 1U &&
@@ -834,14 +857,19 @@ void crossFilesystemRecoveryAdoptsOnlyAnExactUnrecordedPreparedCopy() {
         ambiguous_checked, 0U, core::StableId::random());
     require(ambiguous_record && ambiguous_journal.create(*ambiguous_record),
             "ambiguous prepared-copy recovery record must be durable");
-    write_file(ambiguous_record->prepared_raw_path, "different bytes");
+    // Make the bytes the only difference a verifier can use.
+    write_file(ambiguous_record->prepared_raw_path, "modified bytes");
+    std::filesystem::permissions(ambiguous_record->prepared_raw_path,
+                                 std::filesystem::status(ambiguous_source).permissions());
+    std::filesystem::last_write_time(ambiguous_record->prepared_raw_path,
+                                     std::filesystem::last_write_time(ambiguous_source));
     const auto ambiguous = operations::recover_cross_filesystem_publications(
         ambiguous_journal, successful_dependent_commit);
     require(ambiguous && ambiguous->size() == 1U &&
                 ambiguous->front().outcome ==
                     operations::FilePublicationRecoveryOutcome::needs_reconciliation &&
                 read_file(ambiguous_source) == "original bytes" &&
-                read_file(ambiguous_record->prepared_raw_path) == "different bytes" &&
+                read_file(ambiguous_record->prepared_raw_path) == "modified bytes" &&
                 !std::filesystem::exists(ambiguous_target),
             "recovery must retain a differing unrecorded sibling for reconciliation");
 }
@@ -1108,6 +1136,35 @@ void keptSourcesMoveWhereUndoCopiesAreKept() {
     }
 }
 
+void failedPreparationTransitionLeavesOriginalUntouched() {
+    TemporaryDirectory directory;
+    const auto source = directory.path() / "source.flac";
+    const auto target = directory.path() / "target.flac";
+    write_file(source, "original");
+    const auto checked = preflight(source, target);
+    auto durable = open_journal(directory, "failed-preparation.sqlite3");
+    FailingOnceTransitionJournal failing{durable, State::target_prepared};
+    std::string staged;
+    const auto prepare = [&](const std::string& path, const core::CancellationToken&) {
+        staged = path;
+        write_file(path, "changed");
+        return core::observe_local_source_revision(path);
+    };
+    bool followed = false;
+    const auto result = operations::commit_destination_artifact_publication(
+        checked, 0U, failing, prepare, [&](const auto&) -> core::Result<void> {
+            followed = true;
+            return {};
+        });
+    require(!result && result.error().code == core::ErrorCode::database && !followed,
+            "a failed prepared transition must stop before publishing or updating the library");
+    const auto pending = durable.load_incomplete();
+    require(!staged.empty() && !std::filesystem::exists(staged) &&
+                !std::filesystem::exists(target) && read_file(source) == "original" && pending &&
+                pending->empty(),
+            "roll back the staged file and its journal while keeping the original");
+}
+
 void destinationArtifactPublishesChangedContentAndRecoversItsJournalBoundary() {
     TemporaryDirectory directory;
     const auto source = directory.path() / "source.flac";
@@ -1155,6 +1212,27 @@ void destinationArtifactPublishesChangedContentAndRecoversItsJournalBoundary() {
                 incomplete->front().content ==
                     operations::FilePublicationContentKind::prepared_destination_artifact,
             "same-filesystem changed content must use durable prepared-artifact evidence");
+
+    // Both records name same-filesystem moves. Only the plain rename is
+    // recoverable without the prepared artifact checks.
+    const auto other = directory.path() / "other.flac";
+    write_file(other, "unmoved");
+    const auto rename = operations::make_file_publication_journal_record(
+        preflight(other, directory.path() / "renamed.flac"), 0U, core::StableId::random());
+    require(rename && durable.create(*rename), "the interrupted rename must share the journal");
+    core::CancellationSource cancellation;
+    cancellation.request_cancellation();
+    const auto cancelled =
+        operations::recover_cross_filesystem_publications(durable, callback, cancellation.token());
+    require(!cancelled && cancelled.error().code == core::ErrorCode::cancelled &&
+                callback_count == 1U,
+            "cancelled recovery must leave the published artifact pending");
+    const auto renames = operations::recover_same_filesystem_publications(durable, callback);
+    require(renames && renames->size() == 1U && renames->front().journal_id == rename->id &&
+                renames->front().outcome ==
+                    operations::FilePublicationRecoveryOutcome::rolled_back &&
+                read_file(other) == "unmoved" && callback_count == 1U,
+            "rename recovery must skip same-filesystem prepared artifacts");
 
     const auto recovered = operations::recover_cross_filesystem_publications(durable, callback);
     require(
@@ -1281,6 +1359,7 @@ int main() {
         crossFilesystemRecoveryAdoptsOnlyAnExactUnrecordedPreparedCopy();
         crossFilesystemRecoveryInfersPublishedAndRemovedBoundaries();
     }
+    failedPreparationTransitionLeavesOriginalUntouched();
     destinationArtifactPublishesChangedContentAndRecoversItsJournalBoundary();
     publicationsKeepTheirSourceForUndo();
     keptSourcesMoveWhereUndoCopiesAreKept();

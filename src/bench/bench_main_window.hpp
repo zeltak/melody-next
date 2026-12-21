@@ -2,60 +2,28 @@
 
 #pragma once
 
-#include "bench/catalogue_source.hpp"
 #include "bench/engine_key.hpp"
-#include "bench/engine_list_sync.hpp"
 #include "bench/engine_playback.hpp"
-#include "bench/lastfm_service.hpp"
-#include "bench/local_list_model.hpp"
-#include "bench/local_playback_service.hpp"
-#include "bench/metadata_properties_dialog.hpp"
-#include "bench/musicbrainz_identify_dialog.hpp"
-#include "bench/remote_engines.hpp"
-#include "bench/settings_dialog.hpp"
-#include "trackknife/audio/playback_anchors.hpp"
-#include "trackknife/audio/playback_modes.hpp"
-#include "trackknife/audio/playback_order.hpp"
-#include "trackknife/audio/request_queue.hpp"
-#include "trackknife/core/cancellation.hpp"
-#include "trackknife/core/local_sources.hpp"
-#include "trackknife/engine/remote_file_work.hpp"
 #include "trackknife/metadata/lyrics.hpp"
-#include "trackknife/operations/cue_replay_gain_apply.hpp"
-#include "trackknife/operations/file_publication.hpp"
-#include "trackknife/operations/loudness_sidecar_apply.hpp"
-#include "trackknife/operations/metadata_commit.hpp"
-#include "trackknife/persistence/list_types.hpp"
-#include "trackknife/persistence/saved_presets.hpp"
 #include "uicommon/track_view_layout.hpp"
-#include "workspace/convert_job.hpp"
-#include "workspace/plugin_host.hpp"
+#include "workspace/file_work_types.hpp"
 #include "workspace/plugins.hpp"
+#include "workspace/settings_page.hpp"
 #include "workspace/workspace_types.hpp"
 #include "workspace/workspace_view.hpp"
 
-#include <QElapsedTimer>
-#include <QFutureWatcher>
 #include <QHash>
-#include <QImage>
+#include <QJsonObject>
 #include <QMainWindow>
 #include <QPersistentModelIndex>
 #include <QPointer>
-#include <QSet>
-#include <QStringList>
-#include <QThreadPool>
 #include <QUrl>
 
 #include <cstdint>
-#include <deque>
-#include <map>
+#include <functional>
 #include <memory>
 #include <optional>
-#include <set>
 #include <string>
-#include <tuple>
-#include <unordered_map>
-#include <utility>
 #include <vector>
 
 class QActionGroup;
@@ -63,13 +31,9 @@ class QDialog;
 class QDockWidget;
 class QDropEvent;
 class QLabel;
-class QPushButton;
-class QStyledItemDelegate;
-class QListWidget;
-class QLineEdit;
+class QHBoxLayout;
 class QMenu;
 class QPoint;
-class QResizeEvent;
 class QSlider;
 class QSplitter;
 class QStackedWidget;
@@ -77,29 +41,20 @@ class QTabBar;
 class QTabWidget;
 class QAbstractItemView;
 class QTableView;
-class QTreeWidget;
 class QTimer;
 class QToolButton;
-class QTreeView;
-class QVBoxLayout;
-
-namespace trackknife::audio {} // namespace trackknife::audio
 
 namespace trackknife::ui {
-class QueueTableView;
-class ListPersistenceService;
 class RatingStrip;
+class LocalFilesMimeData;
 } // namespace trackknife::ui
 
-namespace trackknife::query {
-struct CompiledTkq;
-}
-
-namespace trackknife::ui {
-class LocalFilesMimeData;
-}
-
 namespace trackknife::bench {
+
+struct ConvertDialogItem;
+struct LocalEngineSharing;
+class SettingsDialog;
+class PluginHost;
 
 class Workspace;
 enum class QuickPickKind;
@@ -113,9 +68,8 @@ class PluginStatusButton;
 class PluginPanelWindow;
 class MetadataPropertiesDialog;
 class SearchDialog;
-class DesktopNotifier;
-class DesktopMediaSession;
 class LyricsPanel;
+class UpNextPanel;
 class TrackListFindBar;
 class LocalListEditBar;
 class PlaylistTransferBar;
@@ -171,8 +125,6 @@ class BenchMainWindow final : public QMainWindow, public WorkspaceView {
     void engineRekeyed(EngineLink& engine, const EngineKey& from, bool lists_follow) override;
     void engineRemoving(EngineLink& engine) override;
     void engineRemoved() override;
-    void libraryChanged() override;
-    void albumsAdded(const std::vector<AlbumArrival>& albums) override;
     void enginesSynced() override;
     void engineListsChanged() override { fetchEngineLists(); }
     void engineRatingsChanged(const EngineKey& engine,
@@ -213,7 +165,6 @@ class BenchMainWindow final : public QMainWindow, public WorkspaceView {
     bool enqueueLibraryDrop(const ui::LocalFilesMimeData& files, int position);
     void enqueueUpNext(QTableView* source, bool prepend, int position = -1);
     void addUpNextActions(QMenu* menu, QTableView* source);
-    void editUpNextSelection(int operation, int destination = -1);
 
     void initializePersistence();
     // Another client's version of a list open here, and a save of
@@ -235,9 +186,8 @@ class BenchMainWindow final : public QMainWindow, public WorkspaceView {
     void refreshListsPanel();
     void presentListsPanel();
     void showListsMenu(ListsPanel* panel, const QPoint& position);
+    static std::vector<std::string> localFilePaths(const QList<QUrl>& urls);
     bool dropOnPanelList(QDropEvent* drop, const EngineKey& engine, const QString& id);
-    void addDroppedPaths(const QString& id, const EngineKey& files_engine,
-                         std::vector<std::string> paths);
     QSplitter* track_area_{nullptr};
     // The sources beside the lists, at the width they were left.
     QSplitter* sources_split_{nullptr};
@@ -261,17 +211,17 @@ class BenchMainWindow final : public QMainWindow, public WorkspaceView {
     // ticked; restoring closes Melody.
     void chooseWorkspaceRestore(const QString& path);
     void refreshActiveContext();
-    void addLocalRateMenus(QTableView* view, ListTab* source_tab);
     void addLocalRateMenus(QMenu* menu, QTableView* view);
 
     void showDynamicPlaylists();
+    [[nodiscard]] ListTab* tabForView(const QTableView* view) const;
     [[nodiscard]] ListTab* currentListTab();
     // The standalone search dialog, created lazily, one instance.
     void openSearchDialog();
     void showReplayGainDialog();
-    bool transferRows(QTableView* source, const QVariantList& rows, const QString& target_id,
+    bool transferRows(QTableView* source, std::vector<int> rows, const QString& target_id,
                       bool move, int insertion_row);
-    bool transferRowsToNewTab(QTableView* source, const QVariantList& rows, bool move,
+    bool transferRowsToNewTab(QTableView* source, std::vector<int> rows, bool move,
                               const QString& name);
     void refreshEmptyMessage(ListTab& tab) override;
     void refreshTabChrome(ListTab& tab) override;
@@ -400,55 +350,20 @@ class BenchMainWindow final : public QMainWindow, public WorkspaceView {
     // pressed, when something was. False when no enabled plugin has it.
     bool showPluginPanel(const QString& plugin, const QString& panel,
                          std::optional<PluginPanelAction> action = std::nullopt);
-    // Each enabled plugin's status entries, in the status bar:
-    // asked when made, every so often, and after their panel answered a
-    // press; shown while they have something to say.
-    struct PluginStatusSlot {
-        Plugin plugin;
-        PluginStatus status;
-        PluginStatusButton* button{nullptr};
-        QTimer* every{nullptr};
-        // Its run on the way: deleted, it stops.
-        QPointer<QObject> run;
-        // Asked again while it ran: once more after.
-        bool again{false};
-    };
-    std::vector<std::unique_ptr<PluginStatusSlot>> plugin_statuses_;
+    std::vector<PluginStatusButton*> plugin_statuses_;
     QWidget* plugin_statuses_box_{nullptr};
     void buildPluginStatuses();
     // The side panels' tabs show their icons -- Lyrics' and those
     // a plugin's panel names -- drawn in the palette's colours, again when
     // it changes.
     void paintPanelIcons();
-    void askPluginStatus(PluginStatusSlot& slot);
     // melody://panel/<plugin>/<panel>?action=…&value=… and
     // melody://list/add?name=…&path=…, opened from within Melody.
     bool openPluginLink(const QUrl& url, bool inside);
     // melody://choose/release: Identify for a plugin's tracks, the release
     // chosen handed back to its panel.
     bool chooseReleaseForPlugin(const QUrl& url, bool inside);
-    // Each enabled plugin's triggers -- run on the library's news,
-    // every so often, at start, or from Workspace › Run. One run of each at a
-    // time; asked again while it runs, it runs once more after.
-    struct PluginTriggerRun {
-        Plugin plugin;
-        PluginTrigger trigger;
-        QTimer* every{nullptr};
-        QAction* hand{nullptr};
-        // Its run on the way: deleted, it stops.
-        QPointer<QObject> run;
-        std::optional<PluginTrigger::When> again;
-        std::vector<AlbumArrival> again_albums;
-    };
-    std::vector<std::unique_ptr<PluginTriggerRun>> plugin_triggers_;
-    // A library changes in bursts -- a scan, a tagger's write: its triggers
-    // run once it has been still a while.
-    QTimer* library_settle_{nullptr};
-    bool triggers_started_{false};
     void buildPluginTriggers();
-    void runPluginTriggers(PluginTrigger::When when, const std::vector<AlbumArrival>& albums = {});
-    void runPluginTrigger(PluginTriggerRun& slot, PluginTrigger::When when,
-                          std::vector<AlbumArrival> albums);
     // No lyrics in the files -- the lyrics providers enabled, in
     // turn, the first to find them shown. A newer track stops the asking.
     void askLyricsProviders(const QString& entry, const EnginePlayback::State& state,
@@ -477,7 +392,7 @@ class BenchMainWindow final : public QMainWindow, public WorkspaceView {
     // whole tab: the tag editor on them, Identify open in it.
     void showIdentify();
     void showReplayGainForView(QTableView* view);
-    SettingsDialog* showSettingsDialog(SettingsDialog::Page page = SettingsDialog::Page::general);
+    SettingsDialog* showSettingsDialog(SettingsPage page = SettingsPage::general);
     void presentInterruptedOperations();
     void removeSelectedRows();
     void transferSelectedRows(QTableView* source, const QString& target_id, bool move);
@@ -631,7 +546,7 @@ class BenchMainWindow final : public QMainWindow, public WorkspaceView {
     QMenu* device_menu_{nullptr};
     QMenu* workspace_menu_{nullptr};
     QMenu* library_menu_{nullptr};
-    PluginHost* plugin_host_{nullptr};
+    PluginHost* const plugin_host_;
     QActionGroup* device_group_{nullptr};
     QMenu* buffer_menu_{nullptr};
     QActionGroup* buffer_group_{nullptr};
@@ -688,7 +603,7 @@ class BenchMainWindow final : public QMainWindow, public WorkspaceView {
     QToolButton* local_replaygain_button_{nullptr};
     QActionGroup* local_replaygain_group_{nullptr};
     // Up Next, under the lists.
-    QWidget* up_next_section_{nullptr};
+    UpNextPanel* up_next_{nullptr};
     // The side panels, all at once or individually.
     QToolButton* panels_button_{nullptr};
     QMenu* panels_menu_{nullptr};
@@ -713,8 +628,6 @@ class BenchMainWindow final : public QMainWindow, public WorkspaceView {
     QLabel* up_next_badge_{nullptr};
     QLabel* device_chevron_{nullptr};
     QString device_icon_name_{QStringLiteral("speaker")};
-    ui::QueueTableView* up_next_view_{nullptr};
-    QLabel* up_next_status_{nullptr};
     QWidget* buildLastFmSettings(QWidget* parent);
     QWidget* buildListenBrainzSettings(QWidget* parent);
     // ListenBrainz and Last.fm, one page.

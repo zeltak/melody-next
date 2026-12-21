@@ -11,9 +11,10 @@ its files. Everything else is a client of one or more engines over protocol v1
 -- a Unix socket on the same machine, TCP with a password from elsewhere.
 
 ```text
- melody (window)   melody-cli   melody-pick   Android app   melody-watch
-        \               |            |            |             /
-         \--------------+---- protocol v1 --------+------------/
+ melody    melody-tagger   melody-cli   melody-pick   Android   melody-watch
+    |            |             |             |           |            |
+    +------------+-------------+-------------+-----------+------------+
+                               protocol v1
                                      |
                                melodyd (engine)
              catalogue · lists · playback · file work · journals
@@ -30,6 +31,9 @@ its files. Everything else is a client of one or more engines over protocol v1
 - **melody** (`src/bench`, `src/workspace`, `src/uicommon`): the desktop
   window, Qt Widgets. It starts this computer's engine when none is running and holds a
   connection to every engine configured.
+- **melody-tagger** (`src/bench/tagger_main.cpp`) opens the
+  [shared tag editor](standalone-tagger.md#shared-editing-api) directly
+  on files or folders. Each window uses one engine for its file operations.
 - **melody-cli** (`src/cli`) and **melody-pick** (`src/bench/pick_main.cpp`):
   command-line and key-binding clients.
 - **melody-agent** (`src/agent`): an output on another machine; engines find
@@ -74,9 +78,11 @@ configuration methods.
   order -- their edits,
   playlists as files in the playlist folder, favourites, dynamic
   playlists.
-- **Player and outputs** (`player.hpp`, `outputs.hpp`): one playback state
-  machine, numbered states, Up Next, and outputs: the
-  engine's own speakers through PipeWire, agents, UPnP renderers, streams.
+- **Player and outputs** (`player.hpp`, `outputs.hpp`): each [independent
+  queue](independent-playback.md) has a player, numbered states and Up Next.
+  `Outputs` assigns players to the engine's own speakers through PipeWire,
+  agents and UPnP renderers. Clients address the player by a stable ID
+  that follows the music when it moves.
 - **File work** (`file_work_methods.hpp`, `job_methods.hpp`): reads
   (`metadata.read`, `files.open`, `playlists.read`, `media.probe`), loudness
   scans, and the journaled writes -- `metadata.apply`, `artwork.apply`,

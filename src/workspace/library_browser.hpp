@@ -6,7 +6,7 @@
 #include "bench/engine_key.hpp"
 #include "bench/local_list_model.hpp"
 #include "trackknife/core/cancellation.hpp"
-#include "trackknife/engine/catalogue.hpp"
+#include "trackknife/engine/catalogue_types.hpp"
 #include "trackknife/persistence/library_types.hpp"
 #include "trackknife/query/tkq.hpp"
 #include "workspace/library_tree_model.hpp"
@@ -209,6 +209,7 @@ class LibraryBrowser final : public QObject {
     void reloadStarted();
     void levelLoaded();
     void coverLoaded(const QString& album_key);
+    void albumCoverResolved(const QString& group_key, const QImage& image);
     void artistImageLoaded(const QString& artist);
     // What the window is asked to do with entries.
     void actionRequested(std::vector<persistence::LibraryEntry> entries, LocalLibraryAction action);

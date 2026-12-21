@@ -2,6 +2,8 @@
 
 // The window test: lists kept on the engine and changed by other clients.
 
+#include "bench/engine_list_sync.hpp"
+#include "trackknife/engine/catalogue.hpp"
 #include "window_test.hpp"
 #include "workspace/file_opening.hpp"
 
@@ -76,6 +78,25 @@ void BenchMainWindowTest::EngineLists::upNextFromAnotherClientShows() {
     QCOMPARE(shown.album, std::string{"Elsewhere"});
     QCOMPARE(shown.raw_path, raw);
     QCOMPARE(shown.entry_id.to_string(), entry);
+    // Two requests can name the same file. Keep the local description
+    // with its occurrence when another client puts a new one first.
+    auto& requests = window.workspace_->playback_.requests;
+    requests.updateSources([](LocalTrackRow& row) { row.title = "Known here"; });
+    const auto other = core::StableId::random().to_string();
+    const protocol::Json incoming{
+        {"entry", other}, {"path", protocol::encode_raw_path(raw)}, {"title", "New request"}};
+    QVERIFY((*client)
+                ->call("playback.enqueue",
+                       protocol::Json{{"entries", protocol::Json::array({incoming})}})
+                .has_value());
+    QVERIFY((*client)
+                ->call("playback.set_requests",
+                       protocol::Json{{"entries", protocol::Json::array({other, entry})}})
+                .has_value());
+    QTRY_COMPARE_WITH_TIMEOUT(requests.pending().size(), 2U, 10'000);
+    QCOMPARE(requests.pending()[0].source.title, std::string{"New request"});
+    QCOMPARE(requests.pending()[1].source.title, std::string{"Known here"});
+    QVERIFY(!requests.canUndo());
     // Cleared elsewhere: gone here too.
     QVERIFY((*client)->call("playback.clear_requests").has_value());
     QTRY_VERIFY_WITH_TIMEOUT(window.workspace_->playback_.requests.pending().empty(), 10'000);
@@ -262,6 +283,23 @@ void BenchMainWindowTest::EngineLists::listsTravelAsEdits() {
     QCOMPARE(held.at(10).at("group").value("album_artist", std::string{}), std::string{"Someone"});
     QCOMPARE(summary(id).value("revision", std::uint64_t{0}), made_at + 1U);
 
+    // A move split across calls resumes after the last identity actually sent.
+    auto before = EnginePlayback::queuePrints(tab->model->rows());
+    std::ranges::reverse(before);
+    const auto calls = window.localPlayback()->editQueueCalls(before, tab->model->rows(),
+                                                              QString::fromStdString(id));
+    QVERIFY(calls.size() > 1);
+    protocol::Json after = nullptr;
+    std::size_t moved = 0;
+    for (const auto& [method, params] : calls) {
+        QCOMPARE(method, QStringLiteral("playback.edit_queue"));
+        const auto& move = params.at("edits").front();
+        QVERIFY(move.at("after") == after);
+        after = move.at("move").back();
+        moved += move.at("move").size();
+    }
+    QCOMPARE(moved, 7'999U);
+
     // A tab that is no saved playlist plays as long as it is: its
     // queue sent in parts, each within a line, and never a list.
     auto* scratch =
@@ -293,6 +331,20 @@ void BenchMainWindowTest::EngineLists::listsTravelAsEdits() {
     QCOMPARE(queue->at("entries").at(5'000).at("group").value("album", std::string{}),
              std::string{"An album of some length"});
     QVERIFY(summary(scratch->document.id.to_string()).empty());
+    // A middle insertion also spans several writes. Each acknowledgment
+    // must describe just the prefix sent so far, with the old tail intact.
+    std::vector<LocalTrackRow> extra(160);
+    for (auto& row : extra) {
+        row.raw_path = "/music/insert.flac";
+        row.title = std::string(2'048, 'x');
+    }
+    tab->model->appendRows(std::move(extra), 25);
+    window.workspace_->markTabDirty(*tab);
+    tab->document.dirty = false;
+    window.workspace_->persistNow(false);
+    QTRY_VERIFY_WITH_TIMEOUT(
+        summary(id).value("tracks", 0) == 8'160 && !window.workspace_->list_sync_->busy(), 30'000);
+    QCOMPARE(entries(id), shown(*tab->model));
     QVERIFY2(!engine_.log().contains("refused a"), "nothing the window sent was too long");
     (*engine)->close();
 }
@@ -462,11 +514,14 @@ void BenchMainWindowTest::EngineLists::aListFromElsewhereOpensAsATab() {
     auto other = protocol::Client::connect(protocol::Endpoint{
         .socket = engine_.socket().toStdString(), .host = {}, .port = 0, .token = {}});
     QVERIFY(other.has_value());
-    auto made = (*other)->call("list.save",
-                               protocol::Json{{"name", "From elsewhere"},
-                                              {"kind", "saved"},
-                                              {"items", listItems({"/music/elsewhere/1.flac",
-                                                                   "/music/elsewhere/2.flac"})}});
+    auto items = listItems({"/music/elsewhere/1.flac", "/music/elsewhere/2.flac"});
+    items[0]["logical"] = protocol::encode_raw_path("cue-v1:track-1");
+    items[0]["segment"] = {{"start_sample", 123}, {"end_sample", 456}};
+    items[0]["selection"] = {{"stream_index", 0}};
+    items[0]["replay_gain"] = {{"track_gain_db", -3.251}, {"album_peak", 0.9123456}};
+    auto made = (*other)->call(
+        "list.save",
+        protocol::Json{{"name", "From elsewhere"}, {"kind", "saved"}, {"items", std::move(items)}});
     QVERIFY(made.has_value());
     const auto id = made->value("id", std::string{});
 
@@ -477,6 +532,29 @@ void BenchMainWindowTest::EngineLists::aListFromElsewhereOpensAsATab() {
     QCOMPARE(rowPaths(*tab->model),
              (std::vector<std::string>{"/music/elsewhere/1.flac", "/music/elsewhere/2.flac"}));
     QCOMPARE(tab->document.kind, persistence::ListKind::saved);
+    const auto opened = Workspace::engineItemsOf(*tab);
+    const auto& cue = opened.front();
+    QVERIFY(cue.segment && cue.source_selection && cue.replay_gain);
+    QCOMPARE(cue.segment->start_sample, 123);
+    QCOMPARE(*cue.segment->end_sample, 456);
+    QCOMPARE(*cue.source_selection->stream_index, 0);
+    QCOMPARE(*cue.replay_gain->track_gain_db, -3.251);
+    QCOMPARE(*cue.replay_gain->album_peak, 0.9123456);
+    const auto& rows = tab->model->rows();
+    const auto sent = window.localPlayback()->queueCalls(rows, {});
+    QVERIFY(sent.front().second.at("entries")[0].at("replay_gain").at("track_gain_db") == -3.251);
+    auto before = EnginePlayback::queuePrints(rows);
+    auto without_gain = rows.front();
+    without_gain.metadata.fields.clear();
+    before.front().print = EnginePlayback::queuePrint(without_gain);
+    const auto edits = window.localPlayback()->editQueueCalls(before, rows, {});
+    QCOMPARE(edits.size(), std::size_t{1});
+    const auto& update = edits.front().second.at("edits")[0].at("update");
+    QCOMPARE(update.size(), std::size_t{1});
+    QVERIFY(update[0].at("replay_gain").at("album_peak") == 0.9123456);
+    auto changed = cue;
+    changed.replay_gain->album_peak = 0.9123457;
+    QVERIFY(EngineListSync::fingerprint(changed) != EngineListSync::fingerprint(cue));
     window.workspace_->persistNow(false);
     QTRY_VERIFY(!window.workspace_->list_sync_->busy());
     QCOMPARE((*other)->call("list.get", protocol::Json{{"id", id}})->value("revision", 0), 1);
@@ -641,6 +719,29 @@ void BenchMainWindowTest::EngineLists::aScratchTabNeverReachesItsEngine() {
                                                              .dirty = false,
                                                              .items = {}},
                                    true);
+    // Neither autosave nor starting playback needs a second copy for sync.
+    int reads = 0;
+    EngineListSync sync{[&reads](const core::StableId&) {
+        ++reads;
+        return std::vector<persistence::EngineListItem>{};
+    }};
+    sync.update({{.document = scratch->document}});
+    std::optional<bool> ready;
+    sync.sendNow(scratch->document, [&ready](bool sent) { ready = sent; });
+    QCOMPARE(ready, std::optional{false});
+    QCOMPARE(reads, 0);
+
+    // A saved list reads once for consecutive header-only saves. Starting
+    // playback asks for the current rows, including edits since the last save.
+    auto saved = scratch->document;
+    saved.kind = persistence::ListKind::saved;
+    sync.update({{.document = saved, .items = false}});
+    QCOMPARE(reads, 1);
+    sync.update({{.document = saved, .items = false}});
+    QCOMPARE(reads, 1);
+    sync.sendNow(saved, [](bool) {});
+    QCOMPARE(reads, 2);
+
     const auto id = scratch->document.id.to_string();
     LocalTrackRow row;
     row.raw_path = "/music/scratch.flac";

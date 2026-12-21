@@ -2,17 +2,23 @@
 
 // The window test: the settings dialog, shortcuts, backup and restore.
 
+#include "bench/lastfm_service.hpp"
 #include "window_test.hpp"
 #include "workspace/desktop_presence.hpp"
+#include "workspace/lastfm_settings_session.hpp"
 
 #include "bench/file_scope_view.hpp"
 #include "trackknife/core/engine_state.hpp"
+#include "trackknife/engine/remote_file_work.hpp"
 #include "trackknife/persistence/list_repository.hpp"
 #include "uicommon/library_tree_view.hpp"
 #include "workspace/artwork_session.hpp"
+#include "workspace/library_watch_session.hpp"
+#include "workspace/playlist_folder_session.hpp"
 #include "workspace/sources.hpp"
 #include "workspace/startup.hpp"
 #include "workspace/tab_store.hpp"
+#include "workspace/undo_location_session.hpp"
 
 #include <QCheckBox>
 #include <QComboBox>
@@ -36,7 +42,46 @@ class BenchMainWindowTest::Settings final : public window_test::Fixture {
     void playbackSettingsApplyLiveAndCancel();
     void ratingsInTagsIsAnEngineOption();
     void settingsLeftOffReadAsOff();
+    void serviceKeysHaveIndependentDraftsAndRevealControls();
+    void engineSelectionKeepsTheLibraryOnItsChosenEngine();
+    void failedSettingsKeepTheLastEngineAnswer();
 };
+
+void BenchMainWindowTest::Settings::serviceKeysHaveIndependentDraftsAndRevealControls() {
+    SettingsDialog dialog;
+    auto* session = dialog.findChild<SettingsSession*>();
+    QVERIFY(session);
+    struct Field {
+        const char* name;
+        const char* reveal;
+        const char* key;
+    };
+    constexpr Field fields[]{
+        {"acoustid-key", "acoustid-show", SettingsKeys::acoustid_client_key},
+        {"discogs-token", "discogs-show", SettingsKeys::discogs_token_key},
+        {"fanart-key", "fanart-show", SettingsKeys::fanart_api_key},
+        {"engine-password", "engine-password-show", SettingsKeys::engine_password_key},
+    };
+    const auto prefix = QStringLiteral("bench-settings-");
+    for (const auto& field : fields) {
+        auto* edit = dialog.findChild<QLineEdit*>(prefix + QLatin1String(field.name));
+        auto* reveal = dialog.findChild<QCheckBox*>(prefix + QLatin1String(field.reveal));
+        QVERIFY(edit && reveal);
+        QCOMPARE(edit->echoMode(), QLineEdit::Password);
+        edit->setText(QLatin1String(field.name));
+        reveal->click();
+        for (const auto& other : fields) {
+            auto* input = dialog.findChild<QLineEdit*>(prefix + QLatin1String(other.name));
+            QVERIFY(input);
+            QCOMPARE(input->echoMode(), input == edit ? QLineEdit::Normal : QLineEdit::Password);
+        }
+        reveal->click();
+        QCOMPARE(edit->echoMode(), QLineEdit::Password);
+    }
+    for (const auto& field : fields) {
+        QCOMPARE(session->value(QLatin1String(field.key)).toString(), QLatin1String(field.name));
+    }
+}
 
 void BenchMainWindowTest::Settings::shortcutSettingsValidateSaveAndCancel() {
     QSettings{}.remove(QStringLiteral("shortcuts"));
@@ -176,8 +221,31 @@ void BenchMainWindowTest::Settings::lastFmIsHandedToTheEngine() {
     auto* state = page->findChild<QLabel*>(QStringLiteral("lastfm-engine-local-state"));
     QVERIFY(use != nullptr && state != nullptr);
     QTRY_COMPARE(state->text(), QStringLiteral("Not scrobbling"));
+    // Adding another row while the handover is pending must keep both replies
+    // on their own rows, even if the vector grows.
+    auto* session = page->findChild<LastFmSettingsSession*>();
+    QVERIFY(session);
     use->click();
+    QVERIFY(session->addEngine(engine_.socket() + QStringLiteral(".missing"), {}).isEmpty());
+    auto* other = page->findChild<QLabel*>(QStringLiteral("lastfm-engine-other-state"));
+    QVERIFY(other);
+    QTRY_COMPARE(other->text(), QStringLiteral("Not reachable"));
     QTRY_COMPARE(state->text(), QStringLiteral("Scrobbling as listener"));
+    // Several changes before any response reaches the window must have
+    // the same effect as making them one at a time.
+    session->setLibraryOnly(true);
+    session->setLibraryOnly(false);
+    session->setLibraryOnly(true);
+    QTRY_COMPARE(state->text(), QStringLiteral("Scrobbling as listener, library only · 0 waiting"));
+    auto client = protocol::Client::connect(protocol::Endpoint{
+        .socket = engine_.socket().toStdString(), .host = {}, .port = 0, .token = {}});
+    QVERIFY(client);
+    const auto reported = (*client)->call("lastfm.status");
+    QVERIFY(reported && reported->at("library_only") == true && reported->size() == 5 &&
+            !reported->contains("server") && !reported->contains("session_key") &&
+            !reported->contains("api_key") && !reported->contains("secret"));
+    session->setLibraryOnly(false);
+    QTRY_COMPARE(state->text(), QStringLiteral("Scrobbling as listener · 0 waiting"));
     QFile::remove(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) +
                   QStringLiteral("/lastfm-v1.json"));
 }
@@ -186,16 +254,18 @@ void BenchMainWindowTest::Settings::lastFmIsHandedToTheEngine() {
 // the token with the server and then submits what it plays; taken back, it
 // stops.
 void BenchMainWindowTest::Settings::listenBrainzIsHandedToTheEngine() {
-    // A server that takes any token, as "listener".
+    bool accept_token = true;
     QTcpServer server;
     QVERIFY(server.listen(QHostAddress::LocalHost));
-    connect(&server, &QTcpServer::newConnection, &server, [&server] {
+    connect(&server, &QTcpServer::newConnection, &server, [&server, &accept_token] {
         while (auto* socket = server.nextPendingConnection()) {
-            connect(socket, &QTcpSocket::readyRead, socket, [socket] {
+            connect(socket, &QTcpSocket::readyRead, socket, [socket, &accept_token] {
                 if (!socket->readAll().contains("\r\n\r\n")) {
                     return;
                 }
-                const QByteArray body = R"({"code":200,"valid":true,"user_name":"listener"})";
+                const QByteArray body = accept_token
+                                            ? R"({"code":200,"valid":true,"user_name":"listener"})"
+                                            : R"({"code":200,"valid":false})";
                 socket->write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
                               "Connection: close\r\nContent-Length: " +
                               QByteArray::number(body.size()) + "\r\n\r\n" + body);
@@ -228,8 +298,29 @@ void BenchMainWindowTest::Settings::listenBrainzIsHandedToTheEngine() {
         state->text(), QStringLiteral("Submitting as listener at %1 · 0 waiting").arg(at), 10'000);
     // Kept for the next engine, and the next time.
     QCOMPARE(QSettings{}.value(QStringLiteral("listenbrainz/server")).toString(), at);
+    auto* only = page->findChild<QCheckBox*>(QStringLiteral("listenbrainz-library-only"));
+    QVERIFY(only);
+    only->click();
+    only->click();
+    only->click();
+    QTRY_COMPARE(state->text(),
+                 QStringLiteral("Submitting as listener at %1, library only · 0 waiting").arg(at));
+    auto client = protocol::Client::connect(protocol::Endpoint{
+        .socket = engine_.socket().toStdString(), .host = {}, .port = 0, .token = {}});
+    QVERIFY(client);
+    const auto reported = (*client)->call("listenbrainz.status");
+    QVERIFY(reported && reported->at("library_only") == true && reported->size() == 6 &&
+            reported->at("server") == at.toStdString() && !reported->contains("token"));
+    // A rejected replacement leaves the original account in place.
+    accept_token = false;
+    token->clear();
+    QTest::keyClicks(token, QStringLiteral("bad-token"));
+    use->click();
+    QTRY_VERIFY(state->text().startsWith(QStringLiteral("Not handed over: ")));
+    QVERIFY(!stop->isHidden());
     stop->click();
     QTRY_COMPARE(state->text(), QStringLiteral("Not submitting listens"));
+    QVERIFY(stop->isHidden());
     QSettings{}.remove(QStringLiteral("listenbrainz"));
 }
 
@@ -362,6 +453,80 @@ void BenchMainWindowTest::Settings::playbackSettingsApplyLiveAndCancel() {
     QCOMPARE(QSettings{}.value(QStringLiteral("playback/rg-preamp-with")).toDouble(), -3.5);
     QVERIFY(notification_action->isChecked());
     QCOMPARE(window.property("trackknife-player-buffer-capacity-ms").toLongLong(), 1234);
+}
+
+void BenchMainWindowTest::Settings::failedSettingsKeepTheLastEngineAnswer() {
+    const protocol::Endpoint endpoint{
+        .socket = engine_.socket().toStdString(), .host = {}, .port = 0, .token = {}};
+    auto work = std::make_shared<engine::RemoteFileWork>(endpoint);
+    PlaylistFolderSession playlists(work, {});
+    UndoLocationSession undo(work, {});
+    LibraryWatchSession watch(endpoint);
+    playlists.load();
+    undo.load();
+    watch.load();
+    QTRY_VERIFY(playlists.loaded() && undo.loaded() && watch.known());
+
+    playlists.choose(std::nullopt, "absolute");
+    QTRY_VERIFY(!playlists.busy());
+    QCOMPARE(playlists.style(), std::string{"absolute"});
+    playlists.choose(std::nullopt, "unknown");
+    QTRY_VERIFY(!playlists.busy());
+    QVERIFY(!playlists.status().isEmpty());
+    QCOMPARE(playlists.style(), std::string{"absolute"});
+
+    const auto previous = undo.place();
+    const auto watching = watch.watching();
+    engine_.stop();
+    watch.setWatching(!watching);
+    undo.choose(previous == UndoLocationSession::Place::engine
+                    ? UndoLocationSession::Place::beside
+                    : UndoLocationSession::Place::engine);
+    QTRY_VERIFY(!watch.busy() && !undo.busy());
+    QVERIFY(!watch.status().isEmpty() && !undo.status().isEmpty());
+    QCOMPARE(undo.place(), previous);
+    QCOMPARE(watch.watching(), watching);
+}
+
+void BenchMainWindowTest::Settings::engineSelectionKeepsTheLibraryOnItsChosenEngine() {
+    const auto remote = QStringLiteral("music.example:6601");
+    SettingsDialog dialog(nullptr, {}, [&](QWidget* parent) {
+        // Deliberately put the pages in a different order from the engine list.
+        std::vector<SettingsDialog::EnginePages> pages;
+        for (const auto& address : {remote, QStringLiteral("local")}) {
+            pages.push_back({.address = address,
+                             .state = {},
+                             .watch = new QWidget(parent),
+                             .outputs = new QWidget(parent),
+                             .folders = new QWidget(parent),
+                             .playlists = new QWidget(parent)});
+        }
+        return pages;
+    });
+    auto* engines = dialog.findChild<QListWidget*>(QStringLiteral("bench-settings-engines"));
+    auto* address = dialog.findChild<QLineEdit*>(QStringLiteral("bench-settings-engine-address"));
+    auto* add = dialog.findChild<QPushButton*>(QStringLiteral("bench-settings-engine-add"));
+    auto* here = dialog.findChild<QPushButton*>(QStringLiteral("bench-settings-library-here"));
+    auto* watch = dialog.findChild<QStackedWidget*>(QStringLiteral("bench-settings-library-watch"));
+    auto* outputs =
+        dialog.findChild<QStackedWidget*>(QStringLiteral("bench-settings-output-names"));
+    auto* folders =
+        dialog.findChild<QStackedWidget*>(QStringLiteral("bench-settings-library-folders"));
+    auto* playlists =
+        dialog.findChild<QStackedWidget*>(QStringLiteral("bench-settings-playlist-folders"));
+    QVERIFY(engines && address && add && here && watch && outputs && folders && playlists);
+    address->setText(remote);
+    add->click();
+    QCOMPARE(watch->currentIndex(), 0);
+    QCOMPARE(outputs->currentIndex(), 0);
+    QCOMPARE(folders->currentIndex(), 1);
+    QCOMPARE(playlists->currentIndex(), 1);
+    here->click();
+    engines->setCurrentRow(0);
+    QCOMPARE(watch->currentIndex(), 1);
+    QCOMPARE(outputs->currentIndex(), 1);
+    QCOMPARE(folders->currentIndex(), 0);
+    QCOMPARE(playlists->currentIndex(), 0);
 }
 
 // The UPnP choice is saved and shown as saved when Settings opens

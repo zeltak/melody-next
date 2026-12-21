@@ -157,14 +157,12 @@ std::map<std::string, ContinuationRule> ListContinuation::all() const {
 core::Result<void> ListContinuation::set(const std::string& list,
                                          std::optional<std::string> rule_id) {
     if (!core::StableId::parse(list)) {
-        return std::unexpected(core::Error{.code = core::ErrorCode::invalid_argument,
-                                           .message = "a list is named by its identity",
-                                           .context = {{.key = "list", .value = list}}});
+        return core::fail(core::ErrorCode::invalid_argument, "a list is named by its identity",
+                          {{.key = "list", .value = list}});
     }
     if (rule_id && !rule_of(*rule_id)) {
-        return std::unexpected(core::Error{.code = core::ErrorCode::not_found,
-                                           .message = "there is no such rule this engine can run",
-                                           .context = {{.key = "rule", .value = *rule_id}}});
+        return core::fail(core::ErrorCode::not_found, "there is no such rule this engine can run",
+                          {{.key = "rule", .value = *rule_id}});
     }
     {
         const std::lock_guard guard{mutex_};
@@ -175,7 +173,7 @@ core::Result<void> ListContinuation::set(const std::string& list,
         }
         // Looked at again at the next tick: a list whose last track already
         // plays continues as soon as it is told to.
-        last_entry_.clear();
+        starts_.clear();
         store_locked();
     }
     announce();
@@ -187,11 +185,12 @@ bool ListContinuation::tick(Player& player) {
     const auto key = state.entry.to_string() + "/" + std::to_string(state.queue_revision);
     {
         const std::lock_guard guard{mutex_};
-        if (state.entry.is_nil() || (key == last_entry_ && state.instance == last_instance_)) {
+        auto& [last_entry, last_instance] = starts_[&player];
+        if (state.entry.is_nil() || (key == last_entry && state.instance == last_instance)) {
             return false;
         }
-        last_entry_ = key;
-        last_instance_ = state.instance;
+        last_entry = key;
+        last_instance = state.instance;
     }
     return continue_if_ending(player) > 0U;
 }

@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 #include "bench/file_work_tools.hpp"
+#include "trackknife/engine/remote_file_work.hpp"
 
 #include "bench/artwork_fitting.hpp"
 #include "bench/post_back.hpp"
 #include "bench/settings_keys.hpp"
-
-#include "bench/artwork_fitting.hpp"
 
 #include <QFile>
 #include <QMetaObject>
@@ -73,19 +72,14 @@ stageReplacements(std::vector<metadata::ArtworkWritePlanIntent> intents, const F
     // One handover per distinct image, however many files it goes into.
     std::map<std::string, std::string> staged;
     for (auto& intent : intents) {
-        if (!intent.replacement_raw_path) {
+        if (!intent.replacement_raw_path || intent.replacement_donor) {
             continue;
         }
         const auto here = *intent.replacement_raw_path;
         auto found = staged.find(here);
         if (found == staged.end()) {
-            auto image = metadata::read_artwork_image_file(
+            auto bytes = metadata::read_picked_artwork_bytes(
                 here, operations::maximum_fittable_artwork_bytes, cancellation);
-            if (!image) {
-                return std::unexpected(std::move(image.error()));
-            }
-            auto bytes = metadata::read_artwork_image_bytes(
-                *image, operations::maximum_fittable_artwork_bytes, cancellation);
             if (!bytes) {
                 return std::unexpected(std::move(bytes.error()));
             }

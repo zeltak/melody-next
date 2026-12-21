@@ -2,8 +2,8 @@
 
 #include "trackknife/engine/favorites.hpp"
 
-#include "trackknife/engine/catalogue.hpp"
 #include "trackknife/engine/list_methods.hpp"
+#include "trackknife/engine/local_catalogue.hpp"
 #include "trackknife/engine/player.hpp"
 #include "trackknife/engine/workspace.hpp"
 #include "trackknife/protocol/message.hpp"
@@ -77,9 +77,7 @@ void register_favorite_methods(protocol::Dispatcher& dispatcher, Workspace& work
             } else {
                 path = player.state().source.raw_path;
                 if (path.empty()) {
-                    return std::unexpected(core::Error{.code = core::ErrorCode::not_found,
-                                                       .message = "nothing is playing",
-                                                       .context = {}});
+                    return core::fail(core::ErrorCode::not_found, "nothing is playing");
                 }
             }
             const std::scoped_lock held{*lock};

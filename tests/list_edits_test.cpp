@@ -63,8 +63,12 @@ round_trip(const std::vector<persistence::EngineListItem>& before,
            const std::vector<persistence::EngineListItem>& wanted, const std::string_view what) {
     const auto plan = persistence::plan_list_edits(prints(before), prints(wanted));
     auto applied = before;
-    const auto result = persistence::apply_list_edits(applied, edits_of(plan, wanted));
+    std::size_t untouched = 0;
+    const auto result = persistence::apply_list_edits(applied, edits_of(plan, wanted), &untouched);
     require(result.has_value(), what);
+    const auto changed = std::ranges::mismatch(before, wanted);
+    require(untouched == static_cast<std::size_t>(changed.in1 - before.begin()),
+            "the stored prefix ends at the first changed row");
     require(applied == wanted, what);
     return plan;
 }
@@ -132,6 +136,31 @@ int main() {
         std::ranges::reverse(wanted);
         const auto plan = round_trip(list, wanted, "a reversal");
         require(entries_moved(plan) == list.size() - 1U, "a reversal keeps one row in place");
+    }
+
+    // A later operation can refer to an earlier insert or replacement.
+    {
+        auto applied = list;
+        const auto added = item("added");
+        auto updated = added;
+        updated.title = "updated";
+        std::vector<ListEdit> edits{
+            {.kind = ListEdit::Kind::insert, .entries = {}, .items = {added}, .after = {}},
+            {.kind = ListEdit::Kind::update, .entries = {}, .items = {updated}, .after = {}},
+            {.kind = ListEdit::Kind::move,
+             .entries = {added.entry_id, list[0].entry_id},
+             .items = {},
+             .after = list.back().entry_id}};
+        auto expected = list;
+        expected.erase(expected.begin());
+        expected.push_back(updated);
+        expected.push_back(list.front());
+        require(persistence::apply_list_edits(applied, edits) && applied == expected,
+                "move an updated insert and an existing entry together");
+        edits.back().entries.push_back(added.entry_id);
+        applied = list;
+        require(!persistence::apply_list_edits(applied, edits) && applied == list,
+                "a repeated move identity rolls back the insert and update too");
     }
 
     // Refusals leave the list as it was.

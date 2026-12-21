@@ -5,6 +5,8 @@
 - [Installation](install.md) and [setup](setup.md).
 - [Engines, agents and the phone](melody.md): how they connect, a headless
   `melodyd`, and `melody-cli`.
+- [Independent playback](independent-playback.md) explains how to move
+  music or control another speaker while your music keeps playing.
 - [The library](local-library.md#using-the-library): add folders, browse albums,
   search, and save searches.
 - [ListenBrainz](listenbrainz.md): listens to ListenBrainz, or a server of
@@ -19,6 +21,8 @@
   reference is [tkfmt.md](tkfmt.md).
 - [Tagging and artwork](metadata-and-files.md#reviewing-fields-and-identifying-untagged-albums):
   review edits, match MusicBrainz tracks, and manage covers.
+- [Melody Tagger](standalone-tagger.md) opens the editor directly from a
+  file manager or another player.
 
 The more technical documents below describe how the features work and where
 their limits are.

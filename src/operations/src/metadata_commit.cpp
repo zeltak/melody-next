@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "trackknife/core/atomic_rename.hpp"
-#include "trackknife/core/posix.hpp"
+#include "trackknife/core/local_file.hpp"
 
 #include "trackknife/operations/metadata_commit.hpp"
 
 #include "backup_links.hpp"
+#include "filesystem_metadata.hpp"
 
 #include "trackknife/formats/cue_sheet.hpp"
 #include "trackknife/formats/decoder.hpp"
@@ -47,7 +48,6 @@
 #include <sys/syscall.h>
 #endif
 #include <sys/types.h>
-#include <sys/xattr.h>
 #include <system_error>
 #include <thread>
 #include <unistd.h>
@@ -62,44 +62,12 @@
 namespace trackknife::operations {
 namespace {
 
-constexpr std::size_t maximum_xattr_name_bytes = 1U * 1024U * 1024U;
-constexpr std::size_t maximum_xattr_count = 4'096U;
-constexpr std::size_t maximum_xattr_value_bytes = 16U * 1024U * 1024U;
-constexpr std::size_t maximum_total_xattr_bytes = 64U * 1024U * 1024U;
 constexpr auto lock_retry_interval = std::chrono::milliseconds{10};
 
+using detail::ExtendedAttributeListing;
+using detail::FileOperation;
 using State = MetadataOperationJournalState;
 using BackupState = MetadataOperationBackupState;
-
-class Descriptor final {
-  public:
-    Descriptor() = default;
-    explicit Descriptor(const int value) : value_{value} {}
-    Descriptor(const Descriptor&) = delete;
-    Descriptor& operator=(const Descriptor&) = delete;
-    Descriptor(Descriptor&& other) noexcept : value_{std::exchange(other.value_, -1)} {}
-    Descriptor& operator=(Descriptor&& other) noexcept {
-        if (this != &other) {
-            static_cast<void>(close());
-            value_ = std::exchange(other.value_, -1);
-        }
-        return *this;
-    }
-    ~Descriptor() { static_cast<void>(close()); }
-
-    [[nodiscard]] int get() const noexcept { return value_; }
-    [[nodiscard]] bool valid() const noexcept { return value_ >= 0; }
-    [[nodiscard]] bool close() noexcept {
-        if (!valid()) {
-            return true;
-        }
-        const auto value = std::exchange(value_, -1);
-        return ::close(value) == 0;
-    }
-
-  private:
-    int value_{-1};
-};
 
 struct PhysicalKey {
     std::uint64_t device{0U};
@@ -135,27 +103,20 @@ std::mutex process_lock_registry_mutex;
 std::unordered_map<PhysicalKey, std::weak_ptr<std::timed_mutex>, PhysicalKeyHash>
     process_lock_registry;
 
+[[nodiscard]] FileOperation file_operation(const MetadataOperationJournalRecord& record) {
+    return {record.source_raw_path, {}, record.id};
+}
+
 [[nodiscard]] core::Error
 operation_error(const core::ErrorCode code, std::string message, const std::string& source_raw_path,
                 const std::optional<core::StableId>& journal_id = std::nullopt) {
-    core::Error result{
-        .code = code,
-        .message = std::move(message),
-        .context = {{.key = "source", .value = core::escape_raw_path(source_raw_path)}},
-    };
-    if (journal_id) {
-        result.context.push_back({.key = "journal_id", .value = journal_id->to_string()});
-    }
-    return result;
+    return FileOperation{source_raw_path, {}, journal_id}.error(code, std::move(message));
 }
 
 [[nodiscard]] core::Error
 system_error(const std::string_view operation, const int number, const std::string& source_raw_path,
              const std::optional<core::StableId>& journal_id = std::nullopt) {
-    return operation_error(core::ErrorCode::io,
-                           std::string{operation} + ": " +
-                               std::error_code{number, std::generic_category()}.message(),
-                           source_raw_path, journal_id);
+    return FileOperation{source_raw_path, {}, journal_id}.system_error(operation, number);
 }
 
 [[nodiscard]] core::Error cancelled(const std::string& source_raw_path) {
@@ -196,11 +157,11 @@ acquire_process_lock(const core::LocalSourceRevision& revision,
     return ProcessSourceLock{std::move(mutex), std::move(lock)};
 }
 
-[[nodiscard]] core::Result<Descriptor>
+[[nodiscard]] core::Result<core::FileDescriptor>
 open_and_lock_file(const std::string& raw_path, const core::CancellationToken& cancellation,
                    const std::string& source_raw_path,
                    const std::optional<core::StableId>& journal_id = std::nullopt) {
-    Descriptor descriptor{::open(raw_path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW)};
+    core::FileDescriptor descriptor{::open(raw_path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW)};
     if (!descriptor.valid()) {
         return std::unexpected(
             system_error("opening mutation source failed", errno, source_raw_path, journal_id));
@@ -232,18 +193,8 @@ open_and_lock_file(const std::string& raw_path, const core::CancellationToken& c
     return descriptor;
 }
 
-[[nodiscard]] core::LocalSourceRevision revision_from_stat(const struct stat& status) {
-    return core::LocalSourceRevision{
-        .device = static_cast<std::uint64_t>(status.st_dev),
-        .inode = static_cast<std::uint64_t>(status.st_ino),
-        .size = static_cast<std::uint64_t>(status.st_size),
-        .modification_time_seconds = static_cast<std::int64_t>(status.st_mtim.tv_sec),
-        .modification_time_nanoseconds = static_cast<std::int64_t>(status.st_mtim.tv_nsec),
-    };
-}
-
 [[nodiscard]] core::Result<struct stat>
-locked_status(const Descriptor& descriptor, const std::string& source_raw_path,
+locked_status(const core::FileDescriptor& descriptor, const std::string& source_raw_path,
               const std::optional<core::StableId>& journal_id = std::nullopt) {
     struct stat status{};
     if (::fstat(descriptor.get(), &status) != 0) {
@@ -259,7 +210,8 @@ locked_status(const Descriptor& descriptor, const std::string& source_raw_path,
 }
 
 [[nodiscard]] core::Result<struct stat>
-require_direct_single_link_source(const Descriptor& descriptor, const std::string& source_raw_path,
+require_direct_single_link_source(const core::FileDescriptor& descriptor,
+                                  const std::string& source_raw_path,
                                   const core::LocalSourceRevision& expected_revision) {
     struct stat path_status{};
     if (::lstat(source_raw_path.c_str(), &path_status) != 0) {
@@ -278,7 +230,7 @@ require_direct_single_link_source(const Descriptor& descriptor, const std::strin
             "metadata commit does not yet support symlink or hard-linked source paths",
             source_raw_path));
     }
-    if (!core::same_revision(expected_revision, revision_from_stat(*descriptor_status),
+    if (!core::same_revision(expected_revision, core::revision_from_stat(*descriptor_status),
                              descriptor.get())) {
         return std::unexpected(operation_error(
             core::ErrorCode::conflict, "metadata source changed after the write plan was previewed",
@@ -287,197 +239,19 @@ require_direct_single_link_source(const Descriptor& descriptor, const std::strin
     return *descriptor_status;
 }
 
-struct ExtendedAttribute {
-    std::string name;
-    std::vector<unsigned char> value;
-
-    friend bool operator==(const ExtendedAttribute&, const ExtendedAttribute&) = default;
-};
-
-// Tag commits keep source and prepared copy on one filesystem, so a
-// filesystem without extended attributes has none to lose on either side;
-// the unsupported listing degrades preservation silently.
-struct ExtendedAttributeListing {
-    std::vector<ExtendedAttribute> attributes;
-    bool supported{true};
-};
-
-[[nodiscard]] core::Result<ExtendedAttributeListing>
-read_extended_attributes(const Descriptor& descriptor, const std::string& source_raw_path,
-                         const std::optional<core::StableId>& journal_id = std::nullopt) {
-    const auto listed = core::list_extended_attributes(descriptor.get(), nullptr, 0U);
-    if (listed < 0 && (errno == ENOTSUP || errno == EOPNOTSUPP)) {
-        return ExtendedAttributeListing{.attributes = {}, .supported = false};
-    }
-    if (listed < 0) {
-        return std::unexpected(
-            system_error("listing extended attributes failed", errno, source_raw_path, journal_id));
-    }
-    if (static_cast<std::size_t>(listed) > maximum_xattr_name_bytes) {
-        return std::unexpected(operation_error(core::ErrorCode::limit_exceeded,
-                                               "extended-attribute names exceed the commit limit",
-                                               source_raw_path, journal_id));
-    }
-    std::vector<char> names(static_cast<std::size_t>(listed));
-    if (listed > 0) {
-        const auto repeated =
-            core::list_extended_attributes(descriptor.get(), names.data(), names.size());
-        if (repeated < 0 || repeated != listed) {
-            return std::unexpected(
-                operation_error(repeated < 0 ? core::ErrorCode::io : core::ErrorCode::conflict,
-                                repeated < 0 ? "reading extended-attribute names failed"
-                                             : "extended attributes changed while being read",
-                                source_raw_path, journal_id));
-        }
-    }
-
-    std::vector<ExtendedAttribute> attributes;
-    std::size_t offset = 0U;
-    std::size_t total_value_bytes = 0U;
-    while (offset < names.size()) {
-        const auto end =
-            std::find(names.begin() + static_cast<std::ptrdiff_t>(offset), names.end(), '\0');
-        if (end == names.end() || end == names.begin() + static_cast<std::ptrdiff_t>(offset) ||
-            attributes.size() == maximum_xattr_count) {
-            return std::unexpected(operation_error(core::ErrorCode::backend,
-                                                   "extended-attribute name list is malformed",
-                                                   source_raw_path, journal_id));
-        }
-        std::string name{names.begin() + static_cast<std::ptrdiff_t>(offset), end};
-        const auto value_size =
-            core::get_extended_attribute(descriptor.get(), name.c_str(), nullptr, 0U);
-        if (value_size < 0) {
-            return std::unexpected(system_error("sizing extended attribute failed", errno,
-                                                source_raw_path, journal_id));
-        }
-        if (static_cast<std::size_t>(value_size) > maximum_xattr_value_bytes ||
-            static_cast<std::size_t>(value_size) > maximum_total_xattr_bytes - total_value_bytes) {
-            return std::unexpected(operation_error(core::ErrorCode::limit_exceeded,
-                                                   "extended-attribute values exceed commit limits",
-                                                   source_raw_path, journal_id));
-        }
-        std::vector<unsigned char> value(static_cast<std::size_t>(value_size));
-        if (value_size > 0) {
-            const auto read = core::get_extended_attribute(descriptor.get(), name.c_str(),
-                                                           value.data(), value.size());
-            if (read < 0 || read != value_size) {
-                return std::unexpected(
-                    operation_error(read < 0 ? core::ErrorCode::io : core::ErrorCode::conflict,
-                                    read < 0 ? "reading extended attribute failed"
-                                             : "extended attribute changed while being read",
-                                    source_raw_path, journal_id));
-            }
-        }
-        total_value_bytes += value.size();
-        // Only user-namespace attributes are user metadata; system.,
-        // security., and trusted. names are kernel- or filesystem-owned
-        // representations (NFS ACLs, SELinux labels) that the destination
-        // manages itself and often refuses to accept or remove.
-        if (core::user_extended_attribute(name)) {
-            attributes.push_back(
-                ExtendedAttribute{.name = std::move(name), .value = std::move(value)});
-        }
-        offset = static_cast<std::size_t>(std::distance(names.begin(), end)) + 1U;
-    }
-    std::ranges::sort(attributes, {}, &ExtendedAttribute::name);
-    return ExtendedAttributeListing{.attributes = std::move(attributes), .supported = true};
-}
-
-[[nodiscard]] core::Result<void>
-apply_filesystem_metadata(const Descriptor& source, const struct stat& source_status,
-                          const ExtendedAttributeListing& source_attributes,
-                          const Descriptor& prepared, const std::string& source_raw_path,
-                          const core::StableId& journal_id) {
-    auto prepared_attributes = read_extended_attributes(prepared, source_raw_path, journal_id);
-    if (!prepared_attributes) {
-        return std::unexpected(std::move(prepared_attributes.error()));
-    }
-    if (prepared_attributes->supported) {
-        for (const auto& attribute : prepared_attributes->attributes) {
-            if (std::ranges::none_of(source_attributes.attributes,
-                                     [&attribute](const auto& source_attribute) {
-                                         return source_attribute.name == attribute.name;
-                                     }) &&
-                core::remove_extended_attribute(prepared.get(), attribute.name.c_str()) != 0) {
-                return std::unexpected(system_error("removing unowned extended attribute failed",
-                                                    errno, source_raw_path, journal_id));
-            }
-        }
-    }
-    struct stat prepared_status{};
-    if (::fstat(prepared.get(), &prepared_status) != 0) {
-        return std::unexpected(system_error("observing prepared ownership failed", errno,
-                                            source_raw_path, journal_id));
-    }
-    // Filesystems with server-side identity mapping refuse ownership
-    // changes; source and prepared copy share the filesystem, so the
-    // published file keeps the identity the filesystem enforces anyway.
-    if (prepared_status.st_uid != source_status.st_uid ||
-        prepared_status.st_gid != source_status.st_gid) {
-        if (::fchown(prepared.get(), source_status.st_uid, source_status.st_gid) != 0 &&
-            errno != EPERM && errno != ENOTSUP && errno != EOPNOTSUPP) {
-            return std::unexpected(system_error("preserving prepared ownership failed", errno,
-                                                source_raw_path, journal_id));
-        }
-    }
-    if (core::keep_mode(prepared.get(), source_status.st_mode & 07777) != 0) {
-        return std::unexpected(system_error("preserving prepared permissions failed", errno,
-                                            source_raw_path, journal_id));
-    }
-    // What the copy holds now is what the share keeps; the rest
-    // is checked not to change from it.
-    struct stat settled{};
-    if (::fstat(prepared.get(), &settled) != 0) {
-        return std::unexpected(system_error("observing prepared permissions failed", errno,
-                                            source_raw_path, journal_id));
-    }
-    if (prepared_attributes->supported) {
-        for (const auto& attribute : source_attributes.attributes) {
-            const auto* data = attribute.value.empty() ? nullptr : attribute.value.data();
-            if (core::set_extended_attribute(prepared.get(), attribute.name.c_str(), data,
-                                             attribute.value.size()) != 0) {
-                return std::unexpected(system_error("preserving extended attribute failed", errno,
-                                                    source_raw_path, journal_id));
-            }
-        }
-    }
-    auto source_after = read_extended_attributes(source, source_raw_path, journal_id);
-    auto prepared_after = read_extended_attributes(prepared, source_raw_path, journal_id);
-    if (!source_after || !prepared_after) {
-        return std::unexpected(!source_after ? std::move(source_after.error())
-                                             : std::move(prepared_after.error()));
-    }
-    if ((source_after->supported && source_attributes.supported &&
-         source_after->attributes != source_attributes.attributes) ||
-        (prepared_after->supported && source_attributes.supported &&
-         prepared_after->attributes != source_attributes.attributes)) {
-        return std::unexpected(operation_error(core::ErrorCode::conflict,
-                                               "filesystem metadata changed during preparation",
-                                               source_raw_path, journal_id));
-    }
-    if (::fstat(prepared.get(), &prepared_status) != 0 ||
-        !core::same_identity(settled, prepared_status)) {
-        return std::unexpected(operation_error(core::ErrorCode::conflict,
-                                               "prepared ownership or permissions changed",
-                                               source_raw_path, journal_id));
-    }
-    return {};
-}
-
 [[nodiscard]] std::filesystem::path parent_directory(const std::string& raw_path) {
     auto parent = std::filesystem::path{raw_path}.parent_path();
     return parent.empty() ? std::filesystem::path{"."} : parent;
 }
 
 [[nodiscard]] core::Result<void> fsync_parent(const std::string& raw_path,
-                                              const std::string& source_raw_path,
-                                              const core::StableId& journal_id) {
+                                              const FileOperation& operation) {
     const auto directory = parent_directory(raw_path);
-    Descriptor descriptor{
+    core::FileDescriptor descriptor{
         ::open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
     if (!descriptor.valid() || ::fsync(descriptor.get()) != 0) {
-        return std::unexpected(system_error("syncing metadata source directory failed", errno,
-                                            source_raw_path, journal_id));
+        return std::unexpected(
+            operation.system_error("syncing metadata source directory failed", errno));
     }
     return {};
 }
@@ -785,31 +559,27 @@ verify_published_content(const MetadataOperationJournalRecord& record,
     }
     auto reread = metadata::read_local_metadata(record.source_raw_path, cancellation);
     if (!reread || !core::same_file(record.source_raw_path, revision, reread->source_revision)) {
-        return std::unexpected(
-            !reread ? std::move(reread.error())
-                    : operation_error(core::ErrorCode::conflict,
-                                      "published metadata has an unexpected revision",
-                                      record.source_raw_path, record.id));
+        return std::unexpected(!reread ? std::move(reread.error())
+                                       : file_operation(record).error(
+                                             core::ErrorCode::conflict,
+                                             "published metadata has an unexpected revision"));
     }
     if (const auto mismatch = record.changes.empty()
                                   ? std::nullopt
                                   : planned_field_mismatch(reread->document, record)) {
-        return std::unexpected(operation_error(
-            core::ErrorCode::conflict, "published tags failed verification (" + *mismatch + ")",
-            record.source_raw_path, record.id));
+        return std::unexpected(file_operation(record).error(
+            core::ErrorCode::conflict, "published tags failed verification (" + *mismatch + ")"));
     }
     if (record.content_kind == MetadataOperationContentKind::text_fields) {
         if (!planned_fields_match(reread->document, record)) {
-            return std::unexpected(operation_error(core::ErrorCode::conflict,
-                                                   "published metadata fields failed verification",
-                                                   record.source_raw_path, record.id));
+            return std::unexpected(file_operation(record).error(
+                core::ErrorCode::conflict, "published metadata fields failed verification"));
         }
         return std::move(reread->document);
     }
     if (!record.artwork) {
-        return std::unexpected(operation_error(core::ErrorCode::invariant,
-                                               "artwork journal evidence is missing",
-                                               record.source_raw_path, record.id));
+        return std::unexpected(file_operation(record).error(core::ErrorCode::invariant,
+                                                            "artwork journal evidence is missing"));
     }
     auto inventory = read_embedded_artwork_inventory(record.source_raw_path, cancellation);
     if (!inventory) {
@@ -822,9 +592,8 @@ verify_published_content(const MetadataOperationJournalRecord& record,
     if (!core::same_file(record.source_raw_path, revision, inventory->media_revision) ||
         inventory->items.size() != record.artwork->planned_item_count ||
         *fingerprint != record.artwork->planned_inventory_fingerprint) {
-        return std::unexpected(operation_error(core::ErrorCode::conflict,
-                                               "published embedded artwork failed verification",
-                                               record.source_raw_path, record.id));
+        return std::unexpected(file_operation(record).error(
+            core::ErrorCode::conflict, "published embedded artwork failed verification"));
     }
     return std::move(reread->document);
 }
@@ -880,7 +649,7 @@ unlink_if_matches(const std::string& raw_path,
         return std::unexpected(system_error("removing owned recovery path failed", errno,
                                             source_raw_path, journal_id));
     }
-    return fsync_parent(raw_path, source_raw_path, journal_id);
+    return fsync_parent(raw_path, {source_raw_path, {}, journal_id});
 }
 
 std::atomic<bool> copied_backups_for_testing{false};
@@ -917,6 +686,40 @@ using detail::hard_link_refused;
     return count;
 }
 
+[[nodiscard]] core::Result<void> verify_backup_bytes(const MetadataOperationJournalRecord& record,
+                                                     const core::FileDescriptor& source,
+                                                     const core::FileDescriptor& written,
+                                                     std::uint64_t size,
+                                                     const core::CancellationToken& cancellation) {
+    constexpr std::size_t chunk = 1U << 20U;
+    std::vector<char> buffer(chunk);
+    std::vector<char> compared(chunk);
+    for (off_t offset = 0;;) {
+        if (cancellation.is_cancellation_requested()) {
+            return std::unexpected(cancelled(record.source_raw_path));
+        }
+        // Read to EOF on both sides, including a byte beyond the expected end.
+        const auto wanted = static_cast<std::size_t>(std::min<std::uint64_t>(size + 1U, chunk));
+        const auto original = read_at(source.get(), buffer.data(), wanted, offset);
+        const auto copy = read_at(written.get(), compared.data(), wanted, offset);
+        if (original < 0 || copy < 0) {
+            return std::unexpected(file_operation(record).system_error(
+                "verifying metadata backup copy failed", errno));
+        }
+        if (original != copy || static_cast<std::uint64_t>(original) > size ||
+            (original == 0 && size != 0) ||
+            !std::equal(buffer.begin(), buffer.begin() + original, compared.begin())) {
+            return std::unexpected(file_operation(record).error(
+                core::ErrorCode::conflict, "metadata backup copy differs from its source"));
+        }
+        if (original == 0) {
+            return {};
+        }
+        size -= static_cast<std::uint64_t>(original);
+        offset += original;
+    }
+}
+
 // The backup as a copy of the locked source, for a filesystem
 // that refuses the hard link. Byte for byte, with the original's ownership,
 // permissions, extended attributes and -- where the filesystem lets it be
@@ -924,53 +727,54 @@ using detail::hard_link_refused;
 // is read back and compared before it counts; its own identity is returned
 // for the journal, since a copy is never the original inode.
 [[nodiscard]] core::Result<core::LocalSourceRevision> copy_file_verified(
-    const MetadataOperationJournalRecord& record, const Descriptor& source,
+    const MetadataOperationJournalRecord& record, const core::FileDescriptor& source,
     const struct stat& source_status, const ExtendedAttributeListing& source_attributes,
     const std::string& target_raw_path, const core::CancellationToken& cancellation) {
-    Descriptor backup{::open(target_raw_path.c_str(),
-                             O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600)};
+    core::FileDescriptor backup{::open(target_raw_path.c_str(),
+                                       O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600)};
     if (!backup.valid()) {
-        return std::unexpected(system_error("creating metadata backup copy failed", errno,
-                                            record.source_raw_path, record.id));
+        return std::unexpected(
+            file_operation(record).system_error("creating metadata backup copy failed", errno));
     }
     // Created exclusively above, so whatever stands at the path is this copy.
     const auto discard =
         [&record, &target_raw_path](core::Error issue) -> core::Result<core::LocalSourceRevision> {
         static_cast<void>(::unlink(target_raw_path.c_str()));
-        static_cast<void>(fsync_parent(target_raw_path, record.source_raw_path, record.id));
+        static_cast<void>(fsync_parent(target_raw_path, file_operation(record)));
         return std::unexpected(std::move(issue));
     };
-    constexpr std::size_t chunk = 1U << 20U;
-    std::vector<char> buffer(chunk);
-    std::vector<char> compared(chunk);
     const auto size = static_cast<off_t>(source_status.st_size);
-    for (off_t offset = 0; offset < size;) {
-        if (cancellation.is_cancellation_requested()) {
-            return discard(cancelled(record.source_raw_path));
+    {
+        constexpr std::size_t chunk = 1U << 20U;
+        std::vector<char> buffer(chunk);
+        for (off_t offset = 0; offset < size;) {
+            if (cancellation.is_cancellation_requested()) {
+                return discard(cancelled(record.source_raw_path));
+            }
+            const auto wanted = static_cast<std::size_t>(std::min<off_t>(size - offset, chunk));
+            const auto count = read_at(source.get(), buffer.data(), wanted, offset);
+            if (count <= 0) {
+                return discard(count < 0 ? file_operation(record).system_error(
+                                               "reading source for metadata backup failed", errno)
+                                         : file_operation(record).error(
+                                               core::ErrorCode::conflict,
+                                               "metadata source shrank while copied"));
+            }
+            if (!write_all(backup.get(), buffer.data(), static_cast<std::size_t>(count))) {
+                return discard(file_operation(record).system_error(
+                    "writing metadata backup copy failed", errno));
+            }
+            offset += count;
         }
-        const auto wanted = static_cast<std::size_t>(std::min<off_t>(size - offset, chunk));
-        const auto count = read_at(source.get(), buffer.data(), wanted, offset);
-        if (count <= 0) {
-            return discard(count < 0 ? system_error("reading source for metadata backup failed",
-                                                    errno, record.source_raw_path, record.id)
-                                     : operation_error(core::ErrorCode::conflict,
-                                                       "metadata source shrank while copied",
-                                                       record.source_raw_path, record.id));
-        }
-        if (!write_all(backup.get(), buffer.data(), static_cast<std::size_t>(count))) {
-            return discard(system_error("writing metadata backup copy failed", errno,
-                                        record.source_raw_path, record.id));
-        }
-        offset += count;
     }
-    auto applied = apply_filesystem_metadata(source, source_status, source_attributes, backup,
-                                             record.source_raw_path, record.id);
+    auto applied =
+        file_operation(record).preserve(source, source_status, source_attributes, backup);
     if (!applied) {
         return discard(std::move(applied.error()));
     }
     if (::fsync(backup.get()) != 0 || !backup.close()) {
-        return discard(system_error("syncing metadata backup copy failed", errno,
-                                    record.source_raw_path, record.id));
+        return discard(
+            file_operation(record).system_error("syncing metadata backup copy failed", errno));
     }
     // Last, by path and after the close, as on an SMB mount only a time set
     // then holds. sshfs refuses it; the copy then keeps the time it has.
@@ -978,33 +782,16 @@ using detail::hard_link_refused;
     static_cast<void>(
         ::utimensat(AT_FDCWD, target_raw_path.c_str(), times.data(), AT_SYMLINK_NOFOLLOW));
 
-    Descriptor written{::open(target_raw_path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW)};
+    core::FileDescriptor written{
+        ::open(target_raw_path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW)};
     if (!written.valid()) {
-        return discard(system_error("reopening metadata backup copy failed", errno,
-                                    record.source_raw_path, record.id));
+        return discard(
+            file_operation(record).system_error("reopening metadata backup copy failed", errno));
     }
-    for (off_t offset = 0; offset <= size;) {
-        if (cancellation.is_cancellation_requested()) {
-            return discard(cancelled(record.source_raw_path));
-        }
-        // One byte past the end proves the copy is no longer than the source.
-        const auto wanted = static_cast<std::size_t>(std::min<off_t>(size - offset + 1, chunk));
-        const auto original = read_at(source.get(), buffer.data(), wanted, offset);
-        const auto copy = read_at(written.get(), compared.data(), wanted, offset);
-        if (original < 0 || copy < 0) {
-            return discard(system_error("verifying metadata backup copy failed", errno,
-                                        record.source_raw_path, record.id));
-        }
-        if (original != copy ||
-            !std::equal(buffer.begin(), buffer.begin() + original, compared.begin())) {
-            return discard(operation_error(core::ErrorCode::conflict,
-                                           "metadata backup copy differs from its source",
-                                           record.source_raw_path, record.id));
-        }
-        if (original == 0) {
-            break;
-        }
-        offset += original;
+    if (auto verified = verify_backup_bytes(record, source, written,
+                                            static_cast<std::uint64_t>(size), cancellation);
+        !verified) {
+        return discard(std::move(verified.error()));
     }
     auto identity = core::observe_local_source_revision(target_raw_path);
     if (!identity) {
@@ -1014,8 +801,8 @@ using detail::hard_link_refused;
 }
 
 [[nodiscard]] core::Result<core::LocalSourceRevision>
-copy_metadata_backup(const MetadataOperationJournalRecord& record, const Descriptor& source,
-                     const struct stat& source_status,
+copy_metadata_backup(const MetadataOperationJournalRecord& record,
+                     const core::FileDescriptor& source, const struct stat& source_status,
                      const ExtendedAttributeListing& source_attributes,
                      const core::CancellationToken& cancellation) {
     return copy_file_verified(record, source, source_status, source_attributes,
@@ -1028,30 +815,6 @@ copy_metadata_backup(const MetadataOperationJournalRecord& record, const Descrip
 // set aside, the original renamed into place. Each state is told apart by
 // what stands at the three names, so a start after a crash finishes it or
 // takes it back.
-
-// Removes `raw_path` when it is the file `expected` was, perhaps renumbered
-// by a rename.
-[[nodiscard]] core::Result<void>
-unlink_if_renamed_from(const std::string& raw_path, const core::LocalSourceRevision& expected,
-                       const MetadataOperationJournalRecord& record) {
-    auto observed = optional_revision(raw_path);
-    if (!observed) {
-        return std::unexpected(std::move(observed.error()));
-    }
-    if (!*observed) {
-        return {};
-    }
-    if (!core::same_file(raw_path, expected, **observed)) {
-        return std::unexpected(operation_error(core::ErrorCode::conflict,
-                                               "set-aside file has an unexpected identity",
-                                               record.source_raw_path, record.id));
-    }
-    if (::unlink(raw_path.c_str()) != 0) {
-        return std::unexpected(system_error("removing set-aside file failed", errno,
-                                            record.source_raw_path, record.id));
-    }
-    return fsync_parent(raw_path, record.source_raw_path, record.id);
-}
 
 // The kept original, ready beside the source under this operation's own
 // name: moved there when it is kept on the source's filesystem -- itself,
@@ -1067,34 +830,32 @@ unlink_if_renamed_from(const std::string& raw_path, const core::LocalSourceRevis
     }
     if (::lstat(restore.c_str(), &existing) == 0) {
         if (!S_ISREG(existing.st_mode) || ::unlink(restore.c_str()) != 0) {
-            return std::unexpected(operation_error(core::ErrorCode::conflict,
-                                                   "an original being put back is in the way",
-                                                   record.source_raw_path, record.id));
+            return std::unexpected(file_operation(record).error(
+                core::ErrorCode::conflict, "an original being put back is in the way"));
         }
     }
-    Descriptor kept{::open(record.backup_raw_path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW)};
+    core::FileDescriptor kept{
+        ::open(record.backup_raw_path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW)};
     struct stat kept_status{};
     if (!kept.valid() || ::fstat(kept.get(), &kept_status) != 0) {
-        return std::unexpected(system_error("opening the kept original failed", errno,
-                                            record.source_raw_path, record.id));
+        return std::unexpected(
+            file_operation(record).system_error("opening the kept original failed", errno));
     }
-    if (revision_from_stat(kept_status) != backup_identity(record)) {
-        return std::unexpected(operation_error(core::ErrorCode::conflict,
-                                               "the kept original has changed",
-                                               record.source_raw_path, record.id));
+    if (core::revision_from_stat(kept_status) != backup_identity(record)) {
+        return std::unexpected(file_operation(record).error(core::ErrorCode::conflict,
+                                                            "the kept original has changed"));
     }
     if (::rename(record.backup_raw_path.c_str(), restore.c_str()) == 0) {
-        if (auto synced = fsync_parent(record.backup_raw_path, record.source_raw_path, record.id);
-            !synced) {
+        if (auto synced = fsync_parent(record.backup_raw_path, file_operation(record)); !synced) {
             return synced;
         }
-        return fsync_parent(restore, record.source_raw_path, record.id);
+        return fsync_parent(restore, file_operation(record));
     }
     if (errno != EXDEV) {
-        return std::unexpected(system_error("moving the kept original back failed", errno,
-                                            record.source_raw_path, record.id));
+        return std::unexpected(
+            file_operation(record).system_error("moving the kept original back failed", errno));
     }
-    auto attributes = read_extended_attributes(kept, record.source_raw_path, record.id);
+    auto attributes = file_operation(record).attributes(kept);
     if (!attributes) {
         return std::unexpected(std::move(attributes.error()));
     }
@@ -1102,7 +863,7 @@ unlink_if_renamed_from(const std::string& raw_path, const core::LocalSourceRevis
     if (!copied) {
         return std::unexpected(std::move(copied.error()));
     }
-    return fsync_parent(restore, record.source_raw_path, record.id);
+    return fsync_parent(restore, file_operation(record));
 }
 
 // From the original made ready to it in place: the file at the source set
@@ -1113,21 +874,20 @@ rename_original_in(const MetadataOperationJournalRecord& record) {
     const auto aside = aside_sibling(record);
     if (::access(record.source_raw_path.c_str(), F_OK) == 0) {
         if (::rename(record.source_raw_path.c_str(), aside.c_str()) != 0) {
-            return std::unexpected(system_error("setting the written file aside failed", errno,
-                                                record.source_raw_path, record.id));
+            return std::unexpected(file_operation(record).system_error(
+                "setting the written file aside failed", errno));
         }
-        if (auto synced = fsync_parent(aside, record.source_raw_path, record.id); !synced) {
+        if (auto synced = fsync_parent(aside, file_operation(record)); !synced) {
             return std::unexpected(std::move(synced.error()));
         }
     }
     if (::rename(restore.c_str(), record.source_raw_path.c_str()) != 0) {
         const auto number = errno;
         static_cast<void>(::rename(aside.c_str(), record.source_raw_path.c_str()));
-        return std::unexpected(system_error("putting the original back failed", number,
-                                            record.source_raw_path, record.id));
+        return std::unexpected(
+            file_operation(record).system_error("putting the original back failed", number));
     }
-    if (auto synced = fsync_parent(record.source_raw_path, record.source_raw_path, record.id);
-        !synced) {
+    if (auto synced = fsync_parent(record.source_raw_path, file_operation(record)); !synced) {
         return std::unexpected(std::move(synced.error()));
     }
     return core::observe_local_source_revision(record.source_raw_path);
@@ -1142,25 +902,6 @@ put_original_back(const MetadataOperationJournalRecord& record,
     return rename_original_in(record);
 }
 
-// The put-back taken back: the set-aside file in place again, and the
-// original where it is kept -- moved back there, or, a copy of what is still
-// kept there, removed.
-[[nodiscard]] core::Result<void> take_back_put_back(const MetadataOperationJournalRecord& record) {
-    const auto restore = restore_sibling(record);
-    if (::rename(record.source_raw_path.c_str(), restore.c_str()) != 0 ||
-        ::rename(aside_sibling(record).c_str(), record.source_raw_path.c_str()) != 0) {
-        return std::unexpected(system_error("taking the put-back original back failed", errno,
-                                            record.source_raw_path, record.id));
-    }
-    if (::access(record.backup_raw_path.c_str(), F_OK) == 0) {
-        static_cast<void>(::unlink(restore.c_str()));
-    } else if (::rename(restore.c_str(), record.backup_raw_path.c_str()) != 0) {
-        return std::unexpected(system_error("keeping the original again failed", errno,
-                                            record.source_raw_path, record.id));
-    }
-    return fsync_parent(record.source_raw_path, record.source_raw_path, record.id);
-}
-
 // An original made ready but not yet put back, kept again: moved back where
 // it is kept, or, a copy of what is still kept there, removed.
 [[nodiscard]] core::Result<void> unstage_original(const MetadataOperationJournalRecord& record) {
@@ -1170,20 +911,35 @@ put_original_back(const MetadataOperationJournalRecord& record,
     }
     if (::access(record.backup_raw_path.c_str(), F_OK) == 0) {
         if (::unlink(restore.c_str()) != 0) {
-            return std::unexpected(system_error("removing an original made ready failed", errno,
-                                                record.source_raw_path, record.id));
+            return std::unexpected(file_operation(record).system_error(
+                "removing an original made ready failed", errno));
         }
     } else if (::rename(restore.c_str(), record.backup_raw_path.c_str()) != 0) {
-        return std::unexpected(system_error("keeping the original again failed", errno,
-                                            record.source_raw_path, record.id));
+        return std::unexpected(
+            file_operation(record).system_error("keeping the original again failed", errno));
     }
-    return fsync_parent(restore, record.source_raw_path, record.id);
+    return fsync_parent(restore, file_operation(record));
+}
+
+// The put-back taken back: the set-aside file in place again, and the
+// original where it is kept -- moved back there, or, a copy of what is still
+// kept there, removed.
+[[nodiscard]] core::Result<void> take_back_put_back(const MetadataOperationJournalRecord& record) {
+    const auto restore = restore_sibling(record);
+    if (::rename(record.source_raw_path.c_str(), restore.c_str()) != 0 ||
+        ::rename(aside_sibling(record).c_str(), record.source_raw_path.c_str()) != 0) {
+        return std::unexpected(
+            file_operation(record).system_error("taking the put-back original back failed", errno));
+    }
+    return unstage_original(record);
 }
 
 // The put-back made final: the file it replaced, and the kept original, go.
 [[nodiscard]] core::Result<void> finish_put_back(const MetadataOperationJournalRecord& record,
                                                  const core::LocalSourceRevision& replaced) {
-    if (auto removed = unlink_if_renamed_from(aside_sibling(record), replaced, record); !removed) {
+    if (auto removed =
+            unlink_if_matches(aside_sibling(record), replaced, record.source_raw_path, record.id);
+        !removed) {
         return removed;
     }
     return unlink_if_matches(record.backup_raw_path, backup_identity(record),
@@ -1228,28 +984,26 @@ rollback_published(const MetadataOperationJournalRecord& record,
         if (!backup_detail.empty()) {
             detail += (detail.empty() ? "" : "; ") + backup_detail;
         }
-        return std::unexpected(operation_error(
+        return std::unexpected(file_operation(record).error(
             core::ErrorCode::conflict,
             "published metadata source cannot be rolled back from the recorded identities (" +
-                detail + ")",
-            record.source_raw_path, record.id));
+                detail + ")"));
     }
     struct stat source_status{};
     struct stat backup_status{};
     if (::lstat(record.source_raw_path.c_str(), &source_status) != 0 ||
         ::lstat(record.backup_raw_path.c_str(), &backup_status) != 0) {
-        return std::unexpected(system_error("observing metadata rollback topology failed", errno,
-                                            record.source_raw_path, record.id));
+        return std::unexpected(file_operation(record).system_error(
+            "observing metadata rollback topology failed", errno));
     }
     // The backup may have a second name for a moment: NFS keeps a replaced
     // file still open under a hidden .nfs name until it is closed. It is
     // this operation's own file, under its own name; the source is checked.
     if (!S_ISREG(source_status.st_mode) || !S_ISREG(backup_status.st_mode) ||
         source_status.st_nlink != 1) {
-        return std::unexpected(
-            operation_error(core::ErrorCode::conflict,
-                            "metadata rollback refuses changed symlink or hard-link topology",
-                            record.source_raw_path, record.id));
+        return std::unexpected(file_operation(record).error(
+            core::ErrorCode::conflict,
+            "metadata rollback refuses changed symlink or hard-link topology"));
     }
 
     // Put back by renames in the source's folder, wherever the
@@ -1270,6 +1024,23 @@ record_terminal_failure(MetadataOperationJournal& journal,
     return transition(journal, record, current_state,
                       reconciled ? State::rolled_back : State::needs_reconciliation,
                       prepared_revision, published_revision, failure);
+}
+
+// Recovery can report a settled operation only after the journal agrees.
+[[nodiscard]] core::Result<MetadataRecoveryResult>
+finish_recovery(MetadataOperationJournal& journal, const MetadataOperationJournalRecord& record,
+                const bool restored, core::Error issue) {
+    if (auto marked =
+            record_terminal_failure(journal, record, record.state, record.prepared_revision,
+                                    record.published_revision, issue, restored);
+        !marked) {
+        return std::unexpected(std::move(marked.error()));
+    }
+    return MetadataRecoveryResult{
+        .journal_id = record.id,
+        .outcome = restored ? MetadataRecoveryOutcome::rolled_back
+                            : MetadataRecoveryOutcome::needs_reconciliation,
+        .issue = restored ? std::nullopt : std::optional{std::move(issue)}};
 }
 
 // Carrier evidence for CUE-sheet and loudness-sidecar rewrites.
@@ -1461,11 +1232,10 @@ core::Result<void> verify_cue_carrier(const MetadataOperationJournalRecord& reco
                                       const CarrierEvidenceSide side) {
     auto observed = core::observe_local_source_revision(record.source_raw_path);
     if (!observed || !core::same_file(record.source_raw_path, revision, *observed)) {
-        return std::unexpected(!observed
-                                   ? std::move(observed.error())
-                                   : operation_error(core::ErrorCode::conflict,
-                                                     "the CUE carrier has an unexpected revision",
-                                                     record.source_raw_path, record.id));
+        return std::unexpected(
+            !observed ? std::move(observed.error())
+                      : file_operation(record).error(core::ErrorCode::conflict,
+                                                     "the CUE carrier has an unexpected revision"));
     }
     auto bytes = read_carrier_bytes(record.source_raw_path, formats::CueParseLimits{}.source_bytes,
                                     record.id);
@@ -1479,15 +1249,13 @@ core::Result<void> verify_cue_carrier(const MetadataOperationJournalRecord& reco
     for (const auto& change : record.changes) {
         const auto scope = parse_cue_slug(change.exact_native_name);
         if (!scope) {
-            return std::unexpected(operation_error(core::ErrorCode::invariant,
-                                                   "CUE journal evidence has an invalid identity",
-                                                   record.source_raw_path, record.id));
+            return std::unexpected(file_operation(record).error(
+                core::ErrorCode::invariant, "CUE journal evidence has an invalid identity"));
         }
         const auto values = cue_scope_values(*sheet, *scope, change.property_name);
         if (!carrier_evidence_matches(values, change, side)) {
-            return std::unexpected(operation_error(core::ErrorCode::conflict,
-                                                   "CUE carrier content failed verification",
-                                                   record.source_raw_path, record.id));
+            return std::unexpected(file_operation(record).error(
+                core::ErrorCode::conflict, "CUE carrier content failed verification"));
         }
     }
     return {};
@@ -1523,11 +1291,10 @@ core::Result<void> verify_sidecar_carrier(const MetadataOperationJournalRecord& 
                                           const CarrierEvidenceSide side) {
     auto observed = core::observe_local_source_revision(record.source_raw_path);
     if (!observed || !core::same_file(record.source_raw_path, revision, *observed)) {
-        return std::unexpected(
-            !observed ? std::move(observed.error())
-                      : operation_error(core::ErrorCode::conflict,
-                                        "the sidecar carrier has an unexpected revision",
-                                        record.source_raw_path, record.id));
+        return std::unexpected(!observed ? std::move(observed.error())
+                                         : file_operation(record).error(
+                                               core::ErrorCode::conflict,
+                                               "the sidecar carrier has an unexpected revision"));
     }
     auto bytes = read_carrier_bytes(record.source_raw_path,
                                     metadata::LoudnessSidecarLimits{}.source_bytes, record.id);
@@ -1541,15 +1308,13 @@ core::Result<void> verify_sidecar_carrier(const MetadataOperationJournalRecord& 
     for (const auto& change : record.changes) {
         const auto identity = parse_sidecar_slug(change.exact_native_name);
         if (!identity) {
-            return std::unexpected(operation_error(
-                core::ErrorCode::invariant, "sidecar journal evidence has an invalid identity",
-                record.source_raw_path, record.id));
+            return std::unexpected(file_operation(record).error(
+                core::ErrorCode::invariant, "sidecar journal evidence has an invalid identity"));
         }
         const auto values = sidecar_member_values(*sidecar, *identity, change.canonical_name);
         if (!carrier_evidence_matches(values, change, side)) {
-            return std::unexpected(operation_error(core::ErrorCode::conflict,
-                                                   "sidecar carrier content failed verification",
-                                                   record.source_raw_path, record.id));
+            return std::unexpected(file_operation(record).error(
+                core::ErrorCode::conflict, "sidecar carrier content failed verification"));
         }
     }
     return {};
@@ -1639,29 +1404,25 @@ verify_original_content(const MetadataOperationJournalRecord& record,
     }
     auto reread = metadata::read_local_metadata(record.source_raw_path, cancellation);
     if (!reread || reread->source_revision != restored) {
-        return std::unexpected(!reread
-                                   ? std::move(reread.error())
-                                   : operation_error(core::ErrorCode::conflict,
-                                                     "restored metadata has an unexpected revision",
-                                                     record.source_raw_path, record.id));
+        return std::unexpected(
+            !reread ? std::move(reread.error())
+                    : file_operation(record).error(core::ErrorCode::conflict,
+                                                   "restored metadata has an unexpected revision"));
     }
     if (!record.changes.empty() && !original_fields_match(reread->document, record)) {
-        return std::unexpected(operation_error(core::ErrorCode::conflict,
-                                               "restored tags failed verification",
-                                               record.source_raw_path, record.id));
+        return std::unexpected(file_operation(record).error(core::ErrorCode::conflict,
+                                                            "restored tags failed verification"));
     }
     if (record.content_kind == MetadataOperationContentKind::text_fields) {
         if (!original_fields_match(reread->document, record)) {
-            return std::unexpected(operation_error(
-                core::ErrorCode::conflict, "restored metadata fields failed undo verification",
-                record.source_raw_path, record.id));
+            return std::unexpected(file_operation(record).error(
+                core::ErrorCode::conflict, "restored metadata fields failed undo verification"));
         }
         return std::move(reread->document);
     }
     if (!record.artwork) {
-        return std::unexpected(operation_error(core::ErrorCode::invariant,
-                                               "artwork journal evidence is missing",
-                                               record.source_raw_path, record.id));
+        return std::unexpected(file_operation(record).error(core::ErrorCode::invariant,
+                                                            "artwork journal evidence is missing"));
     }
     auto inventory = read_embedded_artwork_inventory(record.source_raw_path, cancellation);
     if (!inventory) {
@@ -1674,9 +1435,8 @@ verify_original_content(const MetadataOperationJournalRecord& record,
     if (inventory->media_revision != restored ||
         inventory->items.size() != record.artwork->original_item_count ||
         *fingerprint != record.artwork->original_inventory_fingerprint) {
-        return std::unexpected(operation_error(core::ErrorCode::conflict,
-                                               "restored embedded artwork failed undo verification",
-                                               record.source_raw_path, record.id));
+        return std::unexpected(file_operation(record).error(
+            core::ErrorCode::conflict, "restored embedded artwork failed undo verification"));
     }
     return std::move(reread->document);
 }
@@ -1700,9 +1460,8 @@ transition_backup(MetadataOperationJournal& journal, const core::StableId& journ
 [[nodiscard]] core::Error changed_under(const MetadataOperationJournalRecord& record,
                                         const core::LocalSourceRevision& published,
                                         const core::LocalSourceRevision& now) {
-    auto error = operation_error(core::ErrorCode::conflict,
-                                 "metadata source changed during dependent-state commit",
-                                 record.source_raw_path, record.id);
+    auto error = file_operation(record).error(
+        core::ErrorCode::conflict, "metadata source changed during dependent-state commit");
     std::string changed;
     const auto add = [&changed](const char* what, const auto& before, const auto& after) {
         if (before != after) {
@@ -1793,11 +1552,11 @@ struct RangeBackup {
 [[nodiscard]] core::Result<core::LocalSourceRevision>
 write_backup(const MetadataOperationJournalRecord& record, const RangeBackup& backup) {
     const auto bytes = encode(backup);
-    Descriptor file{::open(record.backup_raw_path.c_str(),
-                           O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600)};
+    core::FileDescriptor file{::open(record.backup_raw_path.c_str(),
+                                     O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600)};
     if (!file.valid()) {
-        return std::unexpected(system_error("creating the in-place backup failed", errno,
-                                            record.source_raw_path, record.id));
+        return std::unexpected(
+            file_operation(record).system_error("creating the in-place backup failed", errno));
     }
     std::size_t written = 0U;
     while (written < bytes.size()) {
@@ -1808,19 +1567,18 @@ write_backup(const MetadataOperationJournalRecord& record, const RangeBackup& ba
         if (count <= 0) {
             const auto number = errno;
             static_cast<void>(::unlink(record.backup_raw_path.c_str()));
-            return std::unexpected(system_error("writing the in-place backup failed", number,
-                                                record.source_raw_path, record.id));
+            return std::unexpected(
+                file_operation(record).system_error("writing the in-place backup failed", number));
         }
         written += static_cast<std::size_t>(count);
     }
     if (::fsync(file.get()) != 0 || !file.close()) {
         const auto number = errno;
         static_cast<void>(::unlink(record.backup_raw_path.c_str()));
-        return std::unexpected(system_error("syncing the in-place backup failed", number,
-                                            record.source_raw_path, record.id));
+        return std::unexpected(
+            file_operation(record).system_error("syncing the in-place backup failed", number));
     }
-    if (auto synced = fsync_parent(record.backup_raw_path, record.source_raw_path, record.id);
-        !synced) {
+    if (auto synced = fsync_parent(record.backup_raw_path, file_operation(record)); !synced) {
         static_cast<void>(::unlink(record.backup_raw_path.c_str()));
         return std::unexpected(std::move(synced.error()));
     }
@@ -1830,17 +1588,15 @@ write_backup(const MetadataOperationJournalRecord& record, const RangeBackup& ba
 [[nodiscard]] core::Result<RangeBackup> read_backup(const MetadataOperationJournalRecord& record) {
     std::ifstream input{std::filesystem::path{record.backup_raw_path}, std::ios::binary};
     if (!input) {
-        return std::unexpected(operation_error(core::ErrorCode::io,
-                                               "the in-place backup could not be opened",
-                                               record.source_raw_path, record.id));
+        return std::unexpected(file_operation(record).error(
+            core::ErrorCode::io, "the in-place backup could not be opened"));
     }
     const std::string bytes{std::istreambuf_iterator<char>{input},
                             std::istreambuf_iterator<char>{}};
     auto backup = decode(bytes);
     if (!backup) {
-        return std::unexpected(operation_error(core::ErrorCode::conflict,
-                                               "the in-place backup is damaged",
-                                               record.source_raw_path, record.id));
+        return std::unexpected(file_operation(record).error(core::ErrorCode::conflict,
+                                                            "the in-place backup is damaged"));
     }
     return std::move(*backup);
 }
@@ -1851,10 +1607,11 @@ enum class Holds : std::uint8_t { before, after, mixed };
 
 [[nodiscard]] core::Result<Holds> holds(const MetadataOperationJournalRecord& record,
                                         const RangeBackup& backup) {
-    Descriptor file{::open(record.source_raw_path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW)};
+    core::FileDescriptor file{
+        ::open(record.source_raw_path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW)};
     if (!file.valid()) {
-        return std::unexpected(system_error("opening the file written in place failed", errno,
-                                            record.source_raw_path, record.id));
+        return std::unexpected(
+            file_operation(record).system_error("opening the file written in place failed", errno));
     }
     struct stat status{};
     if (::fstat(file.get(), &status) != 0 ||
@@ -1873,8 +1630,8 @@ enum class Holds : std::uint8_t { before, after, mixed };
                 continue;
             }
             if (count <= 0) {
-                return std::unexpected(system_error("reading the file written in place failed",
-                                                    errno, record.source_raw_path, record.id));
+                return std::unexpected(file_operation(record).system_error(
+                    "reading the file written in place failed", errno));
             }
             done += static_cast<std::size_t>(count);
         }
@@ -1888,10 +1645,11 @@ enum class Holds : std::uint8_t { before, after, mixed };
 // syncs the file.
 [[nodiscard]] core::Result<void> write_ranges(const MetadataOperationJournalRecord& record,
                                               const RangeBackup& backup, const bool after) {
-    Descriptor file{::open(record.source_raw_path.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW)};
+    core::FileDescriptor file{
+        ::open(record.source_raw_path.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW)};
     if (!file.valid()) {
-        return std::unexpected(system_error("opening the file to write in place failed", errno,
-                                            record.source_raw_path, record.id));
+        return std::unexpected(file_operation(record).system_error(
+            "opening the file to write in place failed", errno));
     }
     for (const auto& range : backup.ranges) {
         const auto& bytes = after ? range.after : range.before;
@@ -1903,19 +1661,19 @@ enum class Holds : std::uint8_t { before, after, mixed };
                 continue;
             }
             if (count <= 0) {
-                return std::unexpected(system_error("writing in place failed", errno,
-                                                    record.source_raw_path, record.id));
+                return std::unexpected(
+                    file_operation(record).system_error("writing in place failed", errno));
             }
             done += static_cast<std::size_t>(count);
         }
     }
     if (::fsync(file.get()) != 0) {
-        return std::unexpected(system_error("syncing the file written in place failed", errno,
-                                            record.source_raw_path, record.id));
+        return std::unexpected(
+            file_operation(record).system_error("syncing the file written in place failed", errno));
     }
     if (!file.close()) {
-        return std::unexpected(system_error("closing the file written in place failed", errno,
-                                            record.source_raw_path, record.id));
+        return std::unexpected(
+            file_operation(record).system_error("closing the file written in place failed", errno));
     }
     return {};
 }
@@ -1927,8 +1685,8 @@ enum class Holds : std::uint8_t { before, after, mixed };
         return restored;
     }
     if (::unlink(record.backup_raw_path.c_str()) != 0 && errno != ENOENT) {
-        return std::unexpected(system_error("removing the in-place backup failed", errno,
-                                            record.source_raw_path, record.id));
+        return std::unexpected(
+            file_operation(record).system_error("removing the in-place backup failed", errno));
     }
     return {};
 }
@@ -2005,9 +1763,9 @@ commit(const metadata::MetadataWritePlanSource& source_plan,
         static_cast<void>(::unlink(record.backup_raw_path.c_str()));
         return fail(State::prepared, std::nullopt,
                     !current ? current.error()
-                             : operation_error(core::ErrorCode::conflict,
-                                               "the file changed before it was written in place",
-                                               record.source_raw_path, record.id),
+                             : file_operation(record).error(
+                                   core::ErrorCode::conflict,
+                                   "the file changed before it was written in place"),
                     true);
     }
 
@@ -2029,12 +1787,12 @@ commit(const metadata::MetadataWritePlanSource& source_plan,
     }
     auto reread = metadata::read_local_metadata(record.source_raw_path, cancellation);
     if (!reread || reread->document != write.document) {
-        return undo_on(State::published, *published,
-                       !reread ? reread.error()
-                               : operation_error(core::ErrorCode::conflict,
-                                                 "the tags written in place differ from the "
-                                                 "ones checked",
-                                                 record.source_raw_path, record.id));
+        return undo_on(
+            State::published, *published,
+            !reread ? reread.error()
+                    : file_operation(record).error(core::ErrorCode::conflict,
+                                                   "the tags written in place differ from the "
+                                                   "ones checked"));
     }
     auto result = verified_commit_result(record, *published, std::move(reread->document));
     if (auto dependent = dependent_state_committer(*result); !dependent) {
@@ -2057,25 +1815,21 @@ commit(const metadata::MetadataWritePlanSource& source_plan,
 
 // After a crash: nothing written, or the old bytes put back -- the original
 // as it was, whatever the write had reached.
-[[nodiscard]] MetadataRecoveryResult recover(MetadataOperationJournalRecord record,
-                                             MetadataOperationJournal& journal) {
-    const auto finish = [&](const bool restored, core::Error issue) {
-        static_cast<void>(record_terminal_failure(journal, record, record.state,
-                                                  record.prepared_revision,
-                                                  record.published_revision, issue, restored));
-        return MetadataRecoveryResult{
-            .journal_id = record.id,
-            .outcome = restored ? MetadataRecoveryOutcome::rolled_back
-                                : MetadataRecoveryOutcome::needs_reconciliation,
-            .issue = restored ? std::nullopt : std::optional{std::move(issue)},
-        };
+[[nodiscard]] core::Result<MetadataRecoveryResult>
+recover(const MetadataOperationJournalRecord& record, MetadataOperationJournal& journal) {
+    const auto finish = [&](bool restored, core::Error issue) {
+        return finish_recovery(journal, record, restored, std::move(issue));
     };
-    const auto rolled =
-        operation_error(core::ErrorCode::cancelled, "interrupted in-place write was rolled back",
-                        record.source_raw_path, record.id);
+    const auto rolled = file_operation(record).error(core::ErrorCode::cancelled,
+                                                     "interrupted in-place write was rolled back");
     if (record.state == State::planned || !record.backup_revision) {
         // The file was not yet touched; a backup half written is ours.
-        static_cast<void>(::unlink(record.backup_raw_path.c_str()));
+        if (auto removed =
+                unlink_if_matches(record.backup_raw_path, record.backup_revision,
+                                  record.source_raw_path, record.id, !record.backup_revision);
+            !removed) {
+            return finish(false, std::move(removed.error()));
+        }
         return finish(true, rolled);
     }
     auto backup = read_backup(record);
@@ -2089,13 +1843,13 @@ commit(const metadata::MetadataWritePlanSource& source_plan,
     if (*held == Holds::mixed) {
         // Only a write of ours stopped part way leaves the ranges so, at the
         // file's length: the old bytes go back over it.
-        Descriptor file{::open(record.source_raw_path.c_str(), O_RDONLY | O_CLOEXEC)};
+        core::FileDescriptor file{::open(record.source_raw_path.c_str(), O_RDONLY | O_CLOEXEC)};
         struct stat status{};
         if (!file.valid() || ::fstat(file.get(), &status) != 0 ||
             static_cast<std::uint64_t>(status.st_size) != backup->length) {
-            return finish(false, operation_error(core::ErrorCode::conflict,
-                                                 "the file written in place changed since",
-                                                 record.source_raw_path, record.id));
+            return finish(false,
+                          file_operation(record).error(core::ErrorCode::conflict,
+                                                       "the file written in place changed since"));
         }
     }
     if (auto restored = roll_back(record, *backup); !restored) {
@@ -2126,9 +1880,8 @@ undo(MetadataOperationBackupRecord backup_record, MetadataOperationJournal& jour
         return reconcile(held.error());
     }
     if (*held == Holds::mixed) {
-        return reconcile(operation_error(core::ErrorCode::conflict,
-                                         "the file changed since it was written in place",
-                                         record.source_raw_path, record.id));
+        return reconcile(file_operation(record).error(
+            core::ErrorCode::conflict, "the file changed since it was written in place"));
     }
     if (*held == Holds::after) {
         if (auto restored = write_ranges(record, *backup, false); !restored) {
@@ -2173,7 +1926,7 @@ undo(MetadataOperationBackupRecord backup_record, MetadataOperationJournal& jour
 } // namespace in_place
 
 [[nodiscard]] core::Result<void>
-verify_direct_single_link(const std::string& raw_path, const Descriptor& descriptor,
+verify_direct_single_link(const std::string& raw_path, const core::FileDescriptor& descriptor,
                           const core::LocalSourceRevision& expected,
                           const MetadataOperationJournalRecord& record,
                           const std::string_view description) {
@@ -2181,18 +1934,17 @@ verify_direct_single_link(const std::string& raw_path, const Descriptor& descrip
     struct stat descriptor_status{};
     if (::lstat(raw_path.c_str(), &path_status) != 0 ||
         ::fstat(descriptor.get(), &descriptor_status) != 0) {
-        return std::unexpected(
-            system_error(std::string{"observing "} + std::string{description} + " failed", errno,
-                         record.source_raw_path, record.id));
+        return std::unexpected(file_operation(record).system_error(
+            std::string{"observing "} + std::string{description} + " failed", errno));
     }
     if (!S_ISREG(path_status.st_mode) || path_status.st_nlink != 1 ||
         path_status.st_dev != descriptor_status.st_dev ||
         path_status.st_ino != descriptor_status.st_ino ||
-        !core::same_revision(expected, revision_from_stat(descriptor_status), descriptor.get())) {
-        return std::unexpected(operation_error(
+        !core::same_revision(expected, core::revision_from_stat(descriptor_status),
+                             descriptor.get())) {
+        return std::unexpected(file_operation(record).error(
             core::ErrorCode::conflict,
-            std::string{description} + " no longer has its recorded identity and topology",
-            record.source_raw_path, record.id));
+            std::string{description} + " no longer has its recorded identity and topology"));
     }
     return {};
 }
@@ -2203,9 +1955,8 @@ finish_metadata_undo(MetadataOperationBackupRecord backup, MetadataOperationJour
                      const core::CancellationToken& cancellation) {
     const auto& record = backup.operation;
     if (backup.state != BackupState::undoing || !backup.undo_id || !record.published_revision) {
-        return std::unexpected(operation_error(core::ErrorCode::invalid_argument,
-                                               "metadata undo has incomplete journal evidence",
-                                               record.source_raw_path, record.id));
+        return std::unexpected(file_operation(record).error(
+            core::ErrorCode::invalid_argument, "metadata undo has incomplete journal evidence"));
     }
     if (record.in_place) {
         auto process_lock =
@@ -2262,10 +2013,9 @@ finish_metadata_undo(MetadataOperationBackupRecord backup, MetadataOperationJour
     const bool half_done = !*source_revision && set_aside(*aside_revision) && staged;
     const bool put_back = *source_revision && set_aside(*aside_revision);
     if (!not_begun && !half_done && !put_back) {
-        return reconcile(
-            operation_error(core::ErrorCode::conflict,
-                            "metadata undo has ambiguous source or retained-backup identities",
-                            record.source_raw_path, record.id));
+        return reconcile(file_operation(record).error(
+            core::ErrorCode::conflict,
+            "metadata undo has ambiguous source or retained-backup identities"));
     }
     if (not_begun) {
         auto source_descriptor = open_and_lock_file(record.source_raw_path, cancellation,
@@ -2349,11 +2099,10 @@ finish_metadata_undo(MetadataOperationBackupRecord backup, MetadataOperationJour
     auto final_revision = core::observe_local_source_revision(record.source_raw_path);
     if (!final_revision ||
         !core::same_file(record.source_raw_path, *restored_revision, *final_revision)) {
-        return reconcile(!final_revision
-                             ? final_revision.error()
-                             : operation_error(core::ErrorCode::conflict,
-                                               "metadata source changed during undo state commit",
-                                               record.source_raw_path, record.id));
+        return reconcile(!final_revision ? final_revision.error()
+                                         : file_operation(record).error(
+                                               core::ErrorCode::conflict,
+                                               "metadata source changed during undo state commit"));
     }
     if (auto finished = finish_put_back(record, published); !finished) {
         return reconcile(finished.error());
@@ -2367,8 +2116,9 @@ finish_metadata_undo(MetadataOperationBackupRecord backup, MetadataOperationJour
 }
 
 [[nodiscard]] core::Result<MetadataCommitResult> publish_prepared_metadata_copy(
-    const MetadataOperationJournalRecord& journaled_record, const Descriptor& source_descriptor,
-    const struct stat& source_status, const ExtendedAttributeListing& source_attributes,
+    const MetadataOperationJournalRecord& journaled_record,
+    const core::FileDescriptor& source_descriptor, const struct stat& source_status,
+    const ExtendedAttributeListing& source_attributes,
     const core::LocalSourceRevision& initial_prepared_revision,
     const metadata::MetadataDocument& prepared_document, MetadataOperationJournal& journal,
     const MetadataDependentStateCommitter& dependent_state_committer,
@@ -2390,12 +2140,11 @@ finish_metadata_undo(MetadataOperationBackupRecord backup, MetadataOperationJour
         }
         return std::unexpected(restored ? failure : cleaned.error());
     }
-    auto metadata_applied =
-        apply_filesystem_metadata(source_descriptor, source_status, source_attributes,
-                                  *prepared_descriptor, record.source_raw_path, record.id);
+    auto metadata_applied = file_operation(record).preserve(
+        source_descriptor, source_status, source_attributes, *prepared_descriptor);
     if (metadata_applied && ::fsync(prepared_descriptor->get()) != 0) {
-        metadata_applied = std::unexpected(system_error("syncing prepared metadata file failed",
-                                                        errno, record.source_raw_path, record.id));
+        metadata_applied = std::unexpected(
+            file_operation(record).system_error("syncing prepared metadata file failed", errno));
     }
     // Last, after ownership, permissions and extended attributes -- which on
     // an SMB mount are data too, and move the time again: a time of its own,
@@ -2429,7 +2178,7 @@ finish_metadata_undo(MetadataOperationBackupRecord backup, MetadataOperationJour
         }
         return std::unexpected(cleaned ? failure : cleaned.error());
     }
-    const auto prepared_revision = revision_from_stat(*prepared_status);
+    const auto prepared_revision = core::revision_from_stat(*prepared_status);
     auto prepared_transition = transition(journal, record, State::planned, State::prepared,
                                           prepared_revision, std::nullopt);
     if (!prepared_transition) {
@@ -2471,20 +2220,19 @@ finish_metadata_undo(MetadataOperationBackupRecord backup, MetadataOperationJour
                                      record.source_raw_path, record.id);
         }
         if (::rename(record.backup_raw_path.c_str(), record.source_raw_path.c_str()) != 0) {
-            return std::unexpected(system_error("putting the moved original back failed", errno,
-                                                record.source_raw_path, record.id));
+            return std::unexpected(file_operation(record).system_error(
+                "putting the moved original back failed", errno));
         }
-        return fsync_parent(record.source_raw_path, record.source_raw_path, record.id);
+        return fsync_parent(record.source_raw_path, file_operation(record));
     };
     if (!current_source) {
         backup_failure = std::move(current_source.error());
     } else if (!core::same_file(record.source_raw_path, record.expected_revision,
                                 *current_source)) {
-        backup_failure = operation_error(
+        backup_failure = file_operation(record).error(
             core::ErrorCode::conflict,
             "metadata source changed before publication (" +
-                core::describe_revision_change(record.expected_revision, *current_source) + ")",
-            record.source_raw_path, record.id);
+                core::describe_revision_change(record.expected_revision, *current_source) + ")");
     } else if (copied_backups_for_testing.load(std::memory_order_relaxed) ||
                moved_backups_for_testing.load(std::memory_order_relaxed) ||
                ::link(record.source_raw_path.c_str(), record.backup_raw_path.c_str()) != 0) {
@@ -2508,9 +2256,8 @@ finish_metadata_undo(MetadataOperationBackupRecord backup, MetadataOperationJour
                 // Not the file it was: put back at once, and refused.
                 static_cast<void>(
                     ::rename(record.backup_raw_path.c_str(), record.source_raw_path.c_str()));
-                backup_failure = operation_error(core::ErrorCode::conflict,
-                                                 "the moved metadata backup is not the source",
-                                                 record.source_raw_path, record.id);
+                backup_failure = file_operation(record).error(
+                    core::ErrorCode::conflict, "the moved metadata backup is not the source");
             }
         }
         if (backup_failure) {
@@ -2531,8 +2278,8 @@ finish_metadata_undo(MetadataOperationBackupRecord backup, MetadataOperationJour
                 record.backup_revision = *moved;
             }
         } else if (!hard_link_refused(number)) {
-            backup_failure = system_error("creating metadata backup failed", number,
-                                          record.source_raw_path, record.id);
+            backup_failure =
+                file_operation(record).system_error("creating metadata backup failed", number);
         } else if (auto copied = copy_metadata_backup(record, source_descriptor, source_status,
                                                       source_attributes, cancellation);
                    !copied) {
@@ -2582,11 +2329,10 @@ finish_metadata_undo(MetadataOperationBackupRecord backup, MetadataOperationJour
         const auto failure =
             !backup_source
                 ? backup_source.error()
-                : (!backup
-                       ? backup.error()
-                       : operation_error(core::ErrorCode::conflict,
-                                         "metadata backup does not preserve the expected source",
-                                         record.source_raw_path, record.id));
+                : (!backup ? backup.error()
+                           : file_operation(record).error(
+                                 core::ErrorCode::conflict,
+                                 "metadata backup does not preserve the expected source"));
         const auto backup_cleaned = undo_backup();
         const auto prepared_cleaned = unlink_if_matches(record.prepared_raw_path, prepared_revision,
                                                         record.source_raw_path, record.id);
@@ -2600,7 +2346,7 @@ finish_metadata_undo(MetadataOperationBackupRecord backup, MetadataOperationJour
             restored ? failure
                      : (!backup_cleaned ? backup_cleaned.error() : prepared_cleaned.error()));
     }
-    auto directory_synced = fsync_parent(record.source_raw_path, record.source_raw_path, record.id);
+    auto directory_synced = fsync_parent(record.source_raw_path, file_operation(record));
     if (!directory_synced) {
         const auto& failure = directory_synced.error();
         const auto backup_cleaned = undo_backup();
@@ -2629,8 +2375,8 @@ finish_metadata_undo(MetadataOperationBackupRecord backup, MetadataOperationJour
     }
 
     if (::rename(record.prepared_raw_path.c_str(), record.source_raw_path.c_str()) != 0) {
-        const auto failure = system_error("publishing prepared metadata failed", errno,
-                                          record.source_raw_path, record.id);
+        const auto failure =
+            file_operation(record).system_error("publishing prepared metadata failed", errno);
         const auto backup_cleaned = undo_backup();
         const auto prepared_cleaned = unlink_if_matches(record.prepared_raw_path, prepared_revision,
                                                         record.source_raw_path, record.id);
@@ -2642,7 +2388,7 @@ finish_metadata_undo(MetadataOperationBackupRecord backup, MetadataOperationJour
         }
         return std::unexpected(failure);
     }
-    auto published_sync = fsync_parent(record.source_raw_path, record.source_raw_path, record.id);
+    auto published_sync = fsync_parent(record.source_raw_path, file_operation(record));
     auto published = core::observe_local_source_revision(record.source_raw_path);
     // The prepared file, renamed into place: on some filesystems with a new
     // inode number. What is observed now is what is recorded.
@@ -2652,13 +2398,13 @@ finish_metadata_undo(MetadataOperationBackupRecord backup, MetadataOperationJour
         const auto failure =
             !published_sync
                 ? published_sync.error()
-                : (!published ? published.error()
-                              : operation_error(core::ErrorCode::conflict,
-                                                "published metadata has an unexpected revision (" +
-                                                    core::describe_revision_change(
-                                                        prepared_revision, *published) +
-                                                    ")",
-                                                record.source_raw_path, record.id));
+                : (!published
+                       ? published.error()
+                       : file_operation(record).error(
+                             core::ErrorCode::conflict,
+                             "published metadata has an unexpected revision (" +
+                                 core::describe_revision_change(prepared_revision, *published) +
+                                 ")"));
         const auto rolled_back = rollback_published(record, prepared_revision);
         auto terminal =
             record_terminal_failure(journal, record, State::prepared, prepared_revision,
@@ -2684,11 +2430,11 @@ finish_metadata_undo(MetadataOperationBackupRecord backup, MetadataOperationJour
 
     auto reread = verify_published_content(record, *published, cancellation);
     if (!reread || *reread != prepared_document) {
-        const auto failure =
-            !reread ? reread.error()
-                    : operation_error(core::ErrorCode::conflict,
-                                      "published metadata document failed reread verification",
-                                      record.source_raw_path, record.id);
+        const auto failure = !reread
+                                 ? reread.error()
+                                 : file_operation(record).error(
+                                       core::ErrorCode::conflict,
+                                       "published metadata document failed reread verification");
         const auto rolled_back = rollback_published(record, *published);
         auto terminal =
             record_terminal_failure(journal, record, State::published, prepared_revision,
@@ -2747,12 +2493,12 @@ write_prepared_carrier_bytes(const MetadataOperationJournalRecord& record, const
         }
         return std::unexpected(std::move(failure));
     };
-    Descriptor prepared{
+    core::FileDescriptor prepared{
         ::open(record.prepared_raw_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600)};
     if (!prepared.valid()) {
-        return fail(system_error("creating the prepared carrier failed", errno,
-                                 record.source_raw_path, record.id),
-                    true);
+        return fail(
+            file_operation(record).system_error("creating the prepared carrier failed", errno),
+            true);
     }
     std::size_t written = 0U;
     while (written < bytes.size()) {
@@ -2761,16 +2507,16 @@ write_prepared_carrier_bytes(const MetadataOperationJournalRecord& record, const
             if (errno == EINTR) {
                 continue;
             }
-            auto failure = system_error("writing the prepared carrier failed", errno,
-                                        record.source_raw_path, record.id);
+            auto failure =
+                file_operation(record).system_error("writing the prepared carrier failed", errno);
             const bool restored = ::unlink(record.prepared_raw_path.c_str()) == 0;
             return fail(std::move(failure), restored);
         }
         written += static_cast<std::size_t>(count);
     }
     if (::fsync(prepared.get()) != 0) {
-        auto failure = system_error("syncing the prepared carrier failed", errno,
-                                    record.source_raw_path, record.id);
+        auto failure =
+            file_operation(record).system_error("syncing the prepared carrier failed", errno);
         const bool restored = ::unlink(record.prepared_raw_path.c_str()) == 0;
         return fail(std::move(failure), restored);
     }
@@ -2787,7 +2533,7 @@ write_prepared_carrier_bytes(const MetadataOperationJournalRecord& record, const
 [[nodiscard]] core::Result<void> publish_created_carrier_bytes(const std::string& raw_path,
                                                                const std::string& bytes) {
     const auto prepared_path = core::temporary_sibling(raw_path, "tk-prepared").native();
-    Descriptor prepared{
+    core::FileDescriptor prepared{
         ::open(prepared_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644)};
     if (!prepared.valid()) {
         return std::unexpected(
@@ -2817,7 +2563,7 @@ write_prepared_carrier_bytes(const MetadataOperationJournalRecord& record, const
         ::unlink(prepared_path.c_str());
         return std::unexpected(failure);
     }
-    static_cast<void>(fsync_parent(raw_path, raw_path, core::StableId{}));
+    static_cast<void>(fsync_parent(raw_path, {raw_path, {}, core::StableId{}}));
     return {};
 }
 
@@ -2917,7 +2663,7 @@ commit_metadata_source(const metadata::MetadataWritePlanSource& source_plan,
     if (!source_status) {
         return std::unexpected(std::move(source_status.error()));
     }
-    auto source_attributes = read_extended_attributes(*source_descriptor, source_plan.raw_path);
+    auto source_attributes = FileOperation{source_plan.raw_path}.attributes(*source_descriptor);
     if (!source_attributes) {
         return std::unexpected(std::move(source_attributes.error()));
     }
@@ -3053,7 +2799,7 @@ commit_artwork_source(const metadata::ArtworkWritePlanSource& source_plan,
         return std::unexpected(std::move(source_status.error()));
     }
     auto source_attributes =
-        read_extended_attributes(*source_descriptor, source_plan.raw_media_path);
+        FileOperation{source_plan.raw_media_path}.attributes(*source_descriptor);
     if (!source_attributes) {
         return std::unexpected(std::move(source_attributes.error()));
     }
@@ -3159,7 +2905,7 @@ commit_cue_replay_gain_sheet(const metadata::MetadataWritePlanCueSheet& sheet_pl
     if (!source_status) {
         return std::unexpected(std::move(source_status.error()));
     }
-    auto source_attributes = read_extended_attributes(*source_descriptor, raw_cue_path);
+    auto source_attributes = FileOperation{raw_cue_path}.attributes(*source_descriptor);
     if (!source_attributes) {
         return std::unexpected(std::move(source_attributes.error()));
     }
@@ -3343,7 +3089,7 @@ commit_loudness_sidecar(const metadata::MetadataWritePlanSidecar& sidecar_plan,
     }
 
     std::optional<ProcessSourceLock> process_lock;
-    std::optional<Descriptor> sidecar_descriptor;
+    std::optional<core::FileDescriptor> sidecar_descriptor;
     std::optional<struct stat> sidecar_status;
     std::optional<ExtendedAttributeListing> sidecar_attributes;
     std::optional<metadata::LoudnessSidecar> pre_image;
@@ -3363,7 +3109,7 @@ commit_loudness_sidecar(const metadata::MetadataWritePlanSidecar& sidecar_plan,
         if (!status) {
             return std::unexpected(std::move(status.error()));
         }
-        auto attributes = read_extended_attributes(*descriptor, result.sidecar_raw_path);
+        auto attributes = FileOperation{result.sidecar_raw_path}.attributes(*descriptor);
         if (!attributes) {
             return std::unexpected(std::move(attributes.error()));
         }
@@ -3528,6 +3274,245 @@ commit_loudness_sidecar(const metadata::MetadataWritePlanSidecar& sidecar_plan,
     return result;
 }
 
+namespace {
+
+// A dangling symlink occupies a name even though its target does not exist.
+core::Result<std::optional<core::LocalSourceRevision>>
+recovery_revision(const MetadataOperationJournalRecord& record, const std::string& path) {
+    struct stat status{};
+    if (::lstat(path.c_str(), &status) != 0) {
+        if (errno == ENOENT) {
+            return std::nullopt;
+        }
+        return std::unexpected(
+            file_operation(record).system_error("observing metadata recovery path failed", errno));
+    }
+    if (!S_ISREG(status.st_mode) || status.st_size < 0) {
+        return std::unexpected(file_operation(record).error(
+            core::ErrorCode::unsupported, "metadata recovery path is not a regular file"));
+    }
+    return core::revision_from_stat(status);
+}
+
+// Before the written file was set aside, return the staged original to the
+// backups. After that rename, finish putting it back at its original name.
+core::Result<void> recover_put_back(const MetadataOperationJournalRecord& record,
+                                    const std::optional<core::LocalSourceRevision>& source,
+                                    const std::optional<core::LocalSourceRevision>& backup,
+                                    const std::optional<core::LocalSourceRevision>& aside,
+                                    const std::optional<core::LocalSourceRevision>& staged,
+                                    const core::CancellationToken& cancellation) {
+    const auto& written =
+        record.published_revision ? record.published_revision : record.prepared_revision;
+    const auto& replaced = aside ? aside : source;
+    if (!written || record.state == State::planned || !replaced ||
+        !core::same_file(aside ? aside_sibling(record) : record.source_raw_path, *written,
+                         *replaced) ||
+        (aside && source.has_value() == staged.has_value())) {
+        return std::unexpected(file_operation(record).error(
+            core::ErrorCode::conflict,
+            "interrupted metadata rollback has ambiguous file identities"));
+    }
+    const auto path = staged ? restore_sibling(record) : record.source_raw_path;
+    const auto& original = staged ? *staged : *source;
+    core::FileDescriptor restored{
+        ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)};
+    if (auto checked =
+            verify_direct_single_link(path, restored, original, record, "restored original");
+        !checked) {
+        return checked;
+    }
+    if (backup) {
+        // A backup on another filesystem was copied back, so its inode cannot match.
+        core::FileDescriptor kept{
+            ::open(record.backup_raw_path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)};
+        if (auto checked = verify_direct_single_link(
+                record.backup_raw_path, kept, backup_identity(record), record, "kept original");
+            !checked) {
+            return checked;
+        }
+        if (auto verified = verify_backup_bytes(record, kept, restored,
+                                                backup_identity(record).size, cancellation);
+            !verified) {
+            return verified;
+        }
+    } else if (!core::same_file(path, backup_identity(record), original)) {
+        return std::unexpected(file_operation(record).error(
+            core::ErrorCode::conflict, "interrupted metadata rollback lost the original file"));
+    }
+    if (!aside) {
+        return unstage_original(record);
+    }
+    if (!source) {
+        if (auto moved = rename_original_in(record); !moved) {
+            return std::unexpected(std::move(moved.error()));
+        }
+    }
+    return finish_put_back(record, *written);
+}
+
+core::Result<MetadataRecoveryResult>
+recover_metadata_copy(MetadataOperationJournalRecord& record, MetadataOperationJournal& journal,
+                      const MetadataDependentStateCommitter& dependent_state_committer,
+                      const core::CancellationToken& cancellation) {
+    const auto reconcile = [&](core::Error issue) {
+        return finish_recovery(journal, record, false, std::move(issue));
+    };
+    const auto rolled_back = [&](const char* reason) {
+        return finish_recovery(journal, record, true,
+                               file_operation(record).error(core::ErrorCode::cancelled, reason));
+    };
+    auto process_lock =
+        acquire_process_lock(record.expected_revision, cancellation, record.source_raw_path);
+    if (!process_lock) {
+        return std::unexpected(std::move(process_lock.error()));
+    }
+    auto source = recovery_revision(record, record.source_raw_path);
+    auto prepared = recovery_revision(record, record.prepared_raw_path);
+    auto backup = recovery_revision(record, record.backup_raw_path);
+    if (!source || !prepared || !backup) {
+        return reconcile(!source     ? std::move(source.error())
+                         : !prepared ? std::move(prepared.error())
+                                     : std::move(backup.error()));
+    }
+
+    std::optional<core::FileDescriptor> recovery_source_lock;
+    if (*source) {
+        auto locked = open_and_lock_file(record.source_raw_path, cancellation,
+                                         record.source_raw_path, record.id);
+        if (!locked) {
+            if (locked.error().code == core::ErrorCode::cancelled) {
+                return std::unexpected(std::move(locked.error()));
+            }
+            return reconcile(std::move(locked.error()));
+        }
+        auto status = locked_status(*locked, record.source_raw_path, record.id);
+        if (!status ||
+            !core::same_revision(**source, core::revision_from_stat(*status), locked->get())) {
+            return reconcile(!status ? std::move(status.error())
+                                     : file_operation(record).error(
+                                           core::ErrorCode::conflict,
+                                           "metadata source changed while recovery locked it"));
+        }
+        recovery_source_lock.emplace(std::move(*locked));
+    }
+
+    auto aside = recovery_revision(record, aside_sibling(record));
+    auto staged = recovery_revision(record, restore_sibling(record));
+    if (!aside || !staged) {
+        return reconcile(!aside ? std::move(aside.error()) : std::move(staged.error()));
+    }
+    if (*aside || *staged) {
+        if (*prepared) {
+            return reconcile(file_operation(record).error(
+                core::ErrorCode::conflict,
+                "interrupted metadata rollback still has a prepared file"));
+        }
+        auto restored = recover_put_back(record, *source, *backup, *aside, *staged, cancellation);
+        if (!restored) {
+            if (restored.error().code == core::ErrorCode::cancelled) {
+                return std::unexpected(std::move(restored.error()));
+            }
+            return reconcile(std::move(restored.error()));
+        }
+        if (*aside) {
+            return rolled_back("interrupted metadata rollback was finished");
+        }
+        backup = recovery_revision(record, record.backup_raw_path);
+        if (!backup) {
+            return reconcile(std::move(backup.error()));
+        }
+    }
+
+    // Interrupted between moving the original away and publishing the prepared file.
+    if (!*source && *backup &&
+        (**backup == backup_identity(record) ||
+         core::same_file(record.backup_raw_path, record.expected_revision, **backup))) {
+        if (::rename(record.backup_raw_path.c_str(), record.source_raw_path.c_str()) != 0) {
+            return reconcile(file_operation(record).system_error(
+                "putting the moved original back failed", errno));
+        }
+        if (auto synced = fsync_parent(record.source_raw_path, file_operation(record)); !synced) {
+            return reconcile(std::move(synced.error()));
+        }
+        if (auto removed = unlink_if_matches(record.prepared_raw_path, record.prepared_revision,
+                                             record.source_raw_path, record.id);
+            !removed) {
+            return reconcile(std::move(removed.error()));
+        }
+        return rolled_back("interrupted metadata commit was rolled back; the original is in place");
+    }
+
+    // Unpublished work files can predate the journal entry for their revision.
+    if (*source && (**source == record.expected_revision ||
+                    core::same_file(record.source_raw_path, backup_identity(record), **source))) {
+        auto prepared_cleaned = unlink_if_matches(
+            record.prepared_raw_path, record.prepared_revision, record.source_raw_path, record.id,
+            record.state == State::planned && !record.prepared_revision);
+        auto backup_cleaned = unlink_if_matches(
+            record.backup_raw_path, backup_identity(record), record.source_raw_path, record.id,
+            record.state == State::prepared && !record.backup_revision);
+        if (!prepared_cleaned || !backup_cleaned) {
+            return reconcile(!prepared_cleaned ? std::move(prepared_cleaned.error())
+                                               : std::move(backup_cleaned.error()));
+        }
+        return rolled_back("interrupted metadata commit was rolled back");
+    }
+
+    // Renames on some shares renumber the prepared file. Journal its observed identity.
+    const auto& candidate =
+        record.published_revision ? record.published_revision : record.prepared_revision;
+    if (record.state == State::planned || !*source || !candidate ||
+        !core::same_file(record.source_raw_path, *candidate, **source) || !*backup ||
+        **backup != backup_identity(record)) {
+        return reconcile(file_operation(record).error(
+            core::ErrorCode::conflict,
+            "interrupted metadata operation has ambiguous filesystem identities"));
+    }
+    const auto published = **source;
+    record.published_revision = published;
+    const auto rollback = [&](core::Error failure) {
+        auto restored = rollback_published(record, published);
+        if (!restored) {
+            return reconcile(not_rolled_back(failure, restored.error()));
+        }
+        return finish_recovery(journal, record, true, std::move(failure));
+    };
+    auto reread = verify_published_content(record, published, cancellation);
+    if (!reread) {
+        return rollback(std::move(reread.error()));
+    }
+    auto result = verified_commit_result(record, published, std::move(*reread));
+    if (auto dependent = dependent_state_committer(*result); !dependent) {
+        return rollback(std::move(dependent.error()));
+    }
+    auto final_revision = core::observe_local_source_revision(record.source_raw_path);
+    if (!final_revision || *final_revision != published) {
+        return reconcile(!final_revision
+                             ? std::move(final_revision.error())
+                             : file_operation(record).error(
+                                   core::ErrorCode::conflict,
+                                   "metadata source changed during recovery state commit"));
+    }
+    if (record.state == State::prepared) {
+        if (auto noted = transition(journal, record, State::prepared, State::published,
+                                    record.prepared_revision, published);
+            !noted) {
+            return std::unexpected(std::move(noted.error()));
+        }
+    }
+    if (auto completed = transition(journal, record, State::published, State::complete,
+                                    record.prepared_revision, published);
+        !completed) {
+        return std::unexpected(std::move(completed.error()));
+    }
+    return MetadataRecoveryResult{.journal_id = record.id,
+                                  .outcome = MetadataRecoveryOutcome::completed,
+                                  .issue = std::nullopt};
+}
+
+} // namespace
+
 core::Result<std::vector<MetadataRecoveryResult>>
 recover_metadata_operations(MetadataOperationJournal& journal,
                             const MetadataDependentStateCommitter& dependent_state_committer,
@@ -3554,327 +3539,15 @@ recover_metadata_operations(MetadataOperationJournal& journal,
             });
             continue;
         }
-        if (record.in_place) {
-            results.push_back(in_place::recover(record, journal));
-            continue;
+        auto recovered =
+            record.in_place ? in_place::recover(record, journal)
+            : record.content_kind == MetadataOperationContentKind::folder_image
+                ? recover_folder_image(record, journal, cancellation)
+                : recover_metadata_copy(record, journal, dependent_state_committer, cancellation);
+        if (!recovered) {
+            return std::unexpected(std::move(recovered.error()));
         }
-        if (record.content_kind == MetadataOperationContentKind::folder_image) {
-            auto recovered = recover_folder_image(record, journal, cancellation);
-            if (!recovered)
-                return std::unexpected(recovered.error());
-            results.push_back(std::move(*recovered));
-            continue;
-        }
-        auto process_lock =
-            acquire_process_lock(record.expected_revision, cancellation, record.source_raw_path);
-        if (!process_lock) {
-            return std::unexpected(std::move(process_lock.error()));
-        }
-        auto source_revision = optional_revision(record.source_raw_path);
-        auto prepared_revision = optional_revision(record.prepared_raw_path);
-        auto backup_revision = optional_revision(record.backup_raw_path);
-        if (!source_revision || !prepared_revision || !backup_revision) {
-            auto issue = !source_revision     ? std::move(source_revision.error())
-                         : !prepared_revision ? std::move(prepared_revision.error())
-                                              : std::move(backup_revision.error());
-            static_cast<void>(record_terminal_failure(journal, record, record.state,
-                                                      record.prepared_revision,
-                                                      record.published_revision, issue, false));
-            results.push_back({.journal_id = record.id,
-                               .outcome = MetadataRecoveryOutcome::needs_reconciliation,
-                               .issue = std::move(issue)});
-            continue;
-        }
-
-        std::optional<Descriptor> recovery_source_lock;
-        if (*source_revision) {
-            auto locked_source = open_and_lock_file(record.source_raw_path, cancellation,
-                                                    record.source_raw_path, record.id);
-            if (!locked_source) {
-                if (locked_source.error().code == core::ErrorCode::cancelled) {
-                    return std::unexpected(std::move(locked_source.error()));
-                }
-                const auto& issue = locked_source.error();
-                auto terminal =
-                    record_terminal_failure(journal, record, record.state, record.prepared_revision,
-                                            record.published_revision, issue, false);
-                if (!terminal) {
-                    return std::unexpected(std::move(terminal.error()));
-                }
-                results.push_back({.journal_id = record.id,
-                                   .outcome = MetadataRecoveryOutcome::needs_reconciliation,
-                                   .issue = issue});
-                continue;
-            }
-            auto status = locked_status(*locked_source, record.source_raw_path, record.id);
-            if (!status || !core::same_revision(**source_revision, revision_from_stat(*status),
-                                                locked_source->get())) {
-                const auto issue =
-                    !status ? status.error()
-                            : operation_error(core::ErrorCode::conflict,
-                                              "metadata source changed while recovery locked it",
-                                              record.source_raw_path, record.id);
-                auto terminal =
-                    record_terminal_failure(journal, record, record.state, record.prepared_revision,
-                                            record.published_revision, issue, false);
-                if (!terminal) {
-                    return std::unexpected(std::move(terminal.error()));
-                }
-                results.push_back({.journal_id = record.id,
-                                   .outcome = MetadataRecoveryOutcome::needs_reconciliation,
-                                   .issue = issue});
-                continue;
-            }
-            recovery_source_lock.emplace(std::move(*locked_source));
-        }
-
-        // A rollback a crash interrupted while it put the original
-        // back -- the written file set aside: the original put in place if it
-        // is not yet, and what is left beside it goes. The names are this
-        // operation's own.
-        if (auto aside = optional_revision(aside_sibling(record)); !aside || *aside) {
-            std::optional<core::Error> issue;
-            if (!aside) {
-                issue = std::move(aside.error());
-            } else if (!*source_revision) {
-                if (auto restored = rename_original_in(record); !restored) {
-                    issue = std::move(restored.error());
-                }
-            }
-            if (!issue) {
-                for (const auto& debris :
-                     {aside_sibling(record), restore_sibling(record), record.prepared_raw_path}) {
-                    if (auto removed = unlink_if_matches(debris, std::nullopt,
-                                                         record.source_raw_path, record.id, true);
-                        !removed) {
-                        issue = std::move(removed.error());
-                        break;
-                    }
-                }
-            }
-            if (!issue) {
-                if (auto removed =
-                        unlink_if_matches(record.backup_raw_path, backup_identity(record),
-                                          record.source_raw_path, record.id);
-                    !removed) {
-                    issue = std::move(removed.error());
-                }
-            }
-            const bool restored = !issue;
-            const auto failure = restored
-                                     ? operation_error(core::ErrorCode::cancelled,
-                                                       "interrupted metadata rollback was finished",
-                                                       record.source_raw_path, record.id)
-                                     : *issue;
-            auto terminal =
-                record_terminal_failure(journal, record, record.state, record.prepared_revision,
-                                        record.published_revision, failure, restored);
-            results.push_back({.journal_id = record.id,
-                               .outcome = restored ? MetadataRecoveryOutcome::rolled_back
-                                                   : MetadataRecoveryOutcome::needs_reconciliation,
-                               .issue = restored ? std::nullopt : std::optional{failure}});
-            if (!terminal) {
-                return std::unexpected(std::move(terminal.error()));
-            }
-            continue;
-        }
-
-        // An original made ready for a rollback a crash stopped before it
-        // set anything aside: kept again, and the rollback judged afresh.
-        if (auto unstaged = unstage_original(record); !unstaged) {
-            const auto& issue = unstaged.error();
-            auto terminal =
-                record_terminal_failure(journal, record, record.state, record.prepared_revision,
-                                        record.published_revision, issue, false);
-            results.push_back({.journal_id = record.id,
-                               .outcome = MetadataRecoveryOutcome::needs_reconciliation,
-                               .issue = issue});
-            if (!terminal) {
-                return std::unexpected(std::move(terminal.error()));
-            }
-            continue;
-        }
-        if (auto kept = optional_revision(record.backup_raw_path); kept) {
-            backup_revision = std::move(kept);
-        }
-
-        // A crash between moving the original to be the backup and
-        // renaming the new file into its place leaves nothing at its name
-        // and the original at the backup's: put back, and the new file goes.
-        if (!*source_revision && *backup_revision &&
-            (**backup_revision == backup_identity(record) ||
-             core::same_file(record.backup_raw_path, record.expected_revision,
-                             **backup_revision))) {
-            std::optional<core::Error> issue;
-            if (::rename(record.backup_raw_path.c_str(), record.source_raw_path.c_str()) != 0) {
-                issue = system_error("putting the moved original back failed", errno,
-                                     record.source_raw_path, record.id);
-            } else if (auto synced =
-                           fsync_parent(record.source_raw_path, record.source_raw_path, record.id);
-                       !synced) {
-                issue = std::move(synced.error());
-            } else if (auto removed =
-                           unlink_if_matches(record.prepared_raw_path, record.prepared_revision,
-                                             record.source_raw_path, record.id, true);
-                       !removed) {
-                issue = std::move(removed.error());
-            }
-            const bool restored = !issue;
-            const auto failure = restored
-                                     ? operation_error(core::ErrorCode::cancelled,
-                                                       "interrupted metadata commit was rolled "
-                                                       "back; the original is in place",
-                                                       record.source_raw_path, record.id)
-                                     : *issue;
-            auto terminal =
-                record_terminal_failure(journal, record, record.state, record.prepared_revision,
-                                        record.published_revision, failure, restored);
-            results.push_back({.journal_id = record.id,
-                               .outcome = restored ? MetadataRecoveryOutcome::rolled_back
-                                                   : MetadataRecoveryOutcome::needs_reconciliation,
-                               .issue = restored ? std::nullopt : std::optional{failure}});
-            if (!terminal) {
-                return std::unexpected(std::move(terminal.error()));
-            }
-            continue;
-        }
-
-        // The original, or -- after a rollback that renamed a copied backup
-        // back -- that copy: nothing was published, or it was
-        // undone, so the debris goes. A copy made but not yet journaled is
-        // this operation's own and unpublished, and goes by its path.
-        if (*source_revision &&
-            (**source_revision == record.expected_revision ||
-             core::same_file(record.source_raw_path, backup_identity(record), **source_revision))) {
-            auto prepared_cleaned = unlink_if_matches(
-                record.prepared_raw_path, record.prepared_revision, record.source_raw_path,
-                record.id, record.state == State::planned && !record.prepared_revision);
-            auto backup_cleaned = unlink_if_matches(
-                record.backup_raw_path, backup_identity(record), record.source_raw_path, record.id,
-                record.state == State::prepared && !record.backup_revision);
-            const bool restored = prepared_cleaned.has_value() && backup_cleaned.has_value();
-            const auto issue =
-                restored ? operation_error(core::ErrorCode::cancelled,
-                                           "interrupted metadata commit was rolled back",
-                                           record.source_raw_path, record.id)
-                         : (!prepared_cleaned ? prepared_cleaned.error() : backup_cleaned.error());
-            auto terminal =
-                record_terminal_failure(journal, record, record.state, record.prepared_revision,
-                                        record.published_revision, issue, restored);
-            results.push_back({.journal_id = record.id,
-                               .outcome = restored ? MetadataRecoveryOutcome::rolled_back
-                                                   : MetadataRecoveryOutcome::needs_reconciliation,
-                               .issue = restored ? std::nullopt : std::optional{issue}});
-            if (!terminal) {
-                return std::unexpected(std::move(terminal.error()));
-            }
-            continue;
-        }
-
-        // The prepared file renamed into place, perhaps renumbered by that
-        // rename; from here on, as it is observed now.
-        const auto recorded_candidate =
-            record.published_revision ? record.published_revision : record.prepared_revision;
-        const bool published_candidate =
-            *source_revision && recorded_candidate &&
-            core::same_file(record.source_raw_path, *recorded_candidate, **source_revision) &&
-            *backup_revision && **backup_revision == backup_identity(record);
-        const auto candidate_revision = published_candidate ? *source_revision : recorded_candidate;
-        if (!published_candidate || record.state == State::planned) {
-            const auto issue = operation_error(
-                core::ErrorCode::conflict,
-                "interrupted metadata operation has ambiguous filesystem identities",
-                record.source_raw_path, record.id);
-            auto terminal =
-                record_terminal_failure(journal, record, record.state, record.prepared_revision,
-                                        record.published_revision, issue, false);
-            if (!terminal) {
-                return std::unexpected(std::move(terminal.error()));
-            }
-            results.push_back({.journal_id = record.id,
-                               .outcome = MetadataRecoveryOutcome::needs_reconciliation,
-                               .issue = issue});
-            continue;
-        }
-
-        auto reread = verify_published_content(record, *candidate_revision, cancellation);
-        if (!reread) {
-            const auto& issue = reread.error();
-            const auto rolled_back = rollback_published(record, *candidate_revision);
-            auto terminal =
-                record_terminal_failure(journal, record, record.state, record.prepared_revision,
-                                        *candidate_revision, issue, rolled_back.has_value());
-            if (!terminal) {
-                return std::unexpected(std::move(terminal.error()));
-            }
-            results.push_back({
-                .journal_id = record.id,
-                .outcome = rolled_back ? MetadataRecoveryOutcome::rolled_back
-                                       : MetadataRecoveryOutcome::needs_reconciliation,
-                .issue =
-                    rolled_back ? std::nullopt : std::optional<core::Error>{rolled_back.error()},
-            });
-            continue;
-        }
-
-        auto commit_result =
-            verified_commit_result(record, *candidate_revision, std::move(*reread));
-        auto dependent = dependent_state_committer(*commit_result);
-        if (!dependent) {
-            const auto& issue = dependent.error();
-            const auto rolled_back = rollback_published(record, *candidate_revision);
-            auto terminal =
-                record_terminal_failure(journal, record, record.state, record.prepared_revision,
-                                        *candidate_revision, issue, rolled_back.has_value());
-            if (!terminal) {
-                return std::unexpected(std::move(terminal.error()));
-            }
-            results.push_back({
-                .journal_id = record.id,
-                .outcome = rolled_back ? MetadataRecoveryOutcome::rolled_back
-                                       : MetadataRecoveryOutcome::needs_reconciliation,
-                .issue =
-                    rolled_back ? std::nullopt : std::optional<core::Error>{rolled_back.error()},
-            });
-            continue;
-        }
-        auto final_revision = core::observe_local_source_revision(record.source_raw_path);
-        if (!final_revision || *final_revision != *candidate_revision) {
-            const auto issue =
-                !final_revision
-                    ? final_revision.error()
-                    : operation_error(core::ErrorCode::conflict,
-                                      "metadata source changed during recovery state commit",
-                                      record.source_raw_path, record.id);
-            auto terminal =
-                record_terminal_failure(journal, record, record.state, record.prepared_revision,
-                                        *candidate_revision, issue, false);
-            if (!terminal) {
-                return std::unexpected(std::move(terminal.error()));
-            }
-            results.push_back({.journal_id = record.id,
-                               .outcome = MetadataRecoveryOutcome::needs_reconciliation,
-                               .issue = issue});
-            continue;
-        }
-        if (record.state == State::prepared) {
-            auto published_transition =
-                transition(journal, record, State::prepared, State::published,
-                           record.prepared_revision, *candidate_revision);
-            if (!published_transition) {
-                return std::unexpected(std::move(published_transition.error()));
-            }
-            record.state = State::published;
-            record.published_revision = candidate_revision;
-        }
-        auto completed = transition(journal, record, State::published, State::complete,
-                                    record.prepared_revision, *candidate_revision);
-        if (!completed) {
-            return std::unexpected(std::move(completed.error()));
-        }
-        results.push_back({.journal_id = record.id,
-                           .outcome = MetadataRecoveryOutcome::completed,
-                           .issue = std::nullopt});
+        results.push_back(std::move(*recovered));
     }
 
     auto backups = journal.load_backups();
@@ -4052,7 +3725,7 @@ core::Result<void> release_metadata_backup(const core::StableId& journal_id,
                                         BackupState::needs_reconciliation, std::nullopt, issue);
         return std::unexpected(marked ? issue : std::move(marked.error()));
     }
-    std::optional<Descriptor> locked_backup;
+    std::optional<core::FileDescriptor> locked_backup;
     if (*observed) {
         auto locked = open_and_lock_file(record.backup_raw_path, cancellation,
                                          record.source_raw_path, journal_id);

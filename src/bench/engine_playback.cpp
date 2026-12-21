@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 #include "bench/engine_playback.hpp"
+#include "bench/catalogue_source.hpp"
 
+#include "bench/list_requests.hpp"
+#include "trackknife/engine/playback_methods.hpp"
+#include "trackknife/formats/cue_sheet.hpp"
+#include "trackknife/output/source_wire.hpp"
 #include "trackknife/protocol/message.hpp"
 #include "trackknife/protocol/version.hpp"
 
@@ -306,9 +311,12 @@ std::unique_ptr<protocol::Client> EnginePlayback::handshake() {
     });
 
     // Asked once, so the workspace is correct before the first event arrives.
-    if (auto answer = client->call("playback.state")) {
-        adopt(*answer);
+    auto snapshot = client->call("playback.state", protocol::Json{{"playback", playback_}});
+    if (!snapshot && playback_ != "main" && snapshot.error().code == core::ErrorCode::not_found) {
+        snapshot = client->call("playback.state");
     }
+    if (snapshot)
+        adopt(*snapshot, true);
     if (auto answer = client->call("outputs.list")) {
         adoptOutputs(*answer);
     }
@@ -383,11 +391,15 @@ void EnginePlayback::request(const QString& method, protocol::Json params, Answe
         return;
     }
     const QPointer self{this};
+    const bool targeted = protocol::targets_playback(method.toStdString());
+    if (targeted)
+        params["playback"] = playback_;
+    const auto target = targeted ? playback_ : std::string{};
     if (settles) {
         ++in_flight_;
     }
     static_cast<void>(QtConcurrent::run(&pool_, [self, this, method, params = std::move(params),
-                                                 answer = std::move(answer), settles] {
+                                                 answer = std::move(answer), settles, target] {
         if (!self || client_ == nullptr) {
             if (settles) {
                 --in_flight_;
@@ -400,10 +412,12 @@ void EnginePlayback::request(const QString& method, protocol::Json params, Answe
         }
         QMetaObject::invokeMethod(
             self,
-            [self, answer, result = std::move(result), settles] {
+            [self, answer, result = std::move(result), settles, target] {
                 if (!self) {
                     return;
                 }
+                if (!target.empty() && target != self->playback_)
+                    return;
                 answer(result);
                 // A state skipped while this was on its way is looked at
                 // again now.
@@ -475,65 +489,40 @@ void EnginePlayback::nowPlaying(NowPlayingAnswer answer) {
             });
 }
 
+namespace {
+std::optional<LocalTrackRow> queue_row(const protocol::Json& value) {
+    auto entry = engine::queue_entry_from_json(value);
+    if (!entry || entry->source.empty()) {
+        return std::nullopt;
+    }
+    LocalTrackRow row;
+    row.entry_id = entry->entry_id;
+    row.raw_path = std::move(entry->source.raw_path);
+    row.selection = entry->source.selection;
+    row.segment = entry->source.segment;
+    row.title = std::move(entry->title);
+    row.album_artist = std::move(entry->group.album_artist);
+    row.artist = std::move(entry->group.artist);
+    row.album = std::move(entry->group.album);
+    row.date = std::move(entry->group.date);
+    if (entry->duration_ms && *entry->duration_ms >= 0) {
+        row.duration_ms = entry->duration_ms;
+    }
+    return row;
+}
+} // namespace
+
 std::vector<LocalTrackRow> EnginePlayback::queueRows(const protocol::Json& answer) {
-    if (!answer.contains("entries")) {
+    const auto entries = answer.find("entries");
+    if (entries == answer.end() || !entries->is_array()) {
         return {};
     }
     std::vector<LocalTrackRow> rows;
-    for (const auto& item : answer.at("entries")) {
-        auto decoded = protocol::decode_raw_path(item.value("path", std::string{}));
-        if (!decoded) {
-            continue;
+    rows.reserve(entries->size());
+    for (const auto& item : *entries) {
+        if (auto row = queue_row(item)) {
+            rows.push_back(std::move(*row));
         }
-        LocalTrackRow row;
-        row.raw_path = std::move(*decoded);
-        // The engine's identity, not a fresh one: the entry the engine says it
-        // is playing has to be findable in this list.
-        if (const auto identity = item.find("entry");
-            identity != item.end() && identity->is_string()) {
-            if (auto parsed = core::StableId::parse(identity->get<std::string>())) {
-                row.entry_id = *parsed;
-            }
-        }
-        // Its tags as the engine holds them -- given by whoever queued it --
-        // so a list made from the queue is not a list of filenames, and
-        // handed back it does not strip them.
-        row.title = item.value("title", std::string{});
-        if (const auto group = item.find("group"); group != item.end() && group->is_object()) {
-            row.album_artist = group->value("album_artist", std::string{});
-            row.artist = group->value("artist", std::string{});
-            row.album = group->value("album", std::string{});
-            row.date = group->value("date", std::string{});
-        }
-        if (const auto duration = item.find("duration_ms");
-            duration != item.end() && duration->is_number_integer()) {
-            const auto value = duration->get<std::int64_t>();
-            if (value >= 0) {
-                row.duration_ms = value;
-            }
-        }
-        if (const auto selection = item.find("selection");
-            selection != item.end() && selection->is_object()) {
-            if (const auto stream = selection->find("stream_index");
-                stream != selection->end() && stream->is_number_integer()) {
-                row.selection.stream_index = stream->get<int>();
-            }
-            if (const auto subsong = selection->find("subsong_index");
-                subsong != selection->end() && subsong->is_number_integer()) {
-                row.selection.subsong_index = subsong->get<int>();
-            }
-        }
-        if (const auto segment = item.find("segment");
-            segment != item.end() && segment->is_object()) {
-            formats::SampleRange range;
-            range.start_sample = segment->value("start_sample", std::int64_t{0});
-            if (const auto end = segment->find("end_sample");
-                end != segment->end() && end->is_number_integer()) {
-                range.end_sample = end->get<std::int64_t>();
-            }
-            row.segment = range;
-        }
-        rows.push_back(std::move(row));
     }
     return rows;
 }
@@ -547,8 +536,17 @@ EnginePlayback::~EnginePlayback() {
     }
 }
 
-void EnginePlayback::adopt(const protocol::Json& payload) {
+void EnginePlayback::adopt(const protocol::Json& payload, bool switching) {
     const std::lock_guard guard{mutex_};
+    const auto id = payload.value("playback", std::string{"main"});
+    if (id != playback_) {
+        if (!switching)
+            return;
+        playback_ = id;
+        sequence_ = 0;
+        for (auto& output : state_.outputs)
+            output.selected = output.playback == id;
+    }
     // An engine from before sequences has none, and every state is taken.
     if (const auto sequence = payload.find("sequence");
         sequence != payload.end() && sequence->is_number_integer()) {
@@ -584,11 +582,7 @@ void EnginePlayback::adopt(const protocol::Json& payload) {
                           ? QString::fromStdString(payload.at("consumed").get<std::string>())
                           : QString{};
     if (const auto modes = payload.find("modes"); modes != payload.end() && modes->is_object()) {
-        state_.modes.repeat = modes->value("repeat", false);
-        state_.modes.random = modes->value("random", false);
-        state_.modes.album_random = modes->value("album_random", false);
-        state_.modes.single = audio::mode_state_from_int(modes->value("single", 0));
-        state_.modes.consume = audio::mode_state_from_int(modes->value("consume", 0));
+        state_.modes = engine::modes_from_json(*modes);
     }
     state_.output_target.reset();
     state_.default_output.reset();
@@ -657,38 +651,54 @@ void EnginePlayback::adoptOutputs(const protocol::Json& payload) {
                 .local = output.value("local", false),
                 .online = output.value("online", false),
                 .selected = output.value("selected", false),
-                .icon = output.value("icon", std::string{})});
+                .icon = output.value("icon", std::string{}),
+                .playback = output.value("playback", std::string{}),
+                .stamp = output.value("stamp", std::string{}),
+                .track = output.value("track", std::string{}),
+                .status = output.value("status", std::string{}),
+                .occupied = output.value("occupied", false)});
         }
     }
     const std::lock_guard guard{mutex_};
+    for (auto& output : outputs)
+        if (!output.playback.empty())
+            output.selected = output.playback == playback_;
     state_.outputs = std::move(outputs);
 }
 
-void EnginePlayback::selectOutput(const std::string& id) {
-    if (!client_) {
+void EnginePlayback::selectOutput(const std::string& id, bool control, const std::string& source,
+                                  const std::string& destination) {
+    if (!client_ || switching_)
         return;
-    }
-    // Not through send(): the answer is no state document. The outputs and
-    // the playback state are asked for after, so the menu and the transport
-    // are right without waiting for the events.
+    switching_ = true;
+    protocol::Json params{{"id", id}, {"playback", playback_}};
+    if (!source.empty())
+        params["source"] = source;
+    if (!destination.empty())
+        params["destination"] = destination;
     const QPointer self{this};
-    static_cast<void>(QtConcurrent::run(&pool_, [self, this, id] {
-        if (!self || client_ == nullptr) {
+    static_cast<void>(QtConcurrent::run(&pool_, [self, this, params = std::move(params), control] {
+        if (!self || !client_)
             return;
-        }
-        static_cast<void>(client_->call("outputs.select", protocol::Json{{"id", id}}));
-        if (auto listed = client_->call("outputs.list")) {
-            adoptOutputs(*listed);
-        }
-        if (auto state = client_->call("playback.state")) {
-            adopt(*state);
-        }
+        auto result = client_->call(control ? "outputs.control" : "outputs.select", params);
+        if (result)
+            result = client_->call("playback.state",
+                                   protocol::Json{{"playback", result->at("playback")}});
+        auto listed = client_->call("outputs.list");
         QMetaObject::invokeMethod(
-            self,
-            [self] {
-                if (self) {
-                    emit self->changed();
-                }
+            this,
+            [this, result = std::move(result), listed = std::move(listed)] {
+                switching_ = false;
+                const auto before = playback_;
+                if (listed)
+                    adoptOutputs(*listed);
+                if (result)
+                    adopt(*result, true);
+                else
+                    emit failed(QString::fromStdString(result.error().message));
+                if (before != playback_)
+                    emit playbackSwitched();
+                emit changed();
             },
             Qt::QueuedConnection);
     }));
@@ -706,7 +716,7 @@ void EnginePlayback::send(const QString& method, protocol::Json params) {
 }
 
 void EnginePlayback::send(std::vector<std::pair<QString, protocol::Json>> calls) {
-    if (!client_ || calls.empty()) {
+    if (!client_ || calls.empty() || switching_) {
         return;
     }
     // Off the UI thread: a call blocks on a round trip, and a transport
@@ -717,6 +727,14 @@ void EnginePlayback::send(std::vector<std::pair<QString, protocol::Json>> calls)
     // A sequence travels as one task rather than as several, so nothing can be
     // interleaved between a queue and the play that names it.
     const QPointer self{this};
+    const auto before = state();
+    for (auto& [method, params] : calls) {
+        params["playback"] = playback_;
+        if ((method == QStringLiteral("playback.replace_queue") ||
+             method == QStringLiteral("list.play")) &&
+            before.queue_size == 0 && before.requests == 0 && before.entry.isEmpty() && !settling())
+            params["require_empty"] = true;
+    }
     ++in_flight_;
     static_cast<void>(QtConcurrent::run(&pool_, [self, this, calls = std::move(calls)] {
         if (!self || client_ == nullptr) {
@@ -742,7 +760,7 @@ void EnginePlayback::send(std::vector<std::pair<QString, protocol::Json>> calls)
                         },
                         Qt::QueuedConnection);
                 }
-                continue;
+                break;
             }
             // Only a state is taken as one: list.play answers what it
             // started, and the state asked for after it says the rest.
@@ -782,55 +800,38 @@ void EnginePlayback::send(std::vector<std::pair<QString, protocol::Json>> calls)
 }
 
 std::optional<LocalTrackRow> EnginePlayback::rowOfEntry(const protocol::Json& entry) {
-    if (!entry.is_object()) {
+    if (!entry.contains("entry")) {
         return std::nullopt;
     }
-    auto path = protocol::decode_raw_path(entry.value("path", std::string{}));
-    const auto identity = core::StableId::parse(entry.value("entry", std::string{}));
-    if (!path || path->empty() || !identity) {
-        return std::nullopt;
+    auto row = queue_row(entry);
+    if (row) {
+        // Up Next displays the title the engine holds without another probe.
+        row->probed = !row->title.empty();
     }
-    LocalTrackRow row;
-    row.entry_id = *identity;
-    row.raw_path = std::move(*path);
-    row.title = entry.value("title", std::string{});
-    if (const auto duration = entry.value("duration_ms", std::int64_t{-1}); duration >= 0) {
-        row.duration_ms = duration;
-    }
-    if (const auto group = entry.find("group"); group != entry.end() && group->is_object()) {
-        row.album_artist = group->value("album_artist", std::string{});
-        row.artist = group->value("artist", std::string{});
-        row.album = group->value("album", std::string{});
-        row.date = group->value("date", std::string{});
-    }
-    if (const auto selection = entry.find("selection");
-        selection != entry.end() && selection->is_object()) {
-        if (const auto stream = selection->find("stream_index");
-            stream != selection->end() && stream->is_number_integer()) {
-            row.selection.stream_index = stream->get<int>();
-        }
-        if (const auto subsong = selection->find("subsong_index");
-            subsong != selection->end() && subsong->is_number_integer()) {
-            row.selection.subsong_index = subsong->get<int>();
-        }
-    }
-    if (const auto segment = entry.find("segment");
-        segment != entry.end() && segment->is_object()) {
-        formats::SampleRange range;
-        range.start_sample = segment->value("start_sample", std::int64_t{0});
-        if (const auto end = segment->find("end_sample");
-            end != segment->end() && end->is_number_integer()) {
-            range.end_sample = end->get<std::int64_t>();
-        }
-        row.segment = range;
-    }
-    // Shown by what the engine was told; read no further.
-    row.probed = !row.title.empty();
     return row;
 }
 
-protocol::Json EnginePlayback::entryJson(const LocalTrackRow& row,
-                                         const std::optional<formats::ReplayGainInfo>& gain) {
+std::optional<formats::ReplayGainInfo> cueReplayGain(const LocalTrackRow& row) {
+    if (!row.logical_reference || !row.logical_reference->starts_with("cue-v1")) {
+        return std::nullopt;
+    }
+    return formats::cue_replay_gain([&row](std::string_view name) -> std::string_view {
+        const auto canonical = metadata::canonicalize_field_name(name);
+        for (auto field = row.metadata.fields.rbegin(); field != row.metadata.fields.rend();
+             ++field) {
+            if (field->provenance == metadata::FieldProvenance::segment &&
+                field->canonical_name == canonical && !field->values.empty()) {
+                return field->values.back();
+            }
+        }
+        return "";
+    });
+}
+
+namespace {
+enum class QueueForm : std::uint8_t { entry, edit };
+
+protocol::Json queue_item(const LocalTrackRow& row, QueueForm form) {
     protocol::Json item = protocol::Json::object();
     item["path"] = protocol::encode_raw_path(row.raw_path);
     // The row's own identity, so the engine's queue and this
@@ -847,58 +848,42 @@ protocol::Json EnginePlayback::entryJson(const LocalTrackRow& row,
     // units. Sent because its queue is paths and this is a tagging decision
     // the client has already made.
     if (!row.album.empty() || !row.album_artist.empty() || !row.artist.empty()) {
-        protocol::Json group = protocol::Json::object();
+        // Edits carry the same album fields directly on the item.
+        auto& group = form == QueueForm::entry ? item["group"] : item;
         group["album_artist"] = row.album_artist;
         group["artist"] = row.artist;
         group["album"] = row.album;
         group["date"] = row.date;
-        item["group"] = std::move(group);
     }
-    // Which audio in the container, and which range of it. A CUE album is one
-    // file and many segments, so an entry without these plays the whole file
-    // from the start.
+    constexpr auto compact = output::MissingFields::omit;
     if (row.selection.stream_index || row.selection.subsong_index) {
-        protocol::Json selection = protocol::Json::object();
-        if (row.selection.stream_index) {
-            selection["stream_index"] = *row.selection.stream_index;
-        }
-        if (row.selection.subsong_index) {
-            selection["subsong_index"] = *row.selection.subsong_index;
-        }
-        item["selection"] = std::move(selection);
+        item["selection"] = output::selection_json(row.selection, compact);
     }
     if (row.segment) {
-        protocol::Json segment = protocol::Json::object();
-        segment["start_sample"] = row.segment->start_sample;
-        if (row.segment->end_sample) {
-            segment["end_sample"] = *row.segment->end_sample;
-        }
-        item["segment"] = std::move(segment);
+        item["segment"] = output::segment_json(*row.segment, compact);
     }
-    if (gain) {
-        protocol::Json rendered = protocol::Json::object();
-        const auto number = [&rendered](const char* member, const std::optional<double>& value) {
-            if (value) {
-                rendered[member] = *value;
-            }
-        };
-        number("track_gain_db", gain->track_gain_db);
-        number("track_peak", gain->track_peak);
-        number("album_gain_db", gain->album_gain_db);
-        number("album_peak", gain->album_peak);
-        item["replay_gain"] = std::move(rendered);
+    if (const auto gain = cueReplayGain(row)) {
+        item["replay_gain"] = output::gain_json(*gain, compact);
     }
     return item;
 }
 
-void EnginePlayback::setRequests(const std::vector<LocalTrackRow>& rows,
-                                 const std::vector<std::optional<formats::ReplayGainInfo>>& gains) {
+void add_queue_call(std::vector<std::pair<QString, protocol::Json>>& calls, const QString& method,
+                    protocol::Json params, const QString& list) {
+    if (!list.isEmpty()) {
+        params["list"] = list.toStdString();
+    }
+    calls.emplace_back(method, std::move(params));
+}
+
+} // namespace
+
+void EnginePlayback::setRequests(const audio::RequestQueue<LocalTrackRow>& requests) {
     auto entries = protocol::Json::array();
     auto identities = protocol::Json::array();
-    for (std::size_t index = 0; index < rows.size(); ++index) {
-        entries.push_back(
-            entryJson(rows[index], index < gains.size() ? gains[index] : std::nullopt));
-        identities.push_back(rows[index].entry_id.to_string());
+    for (const auto& entry : requests.pending()) {
+        entries.push_back(queue_item(entry.source, QueueForm::entry));
+        identities.push_back(entry.source.entry_id.to_string());
     }
     // Enqueue first: a request names an entry the engine holds, and up-next
     // can carry a track that was never in the playing list. The two travel as
@@ -911,189 +896,80 @@ void EnginePlayback::setRequests(const std::vector<LocalTrackRow>& rows,
     send(std::move(calls));
 }
 
-namespace {
-
-// A queue entry as list.edit's items have it -- the group's fields
-// on the item itself -- for playback.edit_queue.
-[[nodiscard]] protocol::Json listItemOf(protocol::Json entry) {
-    if (const auto group = entry.find("group"); group != entry.end() && group->is_object()) {
-        for (const auto* key : {"album_artist", "artist", "album", "date"}) {
-            if (const auto value = group->find(key); value != group->end()) {
-                entry[key] = *value;
-            }
-        }
-        entry.erase("group");
-    }
-    return entry;
-}
-
-// Within the line an engine takes (a megabyte), as the list sync's batches.
-constexpr std::size_t queue_part_bytes = 256U * 1024U;
-
-} // namespace
-
 std::vector<std::pair<QString, protocol::Json>>
-EnginePlayback::queueCalls(const std::vector<LocalTrackRow>& rows,
-                           const std::vector<std::optional<formats::ReplayGainInfo>>& overrides,
-                           const QString& list) const {
-    std::vector<protocol::Json> entries;
-    entries.reserve(rows.size());
-    for (std::size_t index = 0; index < rows.size(); ++index) {
-        entries.push_back(
-            entryJson(rows[index], index < overrides.size() ? overrides[index] : std::nullopt));
-    }
+EnginePlayback::queueCalls(const std::vector<LocalTrackRow>& rows, const QString& list) const {
     std::vector<std::pair<QString, protocol::Json>> calls;
-    const auto with_list = [&list](protocol::Json params) {
-        if (!list.isEmpty()) {
-            params["list"] = list.toStdString();
+    // The first request replaces the queue, even when the new queue is empty.
+    std::size_t first = 0;
+    do {
+        auto items = list_batch(first, rows.size(), [&](std::size_t index) {
+            return queue_item(rows[index], first == 0 ? QueueForm::entry : QueueForm::edit);
+        });
+        const auto count = items.size();
+        protocol::Json params;
+        if (first == 0) {
+            params["entries"] = std::move(items);
+            add_queue_call(calls, QStringLiteral("playback.replace_queue"), std::move(params),
+                           list);
+        } else {
+            auto& insert = params["edits"][0];
+            insert["after"] = rows[first - 1].entry_id.to_string();
+            insert["insert"] = std::move(items);
+            add_queue_call(calls, QStringLiteral("playback.edit_queue"), std::move(params), list);
         }
-        return params;
-    };
-    // In parts, each within a line: the first replaces the queue,
-    // each after it is inserted after the last entry so far.
-    auto part = protocol::Json::array();
-    std::size_t bytes = 0U;
-    std::string after;
-    bool first = true;
-    const auto flush = [&] {
-        if (first) {
-            calls.emplace_back(QStringLiteral("playback.replace_queue"),
-                               with_list(protocol::Json{{"entries", std::move(part)}}));
-            first = false;
-        } else if (!part.empty()) {
-            protocol::Json insert{{"insert", std::move(part)}, {"after", after}};
-            calls.emplace_back(
-                QStringLiteral("playback.edit_queue"),
-                with_list(protocol::Json{{"edits", protocol::Json::array({std::move(insert)})}}));
-        }
-        part = protocol::Json::array();
-        bytes = 0U;
-    };
-    for (auto& entry : entries) {
-        auto item = first ? std::move(entry) : listItemOf(std::move(entry));
-        const auto size = item.dump().size();
-        if (!part.empty() && bytes + size > queue_part_bytes) {
-            const auto last = part.back().value("entry", std::string{});
-            flush();
-            after = last;
-            item = listItemOf(std::move(item));
-        }
-        bytes += size;
-        part.push_back(std::move(item));
-    }
-    flush();
+        first += count;
+    } while (first < rows.size());
     return calls;
 }
 
 std::size_t EnginePlayback::queuePrint(const LocalTrackRow& row) {
-    std::string print = row.raw_path;
-    print += '\0';
-    if (row.segment) {
-        print += std::to_string(row.segment->start_sample) + ":" +
-                 (row.segment->end_sample ? std::to_string(*row.segment->end_sample) : "");
+    const auto source = entry_fingerprint(
+        row.raw_path, row.segment ? std::optional{row.segment->start_sample} : std::nullopt,
+        row.segment ? row.segment->end_sample : std::nullopt, row.selection.stream_index,
+        row.selection.subsong_index);
+    if (const auto gain = cueReplayGain(row)) {
+        return entry_fingerprint(source, gain->track_gain_db, gain->track_peak, gain->album_gain_db,
+                                 gain->album_peak);
     }
-    print += '\0';
-    print += std::to_string(row.selection.stream_index.value_or(-1)) + ":" +
-             std::to_string(row.selection.subsong_index.value_or(-1));
-    return std::hash<std::string>{}(print);
+    return source;
+}
+
+std::vector<persistence::ListEntryPrint>
+EnginePlayback::queuePrints(const std::vector<LocalTrackRow>& rows) {
+    std::vector<persistence::ListEntryPrint> prints;
+    prints.reserve(rows.size());
+    for (const auto& row : rows) {
+        prints.push_back({.entry = row.entry_id, .print = queuePrint(row)});
+    }
+    return prints;
 }
 
 std::vector<std::pair<QString, protocol::Json>>
 EnginePlayback::editQueueCalls(const std::vector<persistence::ListEntryPrint>& before,
-                               const std::vector<LocalTrackRow>& rows,
-                               const std::vector<std::optional<formats::ReplayGainInfo>>& overrides,
-                               const QString& list) const {
-    using persistence::ListEdit;
-    std::vector<persistence::ListEntryPrint> wanted;
-    wanted.reserve(rows.size());
-    for (const auto& row : rows) {
-        wanted.push_back({.entry = row.entry_id, .print = queuePrint(row)});
-    }
+                               const std::vector<LocalTrackRow>& rows, const QString& list) const {
+    const auto wanted = queuePrints(rows);
     const auto plan = persistence::plan_list_edits(before, wanted);
     std::vector<std::pair<QString, protocol::Json>> calls;
-    auto edits = protocol::Json::array();
-    std::size_t bytes = 0U;
-    const auto send = [&] {
-        if (edits.empty()) {
-            return;
-        }
-        protocol::Json params{{"edits", std::move(edits)}};
-        if (!list.isEmpty()) {
-            params["list"] = list.toStdString();
-        }
-        calls.emplace_back(QStringLiteral("playback.edit_queue"), std::move(params));
-        edits = protocol::Json::array();
-        bytes = 0U;
-    };
-    const auto kind_of = [](const ListEdit::Kind kind) {
-        switch (kind) {
-        case ListEdit::Kind::remove:
-            return "remove";
-        case ListEdit::Kind::insert:
-            return "insert";
-        case ListEdit::Kind::move:
-            return "move";
-        case ListEdit::Kind::update:
-            return "update";
-        }
-        return "remove";
-    };
-    for (const auto& planned : plan) {
-        const bool placed =
-            planned.kind == ListEdit::Kind::insert || planned.kind == ListEdit::Kind::move;
-        // A run cut in parts goes on after the last of the part before.
-        auto after = planned.after;
-        auto part = protocol::Json::array();
-        std::optional<core::StableId> last;
-        const auto close_part = [&] {
-            if (part.empty()) {
-                return;
-            }
-            protocol::Json op{{kind_of(planned.kind), std::move(part)}};
-            if (placed) {
-                op["after"] = after ? protocol::Json(after->to_string()) : protocol::Json(nullptr);
-            }
-            edits.push_back(std::move(op));
-            part = protocol::Json::array();
-            after = last;
-        };
-        const auto add = [&](protocol::Json value, const core::StableId& entry) {
-            const auto size = value.dump().size() + 1U;
-            if (bytes + size > queue_part_bytes && (bytes > 0U || !part.empty())) {
-                close_part();
-                send();
-            }
-            bytes += size;
-            part.push_back(std::move(value));
-            last = entry;
-        };
-        for (const auto& entry : planned.entries) {
-            add(entry.to_string(), entry);
-        }
-        for (const auto index : planned.rows) {
-            add(listItemOf(entryJson(rows[index],
-                                     index < overrides.size() ? overrides[index] : std::nullopt)),
-                rows[index].entry_id);
-        }
-        close_part();
+    EditCursor cursor;
+    while (cursor.operation < plan.size()) {
+        protocol::Json params;
+        params["edits"] = cursor.take(plan, wanted, [&](std::size_t index) {
+            return queue_item(rows[index], QueueForm::edit);
+        });
+        add_queue_call(calls, QStringLiteral("playback.edit_queue"), std::move(params), list);
     }
-    send();
     return calls;
 }
 
 void EnginePlayback::editQueue(const std::vector<persistence::ListEntryPrint>& before,
-                               const std::vector<LocalTrackRow>& rows,
-                               const std::vector<std::optional<formats::ReplayGainInfo>>& overrides,
-                               const QString& list) {
-    if (auto calls = editQueueCalls(before, rows, overrides, list); !calls.empty()) {
+                               const std::vector<LocalTrackRow>& rows, const QString& list) {
+    if (auto calls = editQueueCalls(before, rows, list); !calls.empty()) {
         send(std::move(calls));
     }
 }
 
-void EnginePlayback::replaceQueue(
-    const std::vector<LocalTrackRow>& rows,
-    const std::vector<std::optional<formats::ReplayGainInfo>>& overrides, const QString& list) {
-    send(queueCalls(rows, overrides, list));
+void EnginePlayback::replaceQueue(const std::vector<LocalTrackRow>& rows, const QString& list) {
+    send(queueCalls(rows, list));
 }
 
 QHash<QString, EnginePlayback::Continuation>
@@ -1294,10 +1170,9 @@ void EnginePlayback::pickDynamic(const DynamicPlaylistDefinition& rule,
         }));
 }
 
-void EnginePlayback::play(const std::vector<LocalTrackRow>& rows,
-                          const std::vector<std::optional<formats::ReplayGainInfo>>& overrides,
-                          const core::StableId& entry, const QString& list) {
-    auto calls = queueCalls(rows, overrides, list);
+void EnginePlayback::play(const std::vector<LocalTrackRow>& rows, const core::StableId& entry,
+                          const QString& list) {
+    auto calls = queueCalls(rows, list);
     calls.emplace_back(QStringLiteral("playback.play"),
                        protocol::Json{{"entry", entry.to_string()}});
     send(std::move(calls));
@@ -1350,12 +1225,7 @@ void EnginePlayback::setVolume(const int percent) {
 }
 
 void EnginePlayback::setModes(const audio::PlaybackModes& modes) {
-    send(QStringLiteral("playback.set_modes"),
-         protocol::Json{{"repeat", modes.repeat},
-                        {"random", modes.random},
-                        {"album_random", modes.album_random},
-                        {"single", static_cast<int>(modes.single)},
-                        {"consume", static_cast<int>(modes.consume)}});
+    send(QStringLiteral("playback.set_modes"), engine::to_json(modes));
 }
 
 void EnginePlayback::setReplayGain(const audio::ReplayGainMode mode,

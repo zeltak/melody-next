@@ -131,18 +131,18 @@ void groupsEveryIntentAndReportsLogicalConflicts() {
     CHECK(patches.remove_field(extended, 2U, date).has_value());
 
     std::unordered_map<std::string, int> reads;
-    const auto planned = trackknife::metadata::build_metadata_write_plan(
-        extended, patches,
-        [&reads](const std::string& path, const trackknife::core::CancellationToken&) {
-            ++reads[path];
-            if (path == "/music/shared.flac") {
-                return trackknife::core::Result<trackknife::metadata::LocalMetadataRead>{
-                    read(path, revision(11U),
-                         {field("TITLE", {"Physical title"}), field("TRACKNUMBER", {"1"})})};
-            }
+    const auto reader = [&reads](const std::string& path,
+                                 const trackknife::core::CancellationToken&) {
+        ++reads[path];
+        if (path == "/music/shared.flac") {
             return trackknife::core::Result<trackknife::metadata::LocalMetadataRead>{
-                read(path, revision(12U), {field("DATE", {"2024"})})};
-        });
+                read(path, revision(11U),
+                     {field("TITLE", {"Physical title"}), field("TRACKNUMBER", {"1"})})};
+        }
+        return trackknife::core::Result<trackknife::metadata::LocalMetadataRead>{
+            read(path, revision(12U), {field("DATE", {"2024"})})};
+    };
+    const auto planned = trackknife::metadata::build_metadata_write_plan(extended, patches, reader);
     CHECK(planned.has_value());
     if (!planned) {
         return;
@@ -151,6 +151,19 @@ void groupsEveryIntentAndReportsLogicalConflicts() {
     CHECK(planned->sources.size() == 2U);
     CHECK(reads["/music/shared.flac"] == 1);
     CHECK(reads["/music/other.flac"] == 1);
+
+    auto access = trackknife::metadata::local_metadata_file_access();
+    bool batched = false;
+    access.read_many = [&](const auto& paths, const auto& token) {
+        batched = true;
+        std::vector<trackknife::core::Result<trackknife::metadata::LocalMetadataRead>> results;
+        for (const auto& path : paths) {
+            results.push_back(reader(path, token));
+        }
+        return results;
+    };
+    const auto remote = trackknife::metadata::build_metadata_write_plan(extended, patches, access);
+    CHECK(batched && remote && *remote == *planned);
 
     const auto& shared = planned->sources[0];
     CHECK(shared.raw_path == "/music/shared.flac");
@@ -457,8 +470,9 @@ void routesCueReplayGainIntoSheetPlans() {
         return trackknife::core::Result<LocalMetadataRead>{read(path, revision(11U), {})};
     };
 
-    auto selection = StagedMetadataSelection::create(
-        {bound_source(0U, *cue_revision), bound_source(1U, *cue_revision)});
+    auto selection = StagedMetadataSelection::create({bound_source(0U, *cue_revision),
+                                                      bound_source(1U, *cue_revision),
+                                                      bound_source(0U, *cue_revision)});
     CHECK(selection.has_value());
     if (!selection) {
         return;
@@ -497,7 +511,9 @@ void routesCueReplayGainIntoSheetPlans() {
                   sheet.tracks[0].fields.size() == 2U && sheet.tracks[1].track_index == 1U &&
                   sheet.tracks[1].fields.size() == 1U);
             CHECK(sheet.tracks.size() == 2U &&
-                  sheet.tracks[0].occurrence_indexes == std::vector<std::size_t>{0U} &&
+                  sheet.tracks[0].occurrence_indexes == (std::vector<std::size_t>{0U, 2U}) &&
+                  !sheet.tracks[0].fields.empty() &&
+                  sheet.tracks[0].fields.front().item_indexes == std::vector<std::size_t>{0U} &&
                   sheet.tracks[1].occurrence_indexes == std::vector<std::size_t>{1U});
         }
     }
@@ -518,6 +534,37 @@ void routesCueReplayGainIntoSheetPlans() {
     CHECK(unparseable && !unparseable->ready());
     CHECK(unparseable && has_cue_issue(unparseable->cue_sheets.front(),
                                        MetadataWritePlanIssueKind::unsupported_field_mapping));
+
+    // Reading the first sheet can run user code. The second sheet must
+    // still use the same snapshot even if the live draft is discarded.
+    auto other = bound_source(0U, *cue_revision);
+    other.cue_sheet->raw_cue_path = (root / "second.cue").native();
+    auto two = StagedMetadataSelection::create({bound_source(0U, *cue_revision), other});
+    CHECK(two.has_value());
+    if (two) {
+        const auto gain =
+            two->ensure_missing_field("REPLAYGAIN_TRACK_GAIN", "REPLAYGAIN_TRACK_GAIN");
+        CHECK(gain.has_value());
+        StagedMetadataPatchSet live;
+        CHECK(gain && live.replace_values(*two, 0U, *gain, {"1 dB"}).value_or(false));
+        CHECK(gain && live.replace_values(*two, 1U, *gain, {"2 dB"}).value_or(false));
+        const auto snapshot = build_metadata_write_plan(*two, live,
+                                                        MetadataFileAccess{
+                                                            .read = reader,
+                                                            .revision =
+                                                                [&](const std::string&) {
+                                                                    live.clear();
+                                                                    return cue_revision;
+                                                                },
+                                                            .read_many = {},
+                                                        });
+        CHECK(live.empty());
+        CHECK(snapshot && snapshot->ready() && snapshot->cue_sheets.size() == 2U &&
+              snapshot->cue_sheets.back().tracks.size() == 1U &&
+              snapshot->cue_sheets.back().tracks.front().fields.size() == 1U &&
+              snapshot->cue_sheets.back().tracks.front().fields.front().values ==
+                  std::vector<std::string>{"2 dB"});
+    }
 
     // A sheet that changed since capture blocks with source_changed.
     auto stale_revision = *cue_revision;
@@ -594,7 +641,7 @@ void routesNonCueLogicalLoudnessIntoSidecarPlans() {
         return trackknife::core::Result<LocalMetadataRead>{read(path, revision(11U), {})};
     };
     auto selection = StagedMetadataSelection::create(
-        {chapter_source(0, 44'100), chapter_source(44'100, 88'200)});
+        {chapter_source(0, 44'100), chapter_source(44'100, 88'200), chapter_source(0, 44'100)});
     CHECK(selection.has_value());
     if (!selection) {
         return;
@@ -628,7 +675,9 @@ void routesNonCueLogicalLoudnessIntoSidecarPlans() {
             CHECK(sidecar.entries.size() == 2U && sidecar.entries[0].fields.size() == 2U &&
                   sidecar.entries[1].fields.size() == 1U);
             CHECK(sidecar.entries.size() == 2U &&
-                  sidecar.entries[0].occurrence_indexes == std::vector<std::size_t>{0U} &&
+                  sidecar.entries[0].occurrence_indexes == (std::vector<std::size_t>{0U, 2U}) &&
+                  !sidecar.entries[0].fields.empty() &&
+                  sidecar.entries[0].fields.front().item_indexes == std::vector<std::size_t>{0U} &&
                   sidecar.entries[1].occurrence_indexes == std::vector<std::size_t>{1U});
         }
     }

@@ -4,7 +4,7 @@
 
 #include "trackknife/core/cancellation.hpp"
 #include "trackknife/core/result.hpp"
-#include "trackknife/engine/catalogue.hpp"
+#include "trackknife/engine/catalogue_types.hpp"
 #include "trackknife/engine/job_methods.hpp"
 #include "trackknife/engine/metadata_services.hpp"
 #include "trackknife/engine/workspace.hpp"
@@ -21,6 +21,8 @@
 #include <vector>
 
 namespace trackknife::engine {
+
+class LocalCatalogue;
 
 // Where fetched artist images are saved when library storage is enabled.
 enum class ArtistImageLocation : std::uint8_t {

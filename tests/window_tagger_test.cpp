@@ -7,13 +7,18 @@
 #include "trackknife/core/engine_state.hpp"
 #include "trackknife/persistence/list_types.hpp"
 #include "workspace/artwork_session.hpp"
+#include "workspace/preparation_planning.hpp"
 #include "workspace/sources.hpp"
 #include "workspace/startup.hpp"
 #include "workspace/tab_store.hpp"
 
 #include <QGroupBox>
 #include <QMessageBox>
+#include <QProgressBar>
+#include <QSemaphore>
 #include <sqlite3.h>
+
+#include <atomic>
 
 namespace trackknife::bench {
 
@@ -25,6 +30,11 @@ class BenchMainWindowTest::Tagger final : public window_test::Fixture {
     void aTaggerUndoesItsWriteUntilClosed();
     void metadataApplyCancellationPreservesDraftForFreshPreview();
     void theTaggerOpensOnCachedTagsAndReadsBehind();
+    void technicalSummaryFollowsTheSelectionWhileProbing();
+    void technicalLimitAppliesToDistinctFiles();
+    void closingCancelsAnOutstandingProbe();
+    void onlyChangedMediaCanBeRereadAutomatically();
+    void coversStayWithTheirAlbum();
     void metadataRetrySkipsSavedFiles_data();
     void metadataRetrySkipsSavedFiles();
     void richMetadataValuesAndIdentitiesSurviveListRestart();
@@ -53,7 +63,7 @@ void BenchMainWindowTest::Tagger::committedMetadataRefreshesDuplicatesAndPreserv
         .album_artist = {},
         .date = {},
         .track_number = {},
-        .duration_ms = 1'000,
+        .duration_ms = 3'661'000,
         .metadata =
             metadata::MetadataDocument{
                 .fields = {field("title", "Old", metadata::FieldProvenance::embedded),
@@ -62,6 +72,9 @@ void BenchMainWindowTest::Tagger::committedMetadataRefreshesDuplicatesAndPreserv
         .source_revision = std::nullopt,
         .probed = true,
     };
+    whole.restoreSnapshotFields();
+    QVERIFY(!whole.rating_hash.empty());
+    QVERIFY(!whole.album_rating_hash.empty());
     auto cue = whole;
     cue.logical_reference = std::string{"cue-v1\0sheet\0track", 18U};
     cue.segment = formats::SampleRange{.start_sample = 0, .end_sample = 44'100};
@@ -80,7 +93,9 @@ void BenchMainWindowTest::Tagger::committedMetadataRefreshesDuplicatesAndPreserv
     QSignalSpy changes{&model, &QAbstractItemModel::dataChanged};
     const metadata::MetadataDocument committed{
         .fields = {field("title", "New", metadata::FieldProvenance::embedded),
-                   field("album", "New album", metadata::FieldProvenance::embedded)},
+                   field("album", "New album", metadata::FieldProvenance::embedded),
+                   field("year", "2006", metadata::FieldProvenance::embedded),
+                   field("track", "04", metadata::FieldProvenance::embedded)},
         .unsupported_native_objects = {},
     };
     const core::LocalSourceRevision revision{.device = 1,
@@ -88,11 +103,16 @@ void BenchMainWindowTest::Tagger::committedMetadataRefreshesDuplicatesAndPreserv
                                              .size = 3,
                                              .modification_time_seconds = 4,
                                              .modification_time_nanoseconds = 5};
-    const auto refreshed = model.applyCommittedMetadata(source, committed, revision);
-    QVERIFY(refreshed.has_value());
-    QCOMPARE(*refreshed, 2U);
+    const auto refreshed = model.applyReadMetadata({{source, {committed, revision}}});
+    QVERIFY(!refreshed.issue);
+    QCOMPARE(refreshed.visible, 2U);
     QCOMPARE(model.rows()[0].title, std::string{"New"});
     QCOMPARE(model.rows()[0].album, std::string{"New album"});
+    QCOMPARE(model.rows()[0].date, std::string{"2006"});
+    QCOMPARE(model.rows()[0].track_number, std::string{"04"});
+    QCOMPARE(model.rows()[0].rating_hash, whole.rating_hash);
+    QCOMPARE(model.rows()[0].album_rating_hash, whole.album_rating_hash);
+    QCOMPARE(model.index(0, local_length_column).data().toString(), QStringLiteral("61:01"));
     QCOMPARE(model.rows()[1].title, std::string{"CUE title"});
     QCOMPARE(model.rows()[1].album, std::string{"New album"});
     QCOMPARE(model.rows()[1].metadata.fields.back().provenance, metadata::FieldProvenance::sidecar);
@@ -103,7 +123,9 @@ void BenchMainWindowTest::Tagger::committedMetadataRefreshesDuplicatesAndPreserv
     QCOMPARE(playing.row(), 2);
     QCOMPARE(duplicate.row(), 1);
     QCOMPARE(resets.count(), 0);
-    QCOMPARE(changes.count(), 2);
+    QCOMPARE(changes.count(), 1);
+    QCOMPARE(changes.front()[0].value<QModelIndex>().row(), 0);
+    QCOMPARE(changes.front()[1].value<QModelIndex>().row(), 1);
 
     model.setCurrentSource(model.source(1), 1);
     const core::LocalSourceRevision relocated_revision{.device = 6,
@@ -130,9 +152,9 @@ void BenchMainWindowTest::Tagger::committedMetadataRefreshesDuplicatesAndPreserv
     legacy.metadata.fields = {
         field("title", "Flattened CUE", metadata::FieldProvenance::cached_snapshot)};
     model.replaceRows({legacy});
-    const auto rejected = model.applyCommittedMetadata(source, committed, revision);
-    QVERIFY(!rejected.has_value());
-    QCOMPARE(rejected.error().code, core::ErrorCode::conflict);
+    const auto rejected = model.applyReadMetadata({{source, {committed, revision}}});
+    QVERIFY(rejected.issue);
+    QCOMPARE(rejected.issue->code, core::ErrorCode::conflict);
     QCOMPARE(model.rows()[0], legacy);
 }
 
@@ -165,8 +187,9 @@ void BenchMainWindowTest::Tagger::aTaggerUndoesItsWriteUntilClosed() {
     QVERIFY(list_model != nullptr);
     QTRY_COMPARE_WITH_TIMEOUT(list_model->rowCount(), 1, 5'000);
     QTRY_VERIFY_WITH_TIMEOUT(list_model->rows().front().probed, 5'000);
-    view->selectionModel()->select(list_model->index(0, 0),
-                                   QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+    // Two occurrences, one physical write. Both must follow the write and undo.
+    list_model->appendRows({list_model->rows().front()});
+    view->selectAll();
     QTRY_VERIFY_WITH_TIMEOUT(window.localEngine().does_file_work, 10'000);
     QTRY_VERIFY(properties_action->isEnabled());
     properties_action->trigger();
@@ -181,6 +204,15 @@ void BenchMainWindowTest::Tagger::aTaggerUndoesItsWriteUntilClosed() {
         properties->findChild<QPushButton*>(QStringLiteral("bench-metadata-apply-changes"));
     auto* undo = properties->findChild<QPushButton*>(QStringLiteral("bench-metadata-undo-write"));
     QVERIFY(aggregate_model != nullptr && apply != nullptr && undo != nullptr);
+    auto* grid = aggregate_model->parent()->findChild<MetadataGridModel*>();
+    QVERIFY(grid != nullptr);
+    QCOMPARE(grid->selection().item_count(), 2U);
+    const auto both_titles = [&](const std::vector<std::string>& values) {
+        const auto& selection = grid->selection();
+        return selection.item_count() == 2U && grid->patches().empty() &&
+               selection.source(0).baseline.effective_values("title") == values &&
+               selection.source(1).baseline.effective_values("title") == values;
+    };
     QVERIFY(!undo->isVisible());
     const auto write_title = [&](const QString& title) {
         const auto row = aggregate_model->fieldRow(QStringLiteral("title"));
@@ -196,6 +228,15 @@ void BenchMainWindowTest::Tagger::aTaggerUndoesItsWriteUntilClosed() {
     QVERIFY(!properties.isNull() && properties->isVisible());
     QCOMPARE(metadata::read_local_metadata(raw_path)->document.effective_values("title"),
              (std::vector<std::string>{"Written to be undone"}));
+    QTRY_VERIFY(both_titles({"Written to be undone"}));
+    auto* session = properties->findChild<TaggerSession*>();
+    QVERIFY(session != nullptr);
+    QCOMPARE(session->selectedItems(), (std::vector<std::size_t>{0U, 1U}));
+    // Follow the selection at Undo, even though both rows refer to the
+    // same physical file and the grid gets a new baseline.
+    session->fileSelection()->setCurrentIndex(
+        grid->index(1, 0), QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+    QTRY_COMPARE(aggregate_model->selectedItemCount(), 1U);
     QCOMPARE(engine::kept_undo_copies(database).size(), 1U);
 
     // Undone: the file as it was, the row too, nothing more to undo.
@@ -206,10 +247,16 @@ void BenchMainWindowTest::Tagger::aTaggerUndoesItsWriteUntilClosed() {
     QTRY_COMPARE_WITH_TIMEOUT(list_model->rows().front().title,
                               original_title.empty() ? std::string{} : original_title.front(),
                               5'000);
+    QTRY_VERIFY(both_titles(original_title));
+    QCOMPARE(session->selectedItems(), (std::vector<std::size_t>{1U}));
+    QCOMPARE(session->fileSelection()->currentIndex().row(), 1);
+    QCOMPARE(aggregate_model->selectedItemCount(), 1U);
+    QCOMPARE(session->selectedItemCount(), 1U);
     QVERIFY(engine::kept_undo_copies(database).empty());
 
     // Written again and closed: kept no longer.
     write_title(QStringLiteral("Written and kept"));
+    QTRY_VERIFY(both_titles({"Written and kept"}));
     QCOMPARE(engine::kept_undo_copies(database).size(), 1U);
     properties->close();
     QTRY_VERIFY(properties.isNull() || !properties->isVisible());
@@ -391,6 +438,192 @@ void BenchMainWindowTest::Tagger::theTaggerOpensOnCachedTagsAndReadsBehind() {
     QTRY_VERIFY(session->canTransform());
 }
 
+void BenchMainWindowTest::Tagger::technicalSummaryFollowsTheSelectionWhileProbing() {
+    auto release = std::make_shared<QSemaphore>();
+    auto calls = std::make_shared<std::atomic_int>(0);
+    TaggerServices services;
+    services.tools.probe =
+        [release, calls](const std::string& path,
+                         const core::CancellationToken&) -> core::Result<engine::FileTechnicals> {
+        ++*calls;
+        if (path == "/album.flac") {
+            return engine::FileTechnicals{"flac", 44'100, 16, 2, 320'500, 60'000};
+        }
+        if (path == "/other.mp3") {
+            release->acquire();
+            return engine::FileTechnicals{"mp3", 48'000, 0, 2, 128'000, 3'600'000};
+        }
+        return core::fail(core::ErrorCode::io, "unreadable");
+    };
+    TaggerSession session{5,
+                          [](std::size_t item) -> std::optional<MetadataPropertiesSource> {
+                              MetadataPropertiesSource source;
+                              source.source.raw_path = item < 2    ? "/album.flac"
+                                                       : item == 2 ? "/other.mp3"
+                                                                   : "/missing";
+                              if (item == 0) {
+                                  source.audio.range = formats::SampleRange{44'100, 132'300};
+                              } else if (item == 1) {
+                                  source.audio.range = formats::SampleRange{132'300, std::nullopt};
+                              }
+                              return source;
+                          },
+                          {},
+                          std::move(services)};
+    const auto unblock = qScopeGuard([&] { release->release(); });
+    session.start();
+    QTRY_COMPARE(calls->load(), 2);
+    QVERIFY(session.technical().contains(QStringLiteral("analyzing 2…")));
+    const auto select = [&](int first, int last) {
+        auto* grid = session.gridModel();
+        session.fileSelection()->select(QItemSelection{grid->index(first, 0), grid->index(last, 0)},
+                                        QItemSelectionModel::ClearAndSelect |
+                                            QItemSelectionModel::Rows);
+    };
+    select(0, 1);
+    // Two seconds in the middle and the final 57 seconds of one physical file.
+    const auto album =
+        QStringLiteral("2 tracks · FLAC · 44100 Hz · 16 bit · 2 ch · 321 kbit/s · total 0:59");
+    QCOMPARE(session.technical(), album);
+    QSignalSpy changes{&session, &TaggerSession::technicalChanged};
+    release->release();
+    QTRY_COMPARE(calls->load(), 3);
+    QTRY_COMPARE(session.durationOf(2), std::optional<std::int64_t>{3'600'000});
+    QCOMPARE(session.technical(), album);
+    QCOMPARE(changes.size(), 0);
+
+    select(0, 2);
+    QCOMPARE(session.technical(), QStringLiteral("3 tracks · mixed codecs · mixed rates · 16 bit · "
+                                                 "2 ch · mixed bitrates · total 1:00:59"));
+    select(2, 2);
+    QCOMPARE(session.technical(), QStringLiteral("MP3 · 48000 Hz · 2 ch · 128 kbit/s · 1:00:00"));
+    session.fileSelection()->clearSelection();
+    QTRY_COMPARE(session.technical(), QStringLiteral("5 tracks · mixed codecs · mixed rates · 16 "
+                                                     "bit · 2 ch · mixed bitrates · 1 unreadable"));
+    QCOMPARE(calls->load(), 3);
+}
+
+void BenchMainWindowTest::Tagger::technicalLimitAppliesToDistinctFiles() {
+    auto calls = std::make_shared<std::atomic_int>(0);
+    TaggerServices services;
+    services.tools.probe = [calls](const std::string&, const core::CancellationToken&) {
+        ++*calls;
+        return engine::FileTechnicals{"flac", 0, 0, 0, 0, 1'000};
+    };
+    TaggerSession session{514,
+                          [](std::size_t item) -> std::optional<MetadataPropertiesSource> {
+                              MetadataPropertiesSource source;
+                              source.source.raw_path =
+                                  "/music/" + std::to_string(item == 0 ? 1 : item);
+                              return source;
+                          },
+                          {},
+                          std::move(services)};
+    session.start();
+    QTRY_COMPARE(session.technical(), QStringLiteral("514 tracks · FLAC · first 512 files"));
+    QCOMPARE(calls->load(), 512);
+    session.fileSelection()->select(session.gridModel()->index(0, 0),
+                                    QItemSelectionModel::ClearAndSelect |
+                                        QItemSelectionModel::Rows);
+    QCOMPARE(session.technical(), QStringLiteral("FLAC · 0:01"));
+    QCOMPARE(calls->load(), 512);
+}
+
+void BenchMainWindowTest::Tagger::closingCancelsAnOutstandingProbe() {
+    auto started = std::make_shared<QSemaphore>();
+    auto resume = std::make_shared<QSemaphore>();
+    auto cancelled = std::make_shared<QSemaphore>();
+    TaggerServices services;
+    services.tools.probe = [started, resume, cancelled](const auto&,
+                                                        const core::CancellationToken& token) {
+        started->release();
+        if (resume->tryAcquire(1, 5000) && token.is_cancellation_requested()) {
+            cancelled->release();
+        }
+        return engine::FileTechnicals{};
+    };
+    {
+        TaggerSession session{1,
+                              [](std::size_t) -> std::optional<MetadataPropertiesSource> {
+                                  MetadataPropertiesSource source;
+                                  source.source.raw_path = "/pending.flac";
+                                  return source;
+                              },
+                              {},
+                              std::move(services)};
+        session.start();
+        QTRY_VERIFY(started->available() > 0);
+    }
+    // A worker can take time to see the cancellation. Closing does not wait.
+    resume->release();
+    QTRY_VERIFY(cancelled->available() > 0);
+}
+
+void BenchMainWindowTest::Tagger::onlyChangedMediaCanBeRereadAutomatically() {
+    operations::PreparationPlan plan;
+    plan.operations.save_tags = true;
+    plan.metadata_context_change_count = 1U;
+    auto& tags = plan.metadata.emplace();
+    auto& source = tags.sources.emplace_back();
+    source.raw_path = "/music/changed.flac";
+    metadata::MetadataWritePlanIssue changed;
+    changed.kind = metadata::MetadataWritePlanIssueKind::source_changed;
+    source.issues = {changed, changed};
+    source.issues.emplace_back().blocking = false;
+    auto review = reviewPreparation(plan);
+    QVERIFY(!review.plan);
+    QCOMPARE(review.changed.size(), 1U);
+    QCOMPARE(review.changed.at(source.raw_path), source.raw_path);
+
+    auto& sidecar = tags.sidecars.emplace_back();
+    sidecar.raw_audio_path = "/music/other.flac";
+    sidecar.issues.push_back(changed);
+    review = reviewPreparation(plan);
+    QVERIFY(review.changed.empty());
+    QCOMPARE(review.problems.size(), 3U);
+    QCOMPARE(review.problems.back().file, QStringLiteral("/music/other.flac"));
+
+    tags.sidecars.clear();
+    plan.path_preflight.emplace().issues.emplace_back().blocking = true;
+    review = reviewPreparation(plan);
+    QVERIFY(review.changed.empty());
+    QCOMPARE(review.problems.size(), 3U);
+}
+
+void BenchMainWindowTest::Tagger::coversStayWithTheirAlbum() {
+    operations::PreparationPlan plan;
+    plan.operations.save_tags = true;
+    plan.metadata_context_change_count = 2U;
+    auto art = std::make_shared<metadata::ArtworkWritePlanSource>();
+    art->expected_media_revision.emplace();
+    art->observed_media_revision = art->expected_media_revision;
+    art->embed = false;
+    art->change.kind = metadata::ArtworkWritePlanIntentKind::add;
+    art->change.replacement.emplace();
+    art->folder_image.emplace().raw_path = "/music/album/cover.jpg";
+    auto& tags = plan.metadata.emplace();
+    tags.sources.emplace_back().artwork = art;
+    tags.sources.emplace_back().artwork = art;
+    plan.operations.move_files = true;
+    plan.output_paths.emplace().sources.emplace_back();
+    auto& paths = plan.path_preflight.emplace();
+    paths.plan = *plan.output_paths;
+    auto& move = paths.sources.emplace_back();
+    move.planned.source_raw_path = "/music/album/track.flac";
+    auto review = reviewPreparation(plan);
+    QVERIFY(review.plan);
+    QCOMPARE(review.covers.size(), 1U);
+    QCOMPARE(review.covers.front().front(), QStringLiteral("/music/album/cover.jpg"));
+
+    move.publication = operations::OutputPathPublicationKind::same_filesystem_rename;
+    review = reviewPreparation(plan);
+    QVERIFY(!review.plan && review.moving_from_cover_folder);
+    art->folder_image->raw_path = "/music/sorted/cover.jpg";
+    review = reviewPreparation(plan);
+    QVERIFY(review.plan);
+    QCOMPARE(review.covers.front().front(), QStringLiteral("/music/sorted/cover.jpg"));
+}
+
 void BenchMainWindowTest::Tagger::metadataRetrySkipsSavedFiles_data() {
     QTest::addColumn<bool>("change_source");
     QTest::addColumn<bool>("stopped");
@@ -417,6 +650,8 @@ void BenchMainWindowTest::Tagger::metadataRetrySkipsSavedFiles() {
                                       .baseline = read->document},
                            .track_label = path});
     }
+    QSemaphore finish_second;
+    std::vector<metadata::MetadataWritePlan> plans;
     std::array<int, 2> attempts{};
     std::vector<operations::MetadataApplyResult> outcomes;
     const auto database = std::filesystem::path{
@@ -433,6 +668,7 @@ void BenchMainWindowTest::Tagger::metadataRetrySkipsSavedFiles() {
                               const operations::MetadataApplyProgressCallback& progress,
                               const core::CancellationToken& cancellation)
                     -> core::Result<operations::MetadataApplyResult> {
+                    plans.push_back(plan);
                     auto journal = persistence::SqliteMetadataOperationJournal::open(database);
                     if (!journal) {
                         return std::unexpected(journal.error());
@@ -444,7 +680,12 @@ void BenchMainWindowTest::Tagger::metadataRetrySkipsSavedFiles() {
                             -> core::Result<operations::MetadataCommitResult> {
                             const auto index = source.raw_path == paths[0] ? 0U : 1U;
                             ++attempts[index];
+                            if (plans.size() == 3U) {
+                                return core::fail(core::ErrorCode::io, "a separate save failed");
+                            }
                             if (index == 1U && attempts[index] == 1) {
+                                // Leave the first real commit visible in the footer.
+                                finish_second.tryAcquire(1, 10000);
                                 return std::unexpected(
                                     core::Error{.code = stopped ? core::ErrorCode::cancelled
                                                                 : core::ErrorCode::io,
@@ -488,8 +729,22 @@ void BenchMainWindowTest::Tagger::metadataRetrySkipsSavedFiles() {
     QVERIFY(apply != nullptr);
     QTRY_VERIFY(apply->isEnabled());
     apply->click();
+    auto* progress =
+        dialog->findChild<QProgressBar*>(QStringLiteral("bench-metadata-apply-progress"));
+    QVERIFY(progress != nullptr);
+    QTRY_COMPARE(progress->value(), 1);
+    QCOMPARE(progress->maximum(), 2);
+    QVERIFY(progress->isVisible());
+    finish_second.release();
     QTRY_COMPARE(outcomes.size(), 1U);
+    QTRY_VERIFY(!progress->isVisible());
     QCOMPARE(outcomes.front().committed_source_count(), 1U);
+    // A fresh Apply must not try the saved file again at its old revision.
+    const auto* artwork = dialog->findChild<ArtworkSession*>();
+    QVERIFY(artwork != nullptr);
+    const auto pending = artwork->pendingIntents();
+    QCOMPARE(pending.size(), 1U);
+    QCOMPARE(pending.front().raw_media_path, paths[1]);
     QFile first{QString::fromStdString(paths[0])};
     QVERIFY(first.open(QIODevice::ReadOnly));
     const auto saved_bytes = first.readAll();
@@ -506,6 +761,12 @@ void BenchMainWindowTest::Tagger::metadataRetrySkipsSavedFiles() {
     QPointer guard{dialog};
     retry->click();
     QTRY_COMPARE(outcomes.size(), 2U);
+    QCOMPARE(plans.size(), 2U);
+    QCOMPARE(plans.front().sources.size(), 2U);
+    QCOMPARE(plans.back().sources.size(), 1U);
+    QVERIFY(plans.back().sources.front() == plans.front().sources.back());
+    auto* session = dialog->findChild<TaggerSession*>();
+    QVERIFY(session && session->applyCommitted());
     QCOMPARE(attempts[0], 1);
     QCOMPARE(attempts[1], 2);
     QVERIFY(first.open(QIODevice::ReadOnly));
@@ -517,7 +778,22 @@ void BenchMainWindowTest::Tagger::metadataRetrySkipsSavedFiles() {
         delete dialog;
     } else {
         QCOMPARE(outcomes.back().committed_source_count(), 1U);
-        QVERIFY(window_test::closeTaggerAfterWrite(guard));
+        if (stopped) {
+            // A retry belongs to the first write. A subsequent Apply has
+            // its own result, even while the first write is still undoable.
+            QTRY_VERIFY(!session->readingWritten() && session->selectionReady());
+            const auto field = grid->ensureField(QStringLiteral("TITLE"));
+            QVERIFY(field);
+            QVERIFY(grid->replaceFieldValues(indexes, field->field_index, {"New draft"}));
+            QTRY_VERIFY(apply->isEnabled());
+            apply->click();
+            QTRY_COMPARE(outcomes.size(), 3U);
+            QCOMPARE(outcomes.back().failed_source_count(), 2U);
+            QVERIFY(!session->applyCommitted());
+            delete dialog;
+        } else {
+            QVERIFY(window_test::closeTaggerAfterWrite(guard));
+        }
         const auto art = metadata::read_local_artwork_inventory(paths[1]);
         QVERIFY(art && art->items.empty());
         const auto tags = metadata::read_local_metadata(paths[1]);

@@ -94,9 +94,8 @@ Result<ConfigFile> ConfigFile::read(const std::filesystem::path& path) {
     if (!stream) {
         const int error = errno;
         if (error == ENOENT) {
-            return std::unexpected(Error{.code = ErrorCode::not_found,
-                                         .message = "no " + path.string(),
-                                         .context = {{"path", path.string()}}});
+            return core::fail(ErrorCode::not_found, "no " + path.string(),
+                              {{"path", path.string()}});
         }
         return std::unexpected(io_error(path, "cannot read", error));
     }
@@ -218,25 +217,20 @@ const ConfigFile::Entry* ConfigFile::find(const std::string_view kind, const std
 Result<void> ConfigFile::set(const std::string_view kind, const std::string_view name,
                              const std::string_view key, const std::string_view value) {
     if (!valid_key(key) || (!kind.empty() && !valid_key(kind))) {
-        return std::unexpected(Error{.code = ErrorCode::invalid_argument,
-                                     .message = "\"" + std::string{key} +
-                                                "\" is not a key: keys are lowercase letters, "
-                                                "digits and dashes",
-                                     .context = {}});
+        return core::fail(ErrorCode::invalid_argument,
+                          "\"" + std::string{key} +
+                              "\" is not a key: keys are lowercase letters, "
+                              "digits and dashes");
     }
     if (value.empty() || trimmed(value) != value ||
         value.find_first_of("\r\n") != std::string_view::npos) {
-        return std::unexpected(
-            Error{.code = ErrorCode::invalid_argument,
-                  .message = std::string{key} +
-                             ": a value is one line, not empty, without spaces at either end",
-                  .context = {}});
+        return core::fail(ErrorCode::invalid_argument,
+                          std::string{key} +
+                              ": a value is one line, not empty, without spaces at either end");
     }
     if (name.find_first_of("]\r\n") != std::string_view::npos || trimmed(name) != name) {
-        return std::unexpected(
-            Error{.code = ErrorCode::invalid_argument,
-                  .message = "\"" + std::string{name} + "\" cannot name a section",
-                  .context = {}});
+        return core::fail(ErrorCode::invalid_argument,
+                          "\"" + std::string{name} + "\" cannot name a section");
     }
     const auto line = std::string{key} + " = " + std::string{value};
     if (const auto* existing = find(kind, name, key)) {
@@ -334,15 +328,11 @@ std::string ConfigFile::text() const {
     return text;
 }
 
-Result<void> write_config_file(const std::filesystem::path& path, const std::string_view text) {
+namespace {
+
+Result<void> replace_file(const std::filesystem::path& target, const std::string_view text,
+                          mode_t mode) {
     std::error_code error;
-    auto target = path;
-    if (std::filesystem::is_symlink(std::filesystem::symlink_status(path, error))) {
-        target = std::filesystem::weakly_canonical(path, error);
-        if (error) {
-            return std::unexpected(io_error(path, "cannot follow", error.value()));
-        }
-    }
     const auto folder =
         target.parent_path().empty() ? std::filesystem::path{"."} : target.parent_path();
     if (!std::filesystem::exists(folder, error)) {
@@ -353,12 +343,12 @@ Result<void> write_config_file(const std::filesystem::path& path, const std::str
         std::filesystem::permissions(folder, std::filesystem::perms::owner_all,
                                      std::filesystem::perm_options::replace, error);
     }
-    mode_t mode = S_IRUSR | S_IWUSR;
-    if (struct stat existing{}; ::stat(target.c_str(), &existing) == 0) {
-        mode = existing.st_mode & 07777;
-    }
     auto prepared = (folder / ("." + target.filename().string() + ".XXXXXX")).string();
+#ifdef __linux__
+    const int fd = ::mkostemp(prepared.data(), O_CLOEXEC);
+#else
     const int fd = ::mkstemp(prepared.data());
+#endif
     if (fd < 0) {
         return std::unexpected(io_error(folder, "cannot write in", errno));
     }
@@ -368,6 +358,11 @@ Result<void> write_config_file(const std::filesystem::path& path, const std::str
         ::unlink(prepared.c_str());
         return std::unexpected(io_error(target, what, failure));
     };
+#ifndef __linux__
+    if (::fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
+        return fail("cannot set close-on-exec for");
+    }
+#endif
     std::string_view rest = text;
     while (!rest.empty()) {
         const auto written = ::write(fd, rest.data(), rest.size());
@@ -375,6 +370,10 @@ Result<void> write_config_file(const std::filesystem::path& path, const std::str
             if (errno == EINTR) {
                 continue;
             }
+            return fail("cannot write");
+        }
+        if (written == 0) {
+            errno = EIO;
             return fail("cannot write");
         }
         rest.remove_prefix(static_cast<std::size_t>(written));
@@ -401,6 +400,28 @@ Result<void> write_config_file(const std::filesystem::path& path, const std::str
         ::close(directory);
     }
     return {};
+}
+
+} // namespace
+
+Result<void> write_config_file(const std::filesystem::path& path, const std::string_view text) {
+    std::error_code error;
+    auto target = path;
+    if (std::filesystem::is_symlink(std::filesystem::symlink_status(path, error))) {
+        target = std::filesystem::weakly_canonical(path, error);
+        if (error) {
+            return std::unexpected(io_error(path, "cannot follow", error.value()));
+        }
+    }
+    mode_t mode = S_IRUSR | S_IWUSR;
+    if (struct stat existing{}; ::stat(target.c_str(), &existing) == 0) {
+        mode = existing.st_mode & 07777;
+    }
+    return replace_file(target, text, mode);
+}
+
+Result<void> write_private_state(const std::filesystem::path& path, const std::string_view text) {
+    return replace_file(path, text, S_IRUSR | S_IWUSR);
 }
 
 } // namespace trackknife::core

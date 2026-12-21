@@ -118,11 +118,9 @@ struct AudioDecoder::Impl {
         if (skip_samples != nullptr) {
             constexpr std::size_t skip_sample_data_size = 10U;
             if (skip_samples->size < skip_sample_data_size) {
-                return std::unexpected(core::Error{
-                    .code = core::ErrorCode::backend,
-                    .message = "decoded audio has malformed skip-sample metadata",
-                    .context = {{.key = "path", .value = raw_path}},
-                });
+                return core::fail(core::ErrorCode::backend,
+                                  "decoded audio has malformed skip-sample metadata",
+                                  {{.key = "path", .value = raw_path}});
             }
             skip_start = AV_RL32(skip_samples->data);
             skip_end = AV_RL32(skip_samples->data + 4);
@@ -260,24 +258,17 @@ core::Result<AudioDecoder> AudioDecoder::open_selected(std::string raw_path,
                                                        AudioSourceSelection selection,
                                                        core::CancellationToken cancellation) {
     if (raw_path.empty()) {
-        return std::unexpected(core::Error{.code = core::ErrorCode::invalid_argument,
-                                           .message = "local audio path is empty",
-                                           .context = {}});
+        return core::fail(core::ErrorCode::invalid_argument, "local audio path is empty");
     }
     if (cancellation.is_cancellation_requested()) {
-        return std::unexpected(core::Error{
-            .code = core::ErrorCode::cancelled,
-            .message = "opening local audio was cancelled",
-            .context = {{.key = "path", .value = raw_path}},
-        });
+        return core::fail(core::ErrorCode::cancelled, "opening local audio was cancelled",
+                          {{.key = "path", .value = raw_path}});
     }
     if ((selection.stream_index && *selection.stream_index < 0) ||
         (selection.subsong_index && *selection.subsong_index < 0)) {
-        return std::unexpected(core::Error{
-            .code = core::ErrorCode::invalid_argument,
-            .message = "audio source selection indexes must be non-negative",
-            .context = {{.key = "path", .value = raw_path}},
-        });
+        return core::fail(core::ErrorCode::invalid_argument,
+                          "audio source selection indexes must be non-negative",
+                          {{.key = "path", .value = raw_path}});
     }
 
     auto decoder = std::make_unique<Impl>();
@@ -286,11 +277,8 @@ core::Result<AudioDecoder> AudioDecoder::open_selected(std::string raw_path,
     decoder->selection = selection;
     decoder->format = avformat_alloc_context();
     if (decoder->format == nullptr) {
-        return std::unexpected(core::Error{
-            .code = core::ErrorCode::backend,
-            .message = "FFmpeg could not allocate a format context",
-            .context = {{.key = "path", .value = decoder->raw_path}},
-        });
+        return core::fail(core::ErrorCode::backend, "FFmpeg could not allocate a format context",
+                          {{.key = "path", .value = decoder->raw_path}});
     }
     decoder->format->interrupt_callback = AVIOInterruptCB{
         .callback = Impl::interrupt,
@@ -301,11 +289,9 @@ core::Result<AudioDecoder> AudioDecoder::open_selected(std::string raw_path,
         const auto option_value = std::to_string(*selection.subsong_index);
         if (av_dict_set(&input_options, "subsong", option_value.c_str(), 0) < 0) {
             av_dict_free(&input_options);
-            return std::unexpected(core::Error{
-                .code = core::ErrorCode::backend,
-                .message = "FFmpeg could not configure the codec-native subsong",
-                .context = {{.key = "path", .value = decoder->raw_path}},
-            });
+            return core::fail(core::ErrorCode::backend,
+                              "FFmpeg could not configure the codec-native subsong",
+                              {{.key = "path", .value = decoder->raw_path}});
         }
     }
     if (struct stat opened{}; ::stat(decoder->raw_path.c_str(), &opened) == 0) {
@@ -320,11 +306,9 @@ core::Result<AudioDecoder> AudioDecoder::open_selected(std::string raw_path,
                                              decoder->cancellation));
     }
     if (unused_subsong_option) {
-        return std::unexpected(core::Error{
-            .code = core::ErrorCode::unsupported,
-            .message = "the selected input format does not expose codec-native subsongs",
-            .context = {{.key = "path", .value = decoder->raw_path}},
-        });
+        return core::fail(core::ErrorCode::unsupported,
+                          "the selected input format does not expose codec-native subsongs",
+                          {{.key = "path", .value = decoder->raw_path}});
     }
     const auto info_result = avformat_find_stream_info(decoder->format, nullptr);
     if (info_result < 0) {
@@ -337,13 +321,10 @@ core::Result<AudioDecoder> AudioDecoder::open_selected(std::string raw_path,
             decoder->format->streams[selected] == nullptr ||
             decoder->format->streams[selected]->codecpar == nullptr ||
             decoder->format->streams[selected]->codecpar->codec_type != AVMEDIA_TYPE_AUDIO) {
-            return std::unexpected(core::Error{
-                .code = core::ErrorCode::invalid_argument,
-                .message = "selected audio stream index is unavailable",
-                .context = {{.key = "path", .value = decoder->raw_path},
-                            {.key = "stream_index",
-                             .value = std::to_string(*selection.stream_index)}},
-            });
+            return core::fail(
+                core::ErrorCode::invalid_argument, "selected audio stream index is unavailable",
+                {{.key = "path", .value = decoder->raw_path},
+                 {.key = "stream_index", .value = std::to_string(*selection.stream_index)}});
         }
         decoder->stream_index = *selection.stream_index;
     } else {
@@ -351,28 +332,22 @@ core::Result<AudioDecoder> AudioDecoder::open_selected(std::string raw_path,
             av_find_best_stream(decoder->format, AVMEDIA_TYPE_AUDIO, -1, -1, nullptr, 0);
     }
     if (decoder->stream_index < 0) {
-        return std::unexpected(core::Error{
-            .code = core::ErrorCode::unsupported,
-            .message = "local media contains no decodable audio stream",
-            .context = {{.key = "path", .value = decoder->raw_path}},
-        });
+        return core::fail(core::ErrorCode::unsupported,
+                          "local media contains no decodable audio stream",
+                          {{.key = "path", .value = decoder->raw_path}});
     }
     const auto* parameters =
         decoder->format->streams[static_cast<unsigned>(decoder->stream_index)]->codecpar;
     const auto* codec = avcodec_find_decoder(parameters->codec_id);
     if (codec == nullptr) {
-        return std::unexpected(core::Error{
-            .code = core::ErrorCode::unsupported,
-            .message = "FFmpeg has no decoder for the selected audio stream",
-            .context = {{.key = "path", .value = decoder->raw_path}},
-        });
+        return core::fail(core::ErrorCode::unsupported,
+                          "FFmpeg has no decoder for the selected audio stream",
+                          {{.key = "path", .value = decoder->raw_path}});
     }
     decoder->codec = avcodec_alloc_context3(codec);
     if (decoder->codec == nullptr) {
-        return std::unexpected(
-            core::Error{.code = core::ErrorCode::backend,
-                        .message = "FFmpeg could not allocate a decoder",
-                        .context = {{.key = "path", .value = decoder->raw_path}}});
+        return core::fail(core::ErrorCode::backend, "FFmpeg could not allocate a decoder",
+                          {{.key = "path", .value = decoder->raw_path}});
     }
     auto codec_result = avcodec_parameters_to_context(decoder->codec, parameters);
     if (codec_result >= 0) {
@@ -385,11 +360,9 @@ core::Result<AudioDecoder> AudioDecoder::open_selected(std::string raw_path,
                                              decoder->raw_path, decoder->cancellation));
     }
     if (decoder->codec->sample_rate <= 0 || decoder->codec->ch_layout.nb_channels <= 0) {
-        return std::unexpected(core::Error{
-            .code = core::ErrorCode::unsupported,
-            .message = "audio stream has no usable sample rate or channel layout",
-            .context = {{.key = "path", .value = decoder->raw_path}},
-        });
+        return core::fail(core::ErrorCode::unsupported,
+                          "audio stream has no usable sample rate or channel layout",
+                          {{.key = "path", .value = decoder->raw_path}});
     }
     decoder->seek_preroll_samples =
         std::max({std::int64_t{0}, static_cast<std::int64_t>(parameters->initial_padding),
@@ -399,11 +372,9 @@ core::Result<AudioDecoder> AudioDecoder::open_selected(std::string raw_path,
 
     AVChannelLayout output_layout{};
     if (av_channel_layout_copy(&output_layout, &decoder->codec->ch_layout) < 0) {
-        return std::unexpected(core::Error{
-            .code = core::ErrorCode::backend,
-            .message = "FFmpeg could not copy the audio channel layout",
-            .context = {{.key = "path", .value = decoder->raw_path}},
-        });
+        return core::fail(core::ErrorCode::backend,
+                          "FFmpeg could not copy the audio channel layout",
+                          {{.key = "path", .value = decoder->raw_path}});
     }
     const auto resampler_result =
         swr_alloc_set_opts2(&decoder->resampler, &output_layout, AV_SAMPLE_FMT_FLT,
@@ -428,11 +399,8 @@ core::Result<AudioDecoder> AudioDecoder::open_selected(std::string raw_path,
     decoder->packet = av_packet_alloc();
     decoder->frame = av_frame_alloc();
     if (decoder->packet == nullptr || decoder->frame == nullptr) {
-        return std::unexpected(core::Error{
-            .code = core::ErrorCode::backend,
-            .message = "FFmpeg could not allocate decode buffers",
-            .context = {{.key = "path", .value = decoder->raw_path}},
-        });
+        return core::fail(core::ErrorCode::backend, "FFmpeg could not allocate decode buffers",
+                          {{.key = "path", .value = decoder->raw_path}});
     }
     if (decoder->format->duration != AV_NOPTS_VALUE) {
         decoder->total_samples =
@@ -451,14 +419,13 @@ core::Result<AudioDecoder>
 AudioDecoder::open_selected_segment(std::string raw_path, AudioSourceSelection selection,
                                     SampleRange range, core::CancellationToken cancellation) {
     if (range.start_sample < 0 || (range.end_sample && *range.end_sample <= range.start_sample)) {
-        return std::unexpected(core::Error{
-            .code = core::ErrorCode::invalid_argument,
-            .message = "audio sample range must be non-negative and end after start",
-            .context = {{.key = "path", .value = raw_path},
-                        {.key = "start_sample", .value = std::to_string(range.start_sample)},
-                        {.key = "end_sample",
-                         .value = range.end_sample ? std::to_string(*range.end_sample) : "none"}},
-        });
+        return core::fail(
+            core::ErrorCode::invalid_argument,
+            "audio sample range must be non-negative and end after start",
+            {{.key = "path", .value = raw_path},
+             {.key = "start_sample", .value = std::to_string(range.start_sample)},
+             {.key = "end_sample",
+              .value = range.end_sample ? std::to_string(*range.end_sample) : "none"}});
     }
     auto opened = open_selected(std::move(raw_path), selection, std::move(cancellation));
     if (!opened) {
@@ -468,13 +435,11 @@ AudioDecoder::open_selected_segment(std::string raw_path, AudioSourceSelection s
     if (decoder.duration_samples() &&
         (range.start_sample > *decoder.duration_samples() ||
          (range.end_sample && *range.end_sample > *decoder.duration_samples()))) {
-        return std::unexpected(core::Error{
-            .code = core::ErrorCode::invalid_argument,
-            .message = "audio sample range exceeds the known source duration",
-            .context = {{.key = "path", .value = decoder.implementation_->raw_path},
-                        {.key = "duration_samples",
-                         .value = std::to_string(*decoder.duration_samples())}},
-        });
+        return core::fail(
+            core::ErrorCode::invalid_argument,
+            "audio sample range exceeds the known source duration",
+            {{.key = "path", .value = decoder.implementation_->raw_path},
+             {.key = "duration_samples", .value = std::to_string(*decoder.duration_samples())}});
     }
     if (range.start_sample > 0) {
         auto seek_result = decoder.seek_to_sample(range.start_sample);
@@ -654,33 +619,30 @@ const AudioSourceSelection& AudioDecoder::source_selection() const noexcept {
 }
 
 core::Result<void> AudioDecoder::seek_to_sample(const std::int64_t target_sample) {
-    auto& decoder = *implementation_;
-    if (target_sample < decoder.range.start_sample ||
-        (decoder.range.end_sample && target_sample > *decoder.range.end_sample) ||
-        (decoder.total_samples && target_sample > *decoder.total_samples)) {
-        return std::unexpected(core::Error{
-            .code = core::ErrorCode::invalid_argument,
-            .message = "audio seek target is outside the decoder sample range",
-            .context = {{.key = "path", .value = decoder.raw_path},
-                        {.key = "target_sample", .value = std::to_string(target_sample)}},
-        });
+    const auto& initial = *implementation_;
+    if (target_sample < initial.range.start_sample ||
+        (initial.range.end_sample && target_sample > *initial.range.end_sample) ||
+        (initial.total_samples && target_sample > *initial.total_samples)) {
+        return core::fail(core::ErrorCode::invalid_argument,
+                          "audio seek target is outside the decoder sample range",
+                          {{.key = "path", .value = initial.raw_path},
+                           {.key = "target_sample", .value = std::to_string(target_sample)}});
     }
-    if (decoder.cancellation.is_cancellation_requested()) {
-        return std::unexpected(core::Error{
-            .code = core::ErrorCode::cancelled,
-            .message = "seeking local audio was cancelled",
-            .context = {{.key = "path", .value = decoder.raw_path}},
-        });
+    if (initial.cancellation.is_cancellation_requested()) {
+        return core::fail(core::ErrorCode::cancelled, "seeking local audio was cancelled",
+                          {{.key = "path", .value = initial.raw_path}});
     }
     // Establish the physical stream's decoded origin before a first seek.
     // Some containers expose coarse timestamps; later frames are counted in
     // contiguous PCM rather than independently rounded from those stamps.
-    if (target_sample > decoder.seek_preroll_samples && !decoder.timeline_origin_sample) {
+    if (target_sample > initial.seek_preroll_samples && !initial.timeline_origin_sample) {
         auto primed = next_chunk();
         if (!primed) {
             return std::unexpected(std::move(primed.error()));
         }
     }
+    // Priming can replace the decoder after a read failure.
+    auto& decoder = *implementation_;
     decoder.range_finished =
         (decoder.range.end_sample && target_sample == *decoder.range.end_sample) ||
         (decoder.total_samples && target_sample == *decoder.total_samples);
@@ -730,34 +692,39 @@ core::Result<void> AudioDecoder::seek_to_sample(const std::int64_t target_sample
     return {};
 }
 
-bool AudioDecoder::reopen_if_replaced() {
+bool AudioDecoder::reopen_after_failure(const bool at_eof) {
     auto& decoder = *implementation_;
-    // A few times a track: a file rewritten again and again is not chased.
-    constexpr unsigned most_reopens = 3U;
-    if (!decoder.identity || decoder.reopened >= most_reopens ||
-        decoder.cancellation.is_cancellation_requested()) {
+    if (decoder.cancellation.is_cancellation_requested()) {
         return false;
     }
-    struct stat now{};
-    if (::stat(decoder.raw_path.c_str(), &now) != 0 ||
-        (now.st_dev == decoder.identity->first && now.st_ino == decoder.identity->second)) {
+    if (decoder.identity) {
+        // A few times a track: a file rewritten again and again is not chased.
+        struct stat now{};
+        if (decoder.reopened >= 3U || ::stat(decoder.raw_path.c_str(), &now) != 0 ||
+            (now.st_dev == decoder.identity->first && now.st_ino == decoder.identity->second)) {
+            return false;
+        }
+    } else if (at_eof || decoder.reopened != 0U ||
+               !(decoder.raw_path.starts_with("http://") ||
+                 decoder.raw_path.starts_with("https://")) ||
+               !decoder.format->pb || !(decoder.format->pb->seekable & AVIO_SEEKABLE_NORMAL)) {
         return false;
     }
+
+    auto fresh = open_selected(decoder.raw_path, decoder.selection, decoder.cancellation);
+    if (!fresh || fresh->output_format() != decoder.output ||
+        fresh->duration_samples() != decoder.total_samples) {
+        return false;
+    }
+    // A seek can itself decode a frame. Charge the retry before priming so
+    // persistent damage cannot trigger an unbounded chain of opens.
+    fresh->implementation_->reopened = decoder.reopened + 1U;
     const auto resume = decoder.next_output_sample;
-    const bool whole = decoder.range.start_sample == 0 && !decoder.range.end_sample;
-    auto fresh = whole ? open_selected(decoder.raw_path, decoder.selection, decoder.cancellation)
-                       : open_selected_segment(decoder.raw_path, decoder.selection, decoder.range,
-                                               decoder.cancellation);
-    if (!fresh) {
+    if (resume > 0 && !fresh->seek_to_sample(resume)) {
         return false;
     }
-    // The same audio, its tags rewritten: on from the next sample.
-    if (resume > fresh->implementation_->range.start_sample && !fresh->seek_to_sample(resume)) {
-        return false;
-    }
-    const auto times = decoder.reopened + 1U;
+    fresh->implementation_->range = decoder.range;
     implementation_ = std::move(fresh->implementation_);
-    implementation_->reopened = times;
     return true;
 }
 
@@ -765,11 +732,8 @@ core::Result<std::optional<PcmChunk>> AudioDecoder::next_chunk() {
     auto& decoder = *implementation_;
     while (true) {
         if (decoder.cancellation.is_cancellation_requested()) {
-            return std::unexpected(core::Error{
-                .code = core::ErrorCode::cancelled,
-                .message = "decoding local audio was cancelled",
-                .context = {{.key = "path", .value = decoder.raw_path}},
-            });
+            return core::fail(core::ErrorCode::cancelled, "decoding local audio was cancelled",
+                              {{.key = "path", .value = decoder.raw_path}});
         }
         if (decoder.range_finished) {
             return std::optional<PcmChunk>{};
@@ -801,7 +765,7 @@ core::Result<std::optional<PcmChunk>> AudioDecoder::next_chunk() {
             return std::optional<PcmChunk>{};
         }
         if (receive_result != AVERROR(EAGAIN)) {
-            if (reopen_if_replaced()) {
+            if (reopen_after_failure()) {
                 return next_chunk();
             }
             return std::unexpected(decoder_error(receive_result, "receiving decoded audio",
@@ -828,14 +792,14 @@ core::Result<std::optional<PcmChunk>> AudioDecoder::next_chunk() {
         } while (read_result >= 0 && decoder.packet->stream_index != decoder.stream_index);
         if (read_result == AVERROR_EOF) {
             // A read cut off by the file going reads as its end, too early.
-            if (reopen_if_replaced()) {
+            if (reopen_after_failure(true)) {
                 return next_chunk();
             }
             decoder.input_finished = true;
             continue;
         }
         if (read_result < 0) {
-            if (reopen_if_replaced()) {
+            if (reopen_after_failure()) {
                 return next_chunk();
             }
             return std::unexpected(decoder_error(read_result, "reading encoded audio",
@@ -844,7 +808,7 @@ core::Result<std::optional<PcmChunk>> AudioDecoder::next_chunk() {
         const auto send_result = avcodec_send_packet(decoder.codec, decoder.packet);
         av_packet_unref(decoder.packet);
         if (send_result < 0 && send_result != AVERROR(EAGAIN)) {
-            if (reopen_if_replaced()) {
+            if (reopen_after_failure()) {
                 return next_chunk();
             }
             return std::unexpected(decoder_error(send_result, "submitting encoded audio",

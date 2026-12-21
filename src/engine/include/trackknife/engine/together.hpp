@@ -2,7 +2,6 @@
 #pragma once
 
 #include "trackknife/core/result.hpp"
-#include "trackknife/engine/catalogue.hpp"
 #include "trackknife/engine/interruptible_pause.hpp"
 #include "trackknife/engine/job_registry.hpp"
 #include "trackknife/engine/player.hpp"
@@ -12,6 +11,7 @@
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -20,6 +20,8 @@
 #include <vector>
 
 namespace trackknife::engine {
+
+class Catalogue;
 
 // Listening together, the engine's part. Hosting, it tells a
 // melody-together server what it plays -- each track, seek and pause --
@@ -85,7 +87,8 @@ class Together final {
 
     // `directory`: where a listener keeps the host's copies it fetched, and
     // the host its own transcodes when the engine keeps none (`transcodes`).
-    Together(Player& player, Catalogue& catalogue, EventSink sink, std::filesystem::path directory,
+    using Resolve = std::function<Player*(const std::string&)>;
+    Together(Resolve resolve, Catalogue& catalogue, EventSink sink, std::filesystem::path directory,
              TranscodeCache* transcodes = nullptr);
     Together(const Together&) = delete;
     Together(Together&&) = delete;
@@ -100,9 +103,11 @@ class Together final {
     // is made; `name`: the host's, at a party.
     [[nodiscard]] core::Result<std::string>
     host(const std::string& server, const std::string& password, const std::string& name = {},
-         const std::string& room = {}, const std::string& room_password = {});
+         const std::string& room = {}, const std::string& room_password = {},
+         const std::string& playback = "main");
     // Into the room an invite names, as `name`.
-    [[nodiscard]] core::Result<void> join(const std::string& invite, const std::string& name);
+    [[nodiscard]] core::Result<void> join(const std::string& invite, const std::string& name,
+                                          const std::string& playback = "main");
     // Out of the room -- closing it, as its host.
     void leave();
     // The engine stops: the session ends here without a word to the room, and
@@ -157,7 +162,7 @@ class Together final {
     void changed();
     void say(std::string message);
 
-    Player* player_;
+    Resolve resolve_;
     Catalogue* catalogue_;
     EventSink sink_;
     std::filesystem::path directory_;

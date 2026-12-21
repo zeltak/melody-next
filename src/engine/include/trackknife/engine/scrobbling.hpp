@@ -4,17 +4,25 @@
 
 #include "trackknife/core/listen_accounting.hpp"
 #include "trackknife/core/stable_id.hpp"
-#include "trackknife/engine/catalogue.hpp"
+#include "trackknife/engine/periodic_worker.hpp"
 #include "trackknife/engine/player.hpp"
 
+#include <concepts>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
+#include <functional>
+#include <map>
+#include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace trackknife::engine {
+
+class Catalogue;
 
 // What is playing, as a scrobbling service is told it.
 struct HeardTrack final {
@@ -48,22 +56,16 @@ struct HeardListen final {
 // own lock around it.
 class ListenSampler final {
   public:
-    struct Heard final {
-        // Another playback began, or none is going on: what was said to be
-        // playing no longer is.
-        bool changed{false};
-        // Set once, as a playback starts: say it is playing.
-        std::optional<HeardTrack> now_playing;
-        // Set once, as a playback has been listened to long enough.
-        std::optional<HeardListen> listen;
-    };
-
     ListenSampler(Player& player, Catalogue& catalogue);
 
     // One look at the player at `now_ms` on a monotonic clock and `wall_s`
     // in Unix seconds. With `library_only`, a track the library does not
     // index is nothing playing.
-    [[nodiscard]] Heard sample(std::int64_t now_ms, std::int64_t wall_s, bool library_only);
+    [[nodiscard]] std::optional<HeardListen> sample(std::int64_t now_ms, std::int64_t wall_s,
+                                                    bool library_only);
+    // Said once per playback, when the service can send again. A new
+    // playback supersedes any announcement still waiting to go out.
+    [[nodiscard]] std::optional<HeardTrack> take_now_playing();
     // The track playing now, if any -- for love.
     [[nodiscard]] std::optional<HeardTrack> playing();
     // Forgets the playback being followed: nothing heard is carried over.
@@ -76,14 +78,91 @@ class ListenSampler final {
     Catalogue* catalogue_;
     core::ListenAccounting listen_;
     std::optional<HeardTrack> listen_track_;
+    std::optional<HeardTrack> now_playing_;
     std::int64_t started_{0};
     // The last entry's tags, so the library is not asked every second.
     core::StableId cached_entry_;
     std::optional<HeardTrack> cached_track_;
 };
 
-// Writes a scrobbler's state -- which holds its credentials -- private from
-// the first byte, and whole or not at all.
-[[nodiscard]] bool write_private_state(const std::filesystem::path& file, const std::string& text);
+struct LastFmSession final {
+    std::string api_key;
+    std::string secret;
+    std::string session_key;
+    std::string user;
+};
+
+struct ListenBrainzAccount final {
+    std::string server;
+    std::string token;
+    std::string user;
+};
+
+// Only this projection of the account goes back to clients.
+struct ListenStatus final {
+    std::string user;
+    std::string server;
+    bool enabled{false};
+    std::size_t pending{0};
+    std::string message;
+    bool library_only{false};
+};
+
+struct ListenReply final {
+    enum Result { accepted, refused, unavailable, expired, invalid };
+    Result result;
+    std::string message;
+};
+
+// Each service has one sampler per playback, a bounded queue and a worker. Only the
+// submission itself runs outside the lock. A reply belongs to the account
+// that sent it, even across sign-out and sign-in with identical credentials.
+template <class Account> class ListenOutbox final {
+  public:
+    using Submit = std::function<ListenReply(const Account&, std::span<const HeardListen>, bool)>;
+    ListenOutbox(Player& player, Catalogue& catalogue, std::filesystem::path file, Submit submit);
+    void add_player(const std::string& id, Player& player, Catalogue& catalogue) {
+        const std::lock_guard guard{mutex_};
+        samplers_.try_emplace(id, player, catalogue);
+    }
+    void start();
+    void stop() { worker_.stop(); }
+    void tick(std::int64_t now_ms, std::int64_t wall_s);
+
+    [[nodiscard]] ListenStatus status() const;
+    [[nodiscard]] core::Result<std::uint64_t> account_generation() const;
+    [[nodiscard]] core::Result<void> configure(std::optional<Account> account,
+                                               std::optional<bool> library_only,
+                                               std::optional<std::uint64_t> validated = {});
+    [[nodiscard]] core::Result<void> set_library_only(bool on);
+    [[nodiscard]] core::Result<std::pair<Account, HeardTrack>>
+    feedback(std::optional<std::string> artist, std::optional<std::string> title,
+             const std::string& playback);
+    [[nodiscard]] std::string api_key() const
+        requires std::same_as<Account, LastFmSession>;
+
+  private:
+    void load();
+    [[nodiscard]] bool save_locked(const std::optional<Account>& account, bool enabled,
+                                   bool library_only, bool keep_pending = true) const;
+    mutable std::mutex mutex_;
+    std::mutex sending_;
+    std::filesystem::path file_;
+    Submit submit_;
+    std::map<std::string, ListenSampler> samplers_;
+    std::optional<Account> account_;
+    std::deque<HeardListen> pending_;
+    std::string message_;
+    bool blocked_{false};
+    bool enabled_{false};
+    bool library_only_{false};
+    bool auth_failed_{false};
+    bool one_by_one_{false};
+    int failures_{0};
+    std::int64_t retry_at_ms_{0};
+    std::uint64_t generation_{0};
+    std::uint64_t last_clear_{0};
+    PeriodicWorker worker_;
+};
 
 } // namespace trackknife::engine

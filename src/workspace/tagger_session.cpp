@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 #include "workspace/tagger_session.hpp"
+#include "trackknife/persistence/saved_encoder_preset.hpp"
 #include "workspace/keep_awake.hpp"
 
 #include "workspace/preparation_planning.hpp"
@@ -9,7 +10,6 @@
 #include "bench/metadata_dialog_helpers.hpp"
 #include "bench/metadata_grid_model.hpp"
 #include "bench/settings_keys.hpp"
-#include "trackknife/formats/probe.hpp"
 #include "trackknife/loudness/grouping.hpp"
 #include "trackknife/metadata/draft_document.hpp"
 #include "trackknife/metadata/field_suggestions.hpp"
@@ -17,7 +17,7 @@
 #include "trackknife/musicbrainz/album_groups.hpp"
 #include "trackknife/musicbrainz/bandcamp.hpp"
 #include "trackknife/musicbrainz/discogs.hpp"
-#include "uicommon/debug_log.hpp"
+#include "uicommon/track_grouping.hpp"
 
 #include <QElapsedTimer>
 #include <QFile>
@@ -245,17 +245,20 @@ TaggerSession::TaggerSession(const std::size_t requested_item_count,
                 emit self->changed();
             });
     }
-    connect(&metadata_apply_watcher_, &QFutureWatcherBase::finished, this,
-            &TaggerSession::finishMetadataApply);
-    connect(&file_apply_watcher_, &QFutureWatcherBase::finished, this,
-            &TaggerSession::finishFileApply);
+    connect(&apply_watcher_, &QFutureWatcherBase::finished, this, &TaggerSession::finishApply);
     connect(&technical_watcher_, &QFutureWatcherBase::finished, this, [this] {
-        technical_probing_ = false;
-        auto outcome = technical_watcher_.result();
-        technical_pending_.erase(outcome.first);
-        technical_cache_[outcome.first] = std::move(outcome.second);
+        auto& file = technical_cache_.at(technical_queue_.front());
+        technical_queue_.pop_front();
+        file.pending = false;
+        if (auto result = technical_watcher_.future().takeResult()) {
+            file.info = std::move(*result);
+        }
         pumpTechnicalQueue();
-        updateTechnicalSummary();
+        if (!file.selected.empty()) {
+            --technical_summary_.pending;
+            includeTechnicalFile(file);
+            showTechnicalSummary();
+        }
     });
 }
 
@@ -268,9 +271,8 @@ TaggerSession::~TaggerSession() {
     if (write_plan_running_) {
         write_plan_watcher_.waitForFinished();
     }
-    if (apply_running_) {
-        metadata_apply_watcher_.waitForFinished();
-        file_apply_watcher_.waitForFinished();
+    if (applyRunning()) {
+        apply_watcher_.waitForFinished();
     }
     if (proposal_running_) {
         proposal_watcher_.waitForFinished();
@@ -283,9 +285,6 @@ TaggerSession::~TaggerSession() {
         replaygain_watcher_.waitForFinished();
     }
     technical_cancellation_.request_cancellation();
-    if (technical_probing_) {
-        technical_watcher_.waitForFinished();
-    }
     selection_watcher_.waitForFinished();
 }
 
@@ -337,7 +336,7 @@ void TaggerSession::artworkApplied(const operations::ArtworkApplyResult& result)
     // Kept to undo while this is open, as a tag write is.
     std::vector<operations::UndoRequest> written;
     for (const auto& source : result.sources) {
-        if (source.state == operations::ArtworkApplySourceState::committed && source.commit &&
+        if (source.state == operations::MetadataApplySourceState::committed && source.commit &&
             !source.commit->journal_id.is_nil()) {
             written.push_back(
                 {.kind = operations::UndoKind::metadata, .journal_id = source.commit->journal_id});
@@ -347,7 +346,7 @@ void TaggerSession::artworkApplied(const operations::ArtworkApplyResult& result)
     rememberWrite(std::move(written));
     if (grid_model_ != nullptr) {
         for (const auto& source : result.sources) {
-            if (source.state != operations::ArtworkApplySourceState::committed || !source.commit) {
+            if (source.state != operations::MetadataApplySourceState::committed || !source.commit) {
                 continue;
             }
             const auto& commit = *source.commit;
@@ -380,11 +379,15 @@ void TaggerSession::closeWhenIdle() {
     close_check_queued_ = true;
     QTimer::singleShot(0, this, [this] {
         close_check_queued_ = false;
-        const bool busy =
-            (artwork_ != nullptr && artwork_->isWritingFiles()) || apply_running_ || undoing_write_;
+        const bool busy = (artwork_ != nullptr && artwork_->isWritingFiles()) ||
+                          write_plan_running_ || applyRunning() ||
+                          reread_reason_ == metadata::MetadataReread::written || undoing_write_;
         if (close_waiting_ && !busy) {
             close_waiting_ = false;
-            emit closeRequested();
+            // A blocked or partial save needs attention in the editor.
+            if (artwork_ == nullptr || !artwork_->hasPendingChanges()) {
+                emit closeRequested();
+            }
         }
     });
 }
@@ -465,11 +468,7 @@ std::optional<ArtworkCoverArtService> TaggerSession::coverArtService() {
         .store_image = [self](const QString& identity,
                               const QByteArray& bytes) -> core::Result<QString> {
             if (self.isNull()) {
-                return std::unexpected(core::Error{
-                    .code = core::ErrorCode::cancelled,
-                    .message = "the tag editor closed",
-                    .context = {},
-                });
+                return core::fail(core::ErrorCode::cancelled, "the tag editor closed");
             }
             return self->storeCoverArtImage(identity, bytes);
         },
@@ -730,37 +729,42 @@ void TaggerSession::captureSources() {
     startSelection();
 }
 
-void TaggerSession::startSelection() {
-    // Every file's own tags are the baseline a write starts from, so each is
-    // read -- in batches, the engine reading a batch at once -- and how far
-    // it has got is shown, with a way to stop.
+void TaggerSession::startSelection(RowPaths replacements) {
     reading_ = std::make_shared<Reading>();
     reading_progress_timer_.start();
-    // Rows a list holds cached tags for are shown on those at once,
-    // while the files are read behind them.
-    const bool unread = std::ranges::any_of(sources_, [](const auto& source) {
-        return source.needs_metadata_capture && !source.source_revision && !source.logical_track;
-    });
+    auto previous = grid_model_ ? grid_model_->sharedSelection() : nullptr;
     const QPointer<TaggerSession> self{this};
-    selection_watcher_.setFuture(
-        QtConcurrent::run([sources = std::move(sources_), preferred = preferred_fields_,
-                           access = services_.tools.access, token = technical_cancellation_.token(),
-                           reading = reading_, unread, self]() mutable {
-            std::vector<std::string_view> cached_views;
-            cached_views.reserve(preferred.size());
-            for (const auto& field : preferred) {
-                cached_views.emplace_back(field);
-            }
-            if (unread) {
-                auto cached = metadata::StagedMetadataSelection::create(sources, cached_views);
+    selection_watcher_.setFuture(QtConcurrent::run(
+        [sources = std::move(sources_), preferred = preferred_fields_,
+         access = services_.tools.access, token = technical_cancellation_.token(),
+         reading = reading_, previous = std::move(previous), replacements = std::move(replacements),
+         reason = reread_reason_, self]() mutable -> SelectionResult {
+            const std::vector<std::string_view> preferred_views(preferred.begin(), preferred.end());
+            if (previous) {
+                // A single write can refresh a very large grid. Copy its immutable
+                // baselines here and read only the occurrences that changed.
+                sources.clear();
+                sources.reserve(previous->item_count());
+                for (std::size_t item = 0; item < previous->item_count(); ++item) {
+                    sources.push_back(previous->source(item));
+                }
+                reading->rows.assign(sources.size(), metadata::MetadataReread::original);
+                for (auto& [item, path] : replacements) {
+                    auto& source = sources[item];
+                    source.raw_path = std::move(path);
+                    source.source_revision.reset();
+                    source.needs_metadata_capture = true;
+                    reading->rows[item] = reason;
+                }
+            } else if (std::ranges::any_of(sources, &metadata::StagedMetadataSource::needs_read)) {
+                // Show the cached tags while the files are read.
+                auto cached = metadata::StagedMetadataSelection::create(sources, preferred_views);
                 if (cached) {
-                    auto shared =
-                        std::make_shared<metadata::StagedMetadataSelection>(std::move(*cached));
                     QMetaObject::invokeMethod(
                         self,
-                        [self, shared] {
+                        [self, selection = std::move(*cached)]() mutable {
                             if (self) {
-                                self->showProvisional(std::move(*shared));
+                                self->showProvisional(std::move(selection));
                             }
                         },
                         Qt::QueuedConnection);
@@ -773,16 +777,11 @@ void TaggerSession::startSelection() {
                     reading->read.store(read);
                 });
             if (!captured) {
-                return std::make_shared<SelectionResult>(std::unexpected(captured.error()));
+                return std::unexpected(std::move(captured.error()));
             }
             reading->unreadable = std::move(captured->unreadable);
-            std::vector<std::string_view> preferred_views;
-            preferred_views.reserve(preferred.size());
-            for (const auto& field : preferred) {
-                preferred_views.emplace_back(field);
-            }
-            return std::make_shared<SelectionResult>(metadata::StagedMetadataSelection::create(
-                std::move(captured->sources), preferred_views));
+            return metadata::StagedMetadataSelection::create(std::move(captured->sources),
+                                                             preferred_views);
         }));
 }
 
@@ -796,28 +795,6 @@ void TaggerSession::showProvisional(metadata::StagedMetadataSelection selection)
     provisional_ = true;
     buildGrid(std::move(selection));
     emit changed();
-}
-
-void TaggerSession::describeSelection(const metadata::StagedMetadataSelection& selection) {
-    const auto item_count = selection.item_count();
-    const auto source_count = selection.distinct_source_count();
-    const auto field_count = selection.field_count();
-    const auto revision_count = selection.item_revision_count();
-    loaded_item_count_ = item_count;
-    selected_item_count_ = item_count;
-    loaded_source_count_ = source_count;
-    loaded_field_count_ = field_count;
-    selection_summary_ =
-        QStringLiteral("%1 of %2 files selected · %3 %4 · %5 fields")
-            .arg(item_count)
-            .arg(item_count)
-            .arg(source_count)
-            .arg(pluralized(source_count, QStringLiteral("source"), QStringLiteral("sources")))
-            .arg(field_count);
-    revision_summary_ = revision_count == item_count
-                            ? QStringLiteral("source revisions captured")
-                            : QStringLiteral("%1 rows have no captured source revision")
-                                  .arg(item_count - revision_count);
 }
 
 void TaggerSession::fetchCovers(std::vector<std::vector<std::size_t>> albums) {
@@ -852,20 +829,9 @@ void TaggerSession::fetchNextCover() {
         emit coversFetched(staged, asked);
         return;
     }
-    const auto items = covers_to_fetch_.front();
+    auto items = std::move(covers_to_fetch_.front());
     covers_to_fetch_.pop_front();
-    // Its files, and only them: the scope the cover is staged for.
-    QItemSelection rows;
-    for (const auto item : items) {
-        const auto row = static_cast<int>(item);
-        if (row < grid_model_->rowCount()) {
-            rows.select(grid_model_->index(row, 0),
-                        grid_model_->index(row, grid_model_->columnCount() - 1));
-        }
-    }
-    file_selection_->select(rows, QItemSelectionModel::ClearAndSelect);
-    selection_debounce_.stop();
-    updateSelectionProjection();
+    selectRows(items);
     setStatus(QStringLiteral("Fetching covers · album %1 of %2…")
                   .arg(covers_asked_ - covers_to_fetch_.size())
                   .arg(covers_asked_));
@@ -889,6 +855,24 @@ void TaggerSession::fetchNextCover() {
     });
 }
 
+// A reset clears Qt's selection. Inserting a column also leaves the old rows
+// only partly selected. Restore whole rows, grouping consecutive tracks.
+void TaggerSession::selectRows(const std::span<const std::size_t> items) {
+    QItemSelection rows;
+    for (std::size_t first = 0; first < items.size();) {
+        auto last = first;
+        while (last + 1U < items.size() && items[last + 1U] == items[last] + 1U) {
+            ++last;
+        }
+        rows.select(
+            grid_model_->index(static_cast<int>(items[first]), 0),
+            grid_model_->index(static_cast<int>(items[last]), grid_model_->columnCount() - 1));
+        first = last + 1U;
+    }
+    file_selection_->select(rows, QItemSelectionModel::ClearAndSelect);
+    updateSelectionProjection();
+}
+
 void TaggerSession::selectAllRows() {
     if (grid_model_ == nullptr || grid_model_->rowCount() == 0) {
         return;
@@ -903,125 +887,96 @@ void TaggerSession::selectAllRows() {
 
 void TaggerSession::finishSelection() {
     reading_progress_timer_.stop();
-    const auto result = selection_watcher_.result();
-    if (provisional_ && grid_model_ != nullptr) {
-        // The grid is open on cached tags. Read, the files' own
-        // take their place, drafts and all; not read, the cached ones stay
-        // to be looked at, and nothing is saved from them.
-        if (!result || !*result) {
-            const auto why = !result ? QStringLiteral("The selection task returned no result")
-                             : (*result).error().code == core::ErrorCode::cancelled
-                                 ? QStringLiteral("Reading stopped")
-                                 : display_utf8((*result).error().message);
+    const auto reading = std::exchange(reading_, {});
+    auto result = selection_watcher_.future().takeResult();
+    const auto reason = std::exchange(reread_reason_, metadata::MetadataReread::original);
+    if (!result) {
+        const auto stopped = result.error().code == core::ErrorCode::cancelled;
+        const auto message = display_utf8(result.error().message);
+        if (grid_model_) {
             sticky_status_ = QStringLiteral("%1 · the tags shown are cached; scripts and Save need "
                                             "them read -- open the editor again to read them")
-                                 .arg(why);
+                                 .arg(stopped ? QStringLiteral("Reading stopped") : message);
             setStatus(sticky_status_);
-            rewritten_items_.clear();
-            reading_written_ = false;
-            reading_converted_ = false;
-            converted_items_.clear();
-            apply_after_convert_ = false;
-            emit changed();
-            return;
+        } else {
+            summary_ = QStringLiteral("Properties unavailable");
+            setStatus(QStringLiteral("Read-only metadata preview"));
+            loading_text_ = stopped ? QStringLiteral("Reading stopped. Close this window, or open "
+                                                     "it again to read the tags anew.")
+                                    : message;
         }
-        const auto rewritten = std::exchange(rewritten_items_, {});
-        const auto after_own_write = std::exchange(reading_written_, false);
-        const auto changed_since = std::exchange(reading_changed_, false);
-        // Rows read at what was converted from their files.
-        const auto converted = std::exchange(converted_items_, {});
-        auto adopted = grid_model_->adoptReadSelection(std::move(**result), rewritten, converted);
-        if (!adopted) {
-            sticky_status_ = QStringLiteral("The tags read could not replace the cached ones · %1")
-                                 .arg(display_utf8(adopted.error().message));
-            setStatus(sticky_status_);
-            emit changed();
-            return;
-        }
-        provisional_ = false;
-        if (std::exchange(reading_converted_, false)) {
-            // What was converted, read, its draft carried: Apply
-            // goes on with it.
-            describeSelection(grid_model_->selection());
-            selectAllRows();
-            setStatus(converted_status_);
-            reportUnreadable();
-            updateTechnicalSummary();
-            emit changed();
-            if (std::exchange(apply_after_convert_, false)) {
-                startWritePlan();
-            }
-            return;
-        }
-        if (after_own_write) {
-            // Written here; what it said stays said.
-            sticky_status_.clear();
-            setStatus(std::exchange(written_status_, {}));
-            reportUnreadable();
-            updateTechnicalSummary();
-            emit changed();
-            return;
-        }
-        if (changed_since) {
-            // Its scripts ran when it was opened; the draft is the person's.
-            describeSelection(grid_model_->selection());
-            selectAllRows();
-            const auto kept = adopted->first;
-            sticky_status_ =
-                QStringLiteral("Changed since read · read again, %L1 %2 kept · check, then apply "
-                               "again")
-                    .arg(kept)
-                    .arg(kept == 1U ? QStringLiteral("draft") : QStringLiteral("drafts"));
-            setStatus(sticky_status_);
-            reportUnreadable();
-            updateTechnicalSummary();
-            emit changed();
-            return;
-        }
-        describeSelection(grid_model_->selection());
+        emit changed();
+        return;
+    }
+    if (!grid_model_) {
+        buildGrid(std::move(*result));
+        reportUnreadable(*reading);
+        return;
+    }
+
+    using Reread = metadata::MetadataReread;
+    const auto chosen = reason == Reread::written ? selectedItems() : std::vector<std::size_t>{};
+    const auto current = file_selection_->currentIndex().row();
+    auto adopted = grid_model_->adoptReadSelection(std::move(*result), reading->rows);
+    if (!adopted) {
+        sticky_status_ = QStringLiteral("The tags read could not replace the cached ones · %1")
+                             .arg(display_utf8(adopted.error().message));
+        setStatus(sticky_status_);
+        emit changed();
+        return;
+    }
+    provisional_ = false;
+    if (reason == Reread::written) {
+        file_selection_->setCurrentIndex(grid_model_->index(current, 0),
+                                         QItemSelectionModel::NoUpdate);
+        selectRows(chosen);
+        sticky_status_.clear();
+        setStatus(std::exchange(written_status_, {}));
+    } else {
         selectAllRows();
         const auto [kept, unchanged] = *adopted;
-        sticky_status_ =
-            kept + unchanged == 0U
-                ? QStringLiteral("Tags read")
-                : QStringLiteral("Tags read · %L1 %2 kept%3")
-                      .arg(kept)
-                      .arg(kept == 1U ? QStringLiteral("draft") : QStringLiteral("drafts"))
-                      .arg(unchanged == 0U
-                               ? QString{}
-                               : QStringLiteral(", %L1 already so in the files").arg(unchanged));
-        setStatus(sticky_status_);
-        reportUnreadable();
+        const auto drafts = pluralized(kept, QStringLiteral("draft"), QStringLiteral("drafts"));
+        if (reason == Reread::converted) {
+            setStatus(converted_status_);
+        } else if (reason == Reread::changed) {
+            sticky_status_ =
+                QStringLiteral(
+                    "Changed since read · read again, %L1 %2 kept · check, then apply again")
+                    .arg(kept)
+                    .arg(drafts);
+            setStatus(sticky_status_);
+        } else {
+            sticky_status_ =
+                kept + unchanged == 0U
+                    ? QStringLiteral("Tags read")
+                    : QStringLiteral("Tags read · %L1 %2 kept%3")
+                          .arg(kept)
+                          .arg(drafts)
+                          .arg(
+                              unchanged == 0U
+                                  ? QString{}
+                                  : QStringLiteral(", %L1 already so in the files").arg(unchanged));
+            setStatus(sticky_status_);
+        }
+    }
+    reportUnreadable(*reading);
+    if (reason == Reread::original) {
         stageAutomaticTransformations();
+    }
+    // Restoring an empty selection emits no selectionChanged after reset.
+    if (!file_selection_->hasSelection()) {
         updateTechnicalSummary();
-        emit changed();
-        return;
     }
-    if (result && !*result && (*result).error().code == core::ErrorCode::cancelled) {
-        summary_ = QStringLiteral("Properties unavailable");
-        setStatus(QStringLiteral("Read-only metadata preview"));
-        loading_text_ = QStringLiteral("Reading stopped. Close this window, or open it again to "
-                                       "read the tags anew.");
-        emit changed();
-        return;
+    emit changed();
+    if (reason == Reread::converted) {
+        startWritePlan();
     }
-    if (!result || !*result) {
-        const auto message = result ? display_utf8(result->error().message)
-                                    : QStringLiteral("The selection task returned no result");
-        summary_ = QStringLiteral("Properties unavailable");
-        setStatus(QStringLiteral("Read-only metadata preview"));
-        loading_text_ = message;
-        emit changed();
-        return;
-    }
-    buildGrid(std::move(**result));
-    reportUnreadable();
 }
 
-void TaggerSession::reportUnreadable() {
+void TaggerSession::reportUnreadable(const Reading& reading) {
     // Shown, but as cached and never written: said, with which and why.
-    if (reading_ != nullptr && !reading_->unreadable.empty()) {
-        const auto& unreadable = reading_->unreadable;
+    if (!reading.unreadable.empty()) {
+        const auto& unreadable = reading.unreadable;
         QStringList named;
         for (std::size_t index = 0; index < unreadable.size() && index < 20U; ++index) {
             named << QStringLiteral("%1: %2").arg(
@@ -1043,8 +998,7 @@ void TaggerSession::reportUnreadable() {
 }
 
 void TaggerSession::buildGrid(metadata::StagedMetadataSelection selection) {
-    describeSelection(selection);
-
+    selected_item_count_ = selection.item_count();
     grid_model_ = new MetadataGridModel(std::move(selection), std::move(track_labels_), this);
     aggregate_model_ = new MetadataAggregateModel(grid_model_, this);
     file_selection_ = new QItemSelectionModel(grid_model_, this);
@@ -1084,7 +1038,6 @@ void TaggerSession::buildGrid(metadata::StagedMetadataSelection selection) {
     emit gridReady();
     selectAllRows();
     stageAutomaticTransformations();
-    updateTechnicalSummary();
     emit gridFilled();
     emit changed();
 }
@@ -1129,11 +1082,8 @@ QString TaggerSession::commonFolder() const {
 std::vector<std::size_t> TaggerSession::itemsOrAll() const {
     auto items = selectedItems();
     if (items.empty() && grid_model_ != nullptr) {
-        items.reserve(grid_model_->selection().item_count());
-        for (std::size_t item_index = 0U; item_index < grid_model_->selection().item_count();
-             ++item_index) {
-            items.push_back(item_index);
-        }
+        items.resize(grid_model_->selection().item_count());
+        std::iota(items.begin(), items.end(), std::size_t{0});
     }
     return items;
 }
@@ -1142,15 +1092,9 @@ void TaggerSession::updateSelectionProjection() {
     if (aggregate_model_ == nullptr || file_selection_ == nullptr) {
         return;
     }
+    selection_debounce_.stop();
     auto selected_items = selectedItems();
     selected_item_count_ = selected_items.size();
-    selection_summary_ = QStringLiteral("%1 of %2 files selected · %3 %4 · %5 fields")
-                             .arg(selected_item_count_)
-                             .arg(loaded_item_count_)
-                             .arg(loaded_source_count_)
-                             .arg(pluralized(loaded_source_count_, QStringLiteral("source"),
-                                             QStringLiteral("sources")))
-                             .arg(loaded_field_count_);
     updateDraftState(draft_count_, can_undo_, can_redo_);
     updateArtworkScope(selected_items);
     aggregate_model_->setSelectedItems(std::move(selected_items));
@@ -1235,20 +1179,14 @@ core::Result<QString> TaggerSession::storeCoverArtImage(const QString& release_i
     const auto jpeg = bytes.size() > 3 && static_cast<unsigned char>(bytes.at(0)) == 0xFFU &&
                       static_cast<unsigned char>(bytes.at(1)) == 0xD8U;
     if (!png && !jpeg) {
-        return std::unexpected(core::Error{
-            .code = core::ErrorCode::backend,
-            .message = "the Cover Art Archive image is neither PNG nor JPEG",
-            .context = {},
-        });
+        return core::fail(core::ErrorCode::backend,
+                          "the Cover Art Archive image is neither PNG nor JPEG");
     }
     if (!cover_art_directory_) {
         auto directory = std::make_unique<QTemporaryDir>();
         if (!directory->isValid()) {
-            return std::unexpected(core::Error{
-                .code = core::ErrorCode::io,
-                .message = "no temporary directory holds the downloaded cover",
-                .context = {},
-            });
+            return core::fail(core::ErrorCode::io,
+                              "no temporary directory holds the downloaded cover");
         }
         cover_art_directory_ = std::move(directory);
     }
@@ -1261,11 +1199,7 @@ core::Result<QString> TaggerSession::storeCoverArtImage(const QString& release_i
     QFile file{path};
     if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate) ||
         file.write(bytes) != bytes.size()) {
-        return std::unexpected(core::Error{
-            .code = core::ErrorCode::io,
-            .message = "the downloaded cover could not be stored",
-            .context = {},
-        });
+        return core::fail(core::ErrorCode::io, "the downloaded cover could not be stored");
     }
     file.close();
     return path;
@@ -1292,12 +1226,23 @@ void TaggerSession::updateDraftState(const int patch_count, const bool can_undo,
     draft_count_ = patch_count;
     can_undo_ = can_undo;
     can_redo_ = can_redo;
-    summary_ = patch_count == 0 ? selection_summary_
-                                : QStringLiteral("%1 · %2 staged %3")
-                                      .arg(selection_summary_)
-                                      .arg(patch_count)
-                                      .arg(patch_count == 1 ? QStringLiteral("change")
-                                                            : QStringLiteral("changes"));
+    if (grid_model_) {
+        const auto& selection = grid_model_->selection();
+        const auto sources = selection.distinct_source_count();
+        summary_ =
+            QStringLiteral("%1 of %2 files selected · %3 %4 · %5 fields")
+                .arg(selected_item_count_)
+                .arg(selection.item_count())
+                .arg(sources)
+                .arg(pluralized(sources, QStringLiteral("source"), QStringLiteral("sources")))
+                .arg(selection.field_count());
+        if (patch_count != 0) {
+            summary_ +=
+                QStringLiteral(" · %1 staged %2")
+                    .arg(patch_count)
+                    .arg(patch_count == 1 ? QStringLiteral("change") : QStringLiteral("changes"));
+        }
+    }
     if (!sticky_status_.isEmpty()) {
         setStatus(sticky_status_, sticky_status_.contains(QStringLiteral("<a href")));
     } else if (artwork_ != nullptr && artwork_->hasPendingChanges()) {
@@ -1354,7 +1299,7 @@ bool TaggerSession::canEditValues() const {
 bool TaggerSession::canTransform() const {
     return !provisional_ && !transformation_dialog_open_ && grid_model_ != nullptr &&
            selectionReady() && !exact_values_dialog_open_ && !field_name_dialog_open_ &&
-           !write_plan_running_ && !apply_running_ && !artwork_operation_running_;
+           !write_plan_running_ && !applyRunning() && !artwork_operation_running_;
 }
 
 bool TaggerSession::canIdentify() const {
@@ -1367,10 +1312,10 @@ bool TaggerSession::canApply() const {
     const auto has_metadata_effect = save_tags_ && draft_count_ > 0;
     const auto has_path_effect = rename_files_ || move_files_;
     const auto converts = convert_on_apply_ && convertAvailable();
-    return grid_model_ != nullptr && !provisional_ && !replaygain_running_ &&
+    return grid_model_ != nullptr && !provisional_ && !replaygain_running_ && !fetchingCovers() &&
            (has_metadata_effect || has_path_effect || replaygain_on_apply_ || converts ||
             (artwork_ != nullptr && artwork_->hasPendingChanges())) &&
-           !transformation_catalog_loading_ && !write_plan_running_ && !apply_running_ &&
+           !transformation_catalog_loading_ && !write_plan_running_ && !applyRunning() &&
            !artwork_operation_running_;
 }
 
@@ -1447,14 +1392,7 @@ int TaggerSession::addField(const QString& name) {
     if (aggregate_model_ == nullptr) {
         return -1;
     }
-    std::vector<int> selected_rows;
-    if (file_selection_ != nullptr) {
-        const auto indexes = file_selection_->selectedRows(0);
-        selected_rows.reserve(static_cast<std::size_t>(indexes.size()));
-        for (const auto& index : indexes) {
-            selected_rows.push_back(index.row());
-        }
-    }
+    const auto selected = selectedItems();
     const auto result = aggregate_model_->ensureField(name);
     if (!result) {
         setStatus(QStringLiteral("Field could not be added · %1")
@@ -1476,17 +1414,7 @@ int TaggerSession::addField(const QString& name) {
     if (recent_field_names_.size() > maximum_recent_field_names) {
         recent_field_names_.resize(maximum_recent_field_names);
     }
-    if (file_selection_ != nullptr && grid_model_ != nullptr) {
-        QItemSelection restored_selection;
-        for (const auto row : selected_rows) {
-            const auto track = grid_model_->index(row, 0);
-            restored_selection.select(track, track);
-        }
-        file_selection_->select(restored_selection,
-                                QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
-    }
-    loaded_field_count_ = static_cast<std::size_t>(aggregate_model_->rowCount());
-    updateSelectionProjection();
+    selectRows(selected);
     return *result;
 }
 
@@ -1683,38 +1611,21 @@ void TaggerSession::setMultilineValue(const int row, const QString& text) {
         aggregate_model_->setData(aggregate_model_->index(row, 2), text, Qt::EditRole));
 }
 
-// Staging that introduces new fields inserts grid columns, and inserted
-// columns are not part of the existing row selection — Qt then reports the
-// rows as no longer fully selected and the fields pane projects an empty
-// selection. Re-selecting the same rows keeps the view truthful.
 bool TaggerSession::stageTransformation(const metadata::MetadataTransformationPreview& preview,
                                         const QStringList& step_sources) {
     if (grid_model_ == nullptr) {
         return false;
     }
-    QList<int> selected_rows;
-    if (file_selection_ != nullptr) {
-        const auto rows = file_selection_->selectedRows();
-        selected_rows.reserve(rows.size());
-        for (const auto& row : rows) {
-            selected_rows.push_back(row.row());
-        }
-    }
+    const auto selected = selectedItems();
     const auto columns_before = grid_model_->columnCount();
     if (!grid_model_->stageTransformation(preview, step_sources)) {
         return false;
     }
-    if (grid_model_->columnCount() != columns_before && file_selection_ != nullptr &&
-        !selected_rows.isEmpty()) {
-        QItemSelection restored;
-        const auto last_column = grid_model_->columnCount() - 1;
-        for (const auto row : selected_rows) {
-            restored.select(grid_model_->index(row, 0), grid_model_->index(row, last_column));
-        }
-        file_selection_->select(restored, QItemSelectionModel::ClearAndSelect);
+    if (grid_model_->columnCount() != columns_before) {
+        selectRows(selected);
+    } else {
+        updateSelectionProjection();
     }
-    loaded_field_count_ = grid_model_->selection().field_count();
-    updateSelectionProjection();
     return true;
 }
 
@@ -1849,7 +1760,7 @@ void TaggerSession::stageAutomaticTransformations() {
     // Scripts read the files' own tags; with cached ones shown they
     // run once those are in.
     if (grid_model_ == nullptr || provisional_ || automatic_stage_running_ || proposal_running_ ||
-        write_plan_running_ || apply_running_) {
+        write_plan_running_ || applyRunning()) {
         return;
     }
     auto combined = combinedAutomaticChain();
@@ -1857,12 +1768,8 @@ void TaggerSession::stageAutomaticTransformations() {
         return;
     }
     automatic_step_sources_ = combined->step_sources;
-    std::vector<std::size_t> items;
-    items.reserve(grid_model_->selection().item_count());
-    for (std::size_t item_index = 0U; item_index < grid_model_->selection().item_count();
-         ++item_index) {
-        items.push_back(item_index);
-    }
+    std::vector<std::size_t> items(grid_model_->selection().item_count());
+    std::iota(items.begin(), items.end(), std::size_t{0});
     if (items.empty()) {
         return;
     }
@@ -1966,7 +1873,7 @@ std::optional<TaggerSession::AutomaticChainPlan> TaggerSession::combinedAutomati
 
 void TaggerSession::startProposals() {
     if (grid_model_ == nullptr || provisional_ || proposal_running_ || write_plan_running_ ||
-        apply_running_) {
+        applyRunning()) {
         return;
     }
     auto items = itemsOrAll();
@@ -2061,8 +1968,9 @@ std::optional<std::int64_t> TaggerSession::durationOf(const std::size_t item) co
     }
     if (const auto* source = itemSource(item)) {
         if (const auto known = technical_cache_.find(source->raw_path);
-            known != technical_cache_.end() && known->second && known->second->duration_ms >= 0) {
-            return known->second->duration_ms;
+            known != technical_cache_.end() && known->second.info &&
+            known->second.info->duration_ms >= 0) {
+            return known->second.info->duration_ms;
         }
     }
     return std::nullopt;
@@ -2073,62 +1981,37 @@ bool TaggerSession::canStageProposals() const {
            !automatic_stage_running_ && !waiting_proposals_;
 }
 
-void TaggerSession::readAgain(std::vector<Rewritten> written, std::vector<std::size_t> stale) {
-    // Read again as when opened over cached tags: nothing saved
-    // until read, and the draft carried onto what the files now hold.
-    const auto& selection = grid_model_->selection();
-    sources_.clear();
-    sources_.reserve(selection.item_count());
-    for (std::size_t item = 0U; item < selection.item_count(); ++item) {
-        sources_.push_back(selection.source(item));
-    }
-    rewritten_items_.clear();
-    for (auto& rewritten : written) {
-        if (rewritten.item >= sources_.size()) {
-            continue;
-        }
-        auto& source = sources_[rewritten.item];
-        source.raw_path = std::move(rewritten.raw_path);
-        source.source_revision.reset();
-        source.needs_metadata_capture = true;
-        rewritten_items_.push_back(rewritten.item);
-    }
-    for (const auto item : stale) {
-        if (item < sources_.size()) {
-            sources_[item].source_revision.reset();
-            sources_[item].needs_metadata_capture = true;
-        }
-    }
-    provisional_ = true;
-    setStatus(QStringLiteral("Reading the files written…"));
-    emit changed();
-    startSelection();
-}
-
-void TaggerSession::readChangedAgain(std::vector<std::size_t> items) {
-    if (grid_model_ == nullptr || items.empty()) {
-        return;
+bool TaggerSession::readAgain(metadata::MetadataReread reason, const RereadPaths& paths) {
+    if (paths.empty() || grid_model_ == nullptr) {
+        return false;
     }
     const auto& selection = grid_model_->selection();
-    sources_.clear();
-    sources_.reserve(selection.item_count());
+    RowPaths replacements;
     for (std::size_t item = 0U; item < selection.item_count(); ++item) {
-        sources_.push_back(selection.source(item));
-    }
-    for (const auto item : items) {
-        if (item < sources_.size()) {
-            sources_[item].source_revision.reset();
-            sources_[item].needs_metadata_capture = true;
+        const auto path = paths.find(selection.source(item).raw_path);
+        if (path != paths.end()) {
+            replacements.emplace_back(item, path->second);
         }
     }
-    rewritten_items_.clear();
-    reading_changed_ = true;
+    const auto count = replacements.size();
+    if (count == 0U) {
+        return false;
+    }
+    reread_reason_ = reason;
     provisional_ = true;
-    setStatus(QStringLiteral("%L1 %2 changed since read · reading again, the draft kept…")
-                  .arg(items.size())
-                  .arg(items.size() == 1U ? QStringLiteral("file") : QStringLiteral("files")));
+    if (reason == metadata::MetadataReread::converted) {
+        updateApplySummary();
+        setStatus(converted_status_ + QStringLiteral(" · reading them…"));
+    } else if (reason == metadata::MetadataReread::changed) {
+        setStatus(QStringLiteral("%L1 %2 changed since read · reading again, the draft kept…")
+                      .arg(count)
+                      .arg(count == 1U ? QStringLiteral("file") : QStringLiteral("files")));
+    } else {
+        setStatus(QStringLiteral("Reading the files written…"));
+    }
     emit changed();
-    startSelection();
+    startSelection(std::move(replacements));
+    return true;
 }
 
 std::vector<TaggerSession::Identify> TaggerSession::identifyAlbums() const {
@@ -2277,7 +2160,7 @@ void TaggerSession::setReplayGainExpression(const QString& expression) {
 // graph and stage REPLAYGAIN_* values as ordinary colored draft edits — the
 // grid is the write, exactly like every provider.
 void TaggerSession::startReplayGainScan(std::vector<std::size_t> forced_items) {
-    if (grid_model_ == nullptr || replaygain_running_ || proposal_running_ || apply_running_ ||
+    if (grid_model_ == nullptr || replaygain_running_ || proposal_running_ || applyRunning() ||
         write_plan_running_) {
         return;
     }
@@ -2957,794 +2840,17 @@ void TaggerSession::rememberActionChoices() const {
     }
 }
 
-// Apply.
-
-void TaggerSession::invalidateWritePlan() {
-    ++write_plan_generation_;
-    write_plan_cancellation_.request_cancellation();
-    write_plan_cancellation_ = core::CancellationSource{};
-    updateApplySummary();
-    emit changed();
-}
-
-void TaggerSession::startWritePlan() {
-    // Never a plan from cached tags.
-    if (provisional_) {
-        setStatus(QStringLiteral("Save waits for the tags to be read"));
-        emit changed();
-        return;
-    }
-    // Converted first; the rest is done to what was made, once it
-    // is read (finishSelection calls this again).
-    if (convert_on_apply_ && convertAvailable() && !apply_running_ && !write_plan_running_) {
-        startConversion();
-        return;
-    }
-    // ReplayGain first, into the draft; then this again, writing it all.
-    if (replaygain_on_apply_ && !std::exchange(gains_measured_, false) && grid_model_ != nullptr) {
-        std::vector<std::size_t> all(grid_model_->selection().item_count());
-        std::iota(all.begin(), all.end(), std::size_t{0U});
-        if (auto items = itemsNeedingGain(std::move(all)); !items.empty()) {
-            apply_after_gains_ = measureBeforeWrite(std::move(items));
-            if (apply_after_gains_) {
-                return;
-            }
-        }
-    }
-    const auto artwork_intents = artwork_ != nullptr
-                                     ? artwork_->pendingIntents()
-                                     : std::vector<metadata::ArtworkWritePlanIntent>{};
-    const operations::PreparationOperationSelection operation_selection{
-        .save_tags = save_tags_ || !artwork_intents.empty(),
-        .rename_files = rename_files_,
-        .move_files = move_files_,
-        .replaygain = false,
-    };
-    const auto cover_policy = SettingsKeys::artworkPolicy();
-    const auto has_path_operation =
-        operation_selection.rename_files || operation_selection.move_files;
-    if (grid_model_ == nullptr || write_plan_running_ ||
-        (!operation_selection.save_tags && !has_path_operation)) {
-        return;
-    }
-    const auto refuse = [this](const QString& text) {
-        setStatus(text);
-        emit changed();
-    };
-    std::optional<operations::OutputLayoutProfile> output_layout;
-    std::optional<operations::DestinationProfile> destination;
-    if (has_path_operation) {
-        if (!editing_output_layout_id_) {
-            refuse(QStringLiteral("Select a saved naming layout before applying"));
-            return;
-        }
-        const auto layout = std::ranges::find(output_layout_catalog_, *editing_output_layout_id_,
-                                              &persistence::SavedOutputLayoutProfile::id);
-        if (layout == output_layout_catalog_.end()) {
-            refuse(QStringLiteral("The selected naming layout is unavailable"));
-            return;
-        }
-        output_layout = layout->profile;
-        if (operation_selection.move_files) {
-            destination = moveDestination();
-            if (!destination) {
-                refuse(QStringLiteral("Choose where to move to before applying"));
-                return;
-            }
-        }
-    }
-    auto draft = save_tags_ ? grid_model_->patches() : metadata::StagedMetadataPatchSet{};
-    std::vector<std::size_t> items;
-    items.reserve(grid_model_->selection().item_count());
-    for (std::size_t item_index = 0U; item_index < grid_model_->selection().item_count();
-         ++item_index) {
-        items.push_back(item_index);
-    }
-    if (items.empty() || (draft.empty() && !has_path_operation && artwork_intents.empty())) {
-        return;
-    }
-
-    ++write_plan_generation_;
-    write_plan_job_generation_ = write_plan_generation_;
-    write_plan_cancellation_.request_cancellation();
-    write_plan_cancellation_ = core::CancellationSource{};
-    PreparationRequest request{
-        .selection = grid_model_->sharedSelection(),
-        .draft = std::move(draft),
-        .items = std::move(items),
-        .operations = operation_selection,
-        .layout = std::move(output_layout),
-        .destination = std::move(destination),
-        .options = writePlanOptions(),
-        .artwork = artwork_intents,
-        .cover_policy = cover_policy,
-        .tools = services_.tools,
-    };
-    const auto cancellation = write_plan_cancellation_.token();
-    write_plan_running_ = true;
-    awake_ = KeepAwake::hold(QStringLiteral("Writing tags"));
-    if (artwork_ != nullptr) {
-        artwork_->setWorking(true);
-    }
-    setStatus(QStringLiteral("Checking files…"));
-    emit changed();
-    write_plan_watcher_.setFuture(QtConcurrent::run([request = std::move(request),
-                                                     cancellation]() mutable {
-        // WYSIWYG apply: the plan writes exactly the staged draft.
-        return std::make_shared<WritePlanResult>(planPreparation(std::move(request), cancellation));
-    }));
-}
-
-void TaggerSession::finishWritePlan() {
-    const auto generation = write_plan_job_generation_;
-    const auto result = write_plan_watcher_.result();
-    write_plan_running_ = false;
-    if (!apply_running_) {
-        awake_.reset();
-    }
-    if (artwork_ != nullptr) {
-        artwork_->setWorking(false);
-    }
-    if (generation != write_plan_generation_) {
-        emit changed();
-        return;
-    }
-    if (!result || !*result) {
-        const auto message = result ? display_utf8(result->error().message)
-                                    : QStringLiteral("The preparation task returned no result");
-        setStatus(QStringLiteral("Nothing was changed · %1").arg(message));
-        emit changed();
-        return;
-    }
-
-    auto plan = std::make_shared<const operations::PreparationPlan>(std::move(**result));
-    if (plan->ready()) {
-        std::vector<metadata::FolderImageWritePlan> folders;
-        if (plan->metadata) {
-            for (const auto& source : plan->metadata->sources) {
-                if (source.artwork && source.artwork->folder_image) {
-                    folders.push_back(*source.artwork->folder_image);
-                }
-            }
-        }
-        // A folder cover is written beside the files where they
-        // are; one whose files would move away from it waits for them to be
-        // moved first. A file renamed or moved to where it already is moves
-        // nowhere: its cover, tags and gains are written as without them.
-        if (!folders.empty() && plan->path_preflight) {
-            const auto moving =
-                std::ranges::any_of(plan->path_preflight->sources, [&folders](const auto& source) {
-                    return source.publication != operations::OutputPathPublicationKind::no_change &&
-                           std::ranges::any_of(folders, [&source](const auto& folder) {
-                               return std::filesystem::path{folder.raw_path}.parent_path() ==
-                                      std::filesystem::path{source.planned.source_raw_path}
-                                          .parent_path();
-                           });
-                });
-            if (moving) {
-                setStatus(
-                    QStringLiteral("Save folder covers before moving these files away from them"));
-                emit changed();
-                return;
-            }
-        }
-        emit changed();
-        if (folders.empty()) {
-            startApply(std::move(plan));
-            return;
-        }
-        pending_plan_ = std::move(plan);
-        emit folderImagesReviewRequested(std::move(folders));
-        return;
-    }
-
-    // Blocked only because files changed since they were read --
-    // another tagger wrote them, or another window: nothing to fix by hand.
-    // They are read again and the draft carried over, for another look.
-    if (plan->metadata && grid_model_ != nullptr) {
-        const auto changed_only =
-            std::ranges::none_of(plan->issues, [](const auto& issue) { return issue.blocking; }) &&
-            !(plan->output_paths &&
-              std::ranges::any_of(plan->output_paths->issues,
-                                  [](const auto& issue) { return issue.blocking; })) &&
-            !(plan->path_preflight &&
-              std::ranges::any_of(plan->path_preflight->issues,
-                                  [](const auto& issue) { return issue.blocking; })) &&
-            std::ranges::none_of(plan->metadata->cue_sheets,
-                                 [](const auto& sheet) {
-                                     return std::ranges::any_of(
-                                         sheet.issues,
-                                         [](const auto& issue) { return issue.blocking; });
-                                 }) &&
-            std::ranges::none_of(plan->metadata->sidecars, [](const auto& sidecar) {
-                return std::ranges::any_of(sidecar.issues,
-                                           [](const auto& issue) { return issue.blocking; });
-            });
-        std::set<std::string> changed;
-        bool other = false;
-        for (const auto& source : plan->metadata->sources) {
-            for (const auto& issue : source.issues) {
-                if (!issue.blocking) {
-                    continue;
-                }
-                if (issue.kind == metadata::MetadataWritePlanIssueKind::source_changed) {
-                    changed.insert(source.raw_path);
-                } else {
-                    other = true;
-                }
-            }
-        }
-        if (changed_only && !other && !changed.empty()) {
-            std::vector<std::size_t> items;
-            const auto& selection = grid_model_->selection();
-            for (std::size_t item = 0U; item < selection.item_count(); ++item) {
-                if (changed.contains(selection.source(item).raw_path)) {
-                    items.push_back(item);
-                }
-            }
-            if (!items.empty()) {
-                readChangedAgain(std::move(items));
-                return;
-            }
-        }
-    }
-
-    // Blocked: nothing was written; list only what needs attention.
-    std::vector<PreparationFeedbackRow> rows;
-    const auto add_row = [&rows](const std::string& raw_path, const QString& detail) {
-        rows.push_back(PreparationFeedbackRow{
-            .file = raw_path.empty() ? QStringLiteral("Selection")
-                                     : QString::fromStdString(core::display_raw_path(raw_path)),
-            .detail = detail,
-        });
-    };
-    const auto metadata_issue = [](const auto& issue) {
-        return QStringLiteral("%1: %2").arg(
-            display_utf8(metadata::metadata_write_plan_issue_kind_name(issue.kind)),
-            display_utf8(issue.error.message));
-    };
-    for (const auto& issue : plan->issues) {
-        if (issue.blocking) {
-            add_row({}, display_utf8(issue.message));
-        }
-    }
-    if (plan->metadata) {
-        for (const auto& source : plan->metadata->sources) {
-            for (const auto& issue : source.issues) {
-                if (issue.blocking) {
-                    add_row(source.raw_path, metadata_issue(issue));
-                }
-            }
-        }
-        for (const auto& sheet : plan->metadata->cue_sheets) {
-            for (const auto& issue : sheet.issues) {
-                if (issue.blocking) {
-                    add_row(sheet.raw_cue_path, metadata_issue(issue));
-                }
-            }
-        }
-        for (const auto& sidecar : plan->metadata->sidecars) {
-            for (const auto& issue : sidecar.issues) {
-                if (issue.blocking) {
-                    add_row(sidecar.raw_audio_path, metadata_issue(issue));
-                }
-            }
-        }
-    }
-    if (plan->output_paths) {
-        for (const auto& issue : plan->output_paths->issues) {
-            if (issue.blocking) {
-                add_row(issue.source_raw_path.value_or(std::string{}),
-                        QStringLiteral("%1: %2").arg(
-                            display_utf8(operations::output_path_plan_issue_kind_name(issue.kind)),
-                            display_utf8(issue.message)));
-            }
-        }
-    }
-    if (plan->path_preflight) {
-        for (const auto& issue : plan->path_preflight->issues) {
-            if (issue.blocking) {
-                add_row(
-                    issue.source_raw_path,
-                    QStringLiteral("%1: %2").arg(
-                        display_utf8(operations::output_path_preflight_issue_kind_name(issue.kind)),
-                        display_utf8(issue.message)));
-            }
-        }
-    }
-    setStatus(
-        QStringLiteral("Nothing was changed · %1 %2")
-            .arg(rows.size())
-            .arg(pluralized(rows.size(), QStringLiteral("problem"), QStringLiteral("problems"))));
-    emit changed();
-    const auto count = rows.size();
-    showFeedback(QStringLiteral("Apply blocked"),
-                 QStringLiteral("Nothing was changed. Fix the %1 below, then apply again.")
-                     .arg(pluralized(count, QStringLiteral("problem"), QStringLiteral("problems"))),
-                 std::move(rows));
-}
-
-void TaggerSession::folderImagesReviewed(const bool accepted) {
-    auto plan = std::move(pending_plan_);
-    if (accepted && plan) {
-        startApply(std::move(plan));
-    }
-}
-
-void TaggerSession::showFeedback(const QString& title, const QString& summary,
-                                 std::vector<PreparationFeedbackRow> rows,
-                                 const bool retry_offered) {
-    emit feedbackRequested(title, summary, std::move(rows), retry_offered);
-}
-
-void TaggerSession::feedbackFinished() {
-    if (!written_items_.empty()) {
-        written_status_ = status_;
-        readWrittenAgain();
-    } else {
-        emit changed();
-    }
-}
-
-void TaggerSession::requestApplyStop() {
-    if (!apply_running_ || apply_stop_requested_) {
-        return;
-    }
-    apply_stop_requested_ = true;
-    apply_cancellation_.request_cancellation();
-    setStatus(QStringLiteral("Stopping after the files already in progress are safe…"));
-    emit changed();
-}
-
-void TaggerSession::startApply(std::shared_ptr<const operations::PreparationPlan> plan) {
-    if (!plan || !plan->ready() || apply_running_) {
-        return;
-    }
-    if (plan->has_path_operation()) {
-        startFileApply(std::move(plan));
-        return;
-    }
-    startMetadataApply(std::move(plan));
-}
-
-void TaggerSession::retryUnfinished() {
-    auto plan = std::move(retry_plan_);
-    if (plan) {
-        startMetadataApply(std::move(plan));
-    }
-}
-
-void TaggerSession::startMetadataApply(std::shared_ptr<const operations::PreparationPlan> plan) {
-    if (!plan->metadata || !services_.plan_applier_factory) {
-        showStickyStatus(QStringLiteral("Metadata Apply is unavailable"));
-        return;
-    }
-    auto applier = services_.plan_applier_factory();
-    if (!applier) {
-        showStickyStatus(QStringLiteral("Metadata Apply is unavailable"));
-        return;
-    }
-    active_metadata_plan_ = plan;
-    retry_plan_.reset();
-    apply_cancellation_.request_cancellation();
-    apply_cancellation_ = core::CancellationSource{};
-    apply_progress_state_ = std::make_shared<MetadataApplyProgressState>();
-    apply_progress_state_->states.assign(plan->metadata->sources.size(),
-                                         operations::MetadataApplySourceState::pending);
-    apply_progress_state_->issues.resize(plan->metadata->sources.size());
-    file_apply_progress_state_.reset();
-    apply_running_ = true;
-    awake_ = KeepAwake::hold(QStringLiteral("Writing tags"));
-    if (artwork_ != nullptr) {
-        artwork_->setWorking(true);
-    }
-    applying_file_paths_ = false;
-    apply_stop_requested_ = false;
-    apply_committed_ = metadata_had_commits_;
-    const auto total = plan->metadata->sources.size();
-    setStatus(QStringLiteral("Saving metadata · 0 of %1").arg(total));
-    progress_maximum_ = static_cast<int>(total);
-    progress_value_ = 0;
-    apply_progress_timer_.start();
-    emit changed();
-
-    const auto cancellation = apply_cancellation_.token();
-    const auto progress_state = apply_progress_state_;
-    metadata_apply_watcher_.setFuture(
-        QtConcurrent::run([plan = std::move(plan), applier = std::move(applier), progress_state,
-                           cancellation]() mutable {
-            const operations::MetadataApplyProgressCallback progress =
-                [progress_state](const operations::MetadataApplyProgress& update) {
-                    std::scoped_lock lock{progress_state->mutex};
-                    if (update.source_index >= progress_state->states.size()) {
-                        return;
-                    }
-                    progress_state->states[update.source_index] = update.state;
-                    progress_state->issues[update.source_index] = update.issue;
-                    progress_state->completed_sources = update.completed_sources;
-                };
-            return std::make_shared<core::Result<operations::MetadataApplyResult>>(
-                applier(*plan->metadata, progress, cancellation));
-        }));
-}
-
-void TaggerSession::startFileApply(std::shared_ptr<const operations::PreparationPlan> plan) {
-    if (!plan->path_preflight || !services_.file_plan_applier_factory) {
-        showStickyStatus(QStringLiteral("File publication Apply is unavailable"));
-        return;
-    }
-    auto applier = services_.file_plan_applier_factory();
-    if (!applier) {
-        showStickyStatus(QStringLiteral("File publication Apply is unavailable"));
-        return;
-    }
-    retry_plan_.reset();
-    apply_cancellation_.request_cancellation();
-    apply_cancellation_ = core::CancellationSource{};
-    file_apply_progress_state_ = std::make_shared<FilePublicationApplyProgressState>();
-    file_apply_progress_state_->states.assign(plan->path_preflight->sources.size(),
-                                              operations::FilePublicationApplySourceState::pending);
-    file_apply_progress_state_->issues.resize(plan->path_preflight->sources.size());
-    apply_progress_state_.reset();
-    apply_running_ = true;
-    awake_ = KeepAwake::hold(QStringLiteral("Writing tags"));
-    if (artwork_ != nullptr) {
-        artwork_->setWorking(true);
-    }
-    applying_file_paths_ = true;
-    apply_stop_requested_ = false;
-    apply_committed_ = false;
-    const auto total = plan->path_preflight->sources.size();
-    setStatus(QStringLiteral("Updating files · 0 of %1").arg(total));
-    progress_maximum_ = static_cast<int>(total);
-    progress_value_ = 0;
-    apply_progress_timer_.start();
-    emit changed();
-
-    const auto cancellation = apply_cancellation_.token();
-    const auto progress_state = file_apply_progress_state_;
-    file_apply_watcher_.setFuture(
-        QtConcurrent::run([plan = std::move(plan), applier = std::move(applier), progress_state,
-                           cancellation]() mutable {
-            const operations::FilePublicationApplyProgressCallback progress =
-                [progress_state](const operations::FilePublicationApplyProgress& update) {
-                    std::scoped_lock lock{progress_state->mutex};
-                    if (update.source_index >= progress_state->states.size()) {
-                        return;
-                    }
-                    progress_state->states[update.source_index] = update.state;
-                    progress_state->issues[update.source_index] = update.issue;
-                    progress_state->completed_sources = update.completed_sources;
-                };
-            return std::make_shared<core::Result<operations::FilePublicationApplyResult>>(
-                applier(*plan, progress, cancellation));
-        }));
-}
-
-void TaggerSession::updateApplyProgress() {
-    if (!apply_running_) {
-        return;
-    }
-    std::size_t completed = 0U;
-    std::size_t total = 0U;
-    if (converting_) {
-        progress_maximum_ = static_cast<int>(convert_total_->load());
-        progress_value_ = static_cast<int>(convert_completed_->load());
-        setStatus(QStringLiteral("Converting · %1 of %2 files%3")
-                      .arg(progress_value_)
-                      .arg(progress_maximum_)
-                      .arg(apply_stop_requested_ ? QStringLiteral(" · stopping…") : QString{}));
-        emit changed();
-        return;
-    }
-    if (applying_file_paths_ && file_apply_progress_state_) {
-        std::scoped_lock lock{file_apply_progress_state_->mutex};
-        completed = file_apply_progress_state_->completed_sources;
-        total = file_apply_progress_state_->states.size();
-    } else if (apply_progress_state_) {
-        std::scoped_lock lock{apply_progress_state_->mutex};
-        completed = apply_progress_state_->completed_sources;
-        total = apply_progress_state_->states.size();
-    } else {
-        return;
-    }
-    progress_value_ = static_cast<int>(completed);
-    setStatus(QStringLiteral("%1 · %2 of %3%4")
-                  .arg(applying_file_paths_ ? QStringLiteral("Updating files")
-                                            : QStringLiteral("Saving metadata"))
-                  .arg(completed)
-                  .arg(total)
-                  .arg(apply_stop_requested_ ? QStringLiteral(" · stopping…") : QString{}));
-    emit changed();
-}
-
-void TaggerSession::finishMetadataApply() {
-    apply_running_ = false;
-    awake_.reset();
-    if (artwork_ != nullptr) {
-        artwork_->setWorking(false);
-    }
-    apply_progress_timer_.stop();
-    const auto result = metadata_apply_watcher_.result();
-    if (result && *result) {
-        metadata_had_commits_ = metadata_had_commits_ || (**result).committed_source_count() > 0U;
-        apply_committed_ = metadata_had_commits_;
-        if (services_.apply_observer) {
-            services_.apply_observer(**result);
-        }
-    }
-    ++write_plan_generation_;
-    apply_progress_state_.reset();
-    if (!result || !*result) {
-        const auto message = result ? display_utf8(result->error().message)
-                                    : QStringLiteral("The Apply task returned no result");
-        setStatus(QStringLiteral("Saving metadata failed · %1").arg(message));
-        emit changed();
-        showFeedback(QStringLiteral("Saving metadata failed"), message, {});
-        return;
-    }
-    const auto& outcome = **result;
-    // What it replaced kept to undo it, and the files written read
-    // again once said.
-    {
-        // Gathered until read: a retry adds to what the first try wrote.
-        std::vector<operations::UndoRequest> written;
-        for (const auto& source : outcome.sources) {
-            if (!source.commit) {
-                continue;
-            }
-            if (!source.commit->journal_id.is_nil()) {
-                written.push_back({.kind = operations::UndoKind::metadata,
-                                   .journal_id = source.commit->journal_id});
-            }
-            if (grid_model_ != nullptr) {
-                const auto& selection = grid_model_->selection();
-                for (std::size_t item = 0U; item < selection.item_count(); ++item) {
-                    if (selection.source(item).raw_path == source.raw_path) {
-                        written_items_.push_back({.item = item, .raw_path = source.raw_path});
-                    }
-                }
-            }
-        }
-        std::ranges::reverse(written);
-        rememberWrite(std::move(written));
-    }
-    // Committed CUE sheets and loudness sidecars count as
-    // saved files; any failure keeps the editor open with the problem listed.
-    const auto saved_sheets = static_cast<std::size_t>(
-        std::ranges::count(outcome.cue_sheets, operations::MetadataApplySourceState::committed,
-                           &operations::CueReplayGainApplyOutcome::state));
-    const auto failed_sheets = static_cast<std::size_t>(
-        std::ranges::count(outcome.cue_sheets, operations::MetadataApplySourceState::failed,
-                           &operations::CueReplayGainApplyOutcome::state));
-    const auto saved_sidecars = static_cast<std::size_t>(
-        std::ranges::count(outcome.sidecars, operations::MetadataApplySourceState::committed,
-                           &operations::LoudnessSidecarApplyOutcome::state));
-    const auto failed_sidecars = static_cast<std::size_t>(
-        std::ranges::count(outcome.sidecars, operations::MetadataApplySourceState::failed,
-                           &operations::LoudnessSidecarApplyOutcome::state));
-    const auto stopped_sheets = outcome.cue_sheets.size() - saved_sheets - failed_sheets +
-                                outcome.sidecars.size() - saved_sidecars - failed_sidecars;
-    apply_committed_ = apply_committed_ || saved_sheets > 0U || saved_sidecars > 0U;
-    const auto saved = outcome.committed_source_count() + saved_sheets + saved_sidecars;
-    if (saved == outcome.sources.size() + outcome.cue_sheets.size() + outcome.sidecars.size()) {
-        if (artwork_ != nullptr) {
-            artwork_->discardPendingChanges();
-        }
-        written_status_ =
-            QStringLiteral("Saved %1 %2")
-                .arg(saved)
-                .arg(pluralized(saved, QStringLiteral("file"), QStringLiteral("files")));
-        setStatus(written_status_);
-        emit changed();
-        readWrittenAgain();
-        return;
-    }
-    std::vector<PreparationFeedbackRow> rows;
-    for (const auto& source : outcome.sources) {
-        if (source.state == operations::MetadataApplySourceState::committed) {
-            continue;
-        }
-        rows.push_back(PreparationFeedbackRow{
-            .file = QString::fromStdString(core::display_raw_path(source.raw_path)),
-            .detail =
-                source.issue ? display_utf8(source.issue->message) : apply_state_text(source.state),
-        });
-    }
-    for (const auto& sheet : outcome.cue_sheets) {
-        if (sheet.state == operations::MetadataApplySourceState::committed) {
-            continue;
-        }
-        rows.push_back(PreparationFeedbackRow{
-            .file = QString::fromStdString(core::display_raw_path(sheet.raw_cue_path)),
-            .detail =
-                sheet.issue ? display_utf8(sheet.issue->message) : apply_state_text(sheet.state),
-        });
-    }
-    for (const auto& sidecar : outcome.sidecars) {
-        if (sidecar.state == operations::MetadataApplySourceState::committed) {
-            continue;
-        }
-        rows.push_back(PreparationFeedbackRow{
-            .file = QString::fromStdString(core::display_raw_path(sidecar.raw_audio_path)),
-            .detail = sidecar.issue ? display_utf8(sidecar.issue->message)
-                                    : apply_state_text(sidecar.state),
-        });
-    }
-    const auto failed = outcome.failed_source_count() + failed_sheets + failed_sidecars;
-    const auto stopped_count = outcome.cancelled_source_count() + stopped_sheets;
-    const auto stopped = stopped_count > 0U && failed == 0U;
-    const auto summary =
-        QStringLiteral("%1 saved · %2 failed · %3 stopped. Saved files are done; the files below "
-                       "need attention. Files with recovery problems may already have changed.")
-            .arg(saved)
-            .arg(failed)
-            .arg(stopped_count);
-    setStatus(QStringLiteral("%1 saved · %2 failed · %3 stopped")
-                  .arg(saved)
-                  .arg(failed)
-                  .arg(stopped_count));
-    // Retry the reviewed per-file intent, retaining its original revision and
-    // fingerprints. Never reconstruct a retry from displayed or freshly read tags.
-    retry_plan_.reset();
-    if (active_metadata_plan_ && active_metadata_plan_->metadata && outcome.cue_sheets.empty() &&
-        outcome.sidecars.empty()) {
-        auto retry = std::make_shared<operations::PreparationPlan>(*active_metadata_plan_);
-        std::erase_if(retry->metadata->sources, [&outcome](const auto& source) {
-            const auto found = std::ranges::find(outcome.sources, source.raw_path,
-                                                 &operations::MetadataApplySourceResult::raw_path);
-            return found == outcome.sources.end() || found->commit ||
-                   (found->state != operations::MetadataApplySourceState::failed &&
-                    found->state != operations::MetadataApplySourceState::cancelled);
-        });
-        if (retry->ready() && !retry->metadata->sources.empty()) {
-            retry_plan_ = std::move(retry);
-        }
-    }
-    emit changed();
-    showFeedback(stopped ? QStringLiteral("Save stopped") : QStringLiteral("Saved with problems"),
-                 summary, std::move(rows), retry_plan_ != nullptr);
-}
-
-void TaggerSession::finishFileApply() {
-    apply_running_ = false;
-    awake_.reset();
-    if (artwork_ != nullptr) {
-        artwork_->setWorking(false);
-    }
-    apply_progress_timer_.stop();
-    const auto result = file_apply_watcher_.result();
-    if (result && *result) {
-        apply_committed_ = (**result).committed_source_count() > 0U;
-        if (services_.file_apply_observer) {
-            services_.file_apply_observer(**result);
-        }
-    }
-    ++write_plan_generation_;
-    file_apply_progress_state_.reset();
-    applying_file_paths_ = false;
-    if (!result || !*result) {
-        const auto message = result ? display_utf8(result->error().message)
-                                    : QStringLiteral("The Apply task returned no result");
-        setStatus(QStringLiteral("Updating files failed · %1").arg(message));
-        emit changed();
-        showFeedback(QStringLiteral("Updating files failed"), message, {});
-        return;
-    }
-    const auto& outcome = **result;
-    {
-        // Gathered until read: a retry adds to what the first try wrote.
-        std::vector<operations::UndoRequest> written;
-        // Folder covers written in a moved album's folder, undone
-        // first -- the cover that travelled along is then back before it
-        // moves back.
-        std::vector<operations::UndoRequest> covers;
-        for (const auto& source : outcome.sources) {
-            if (source.state != operations::FilePublicationApplySourceState::committed) {
-                continue;
-            }
-            if (source.metadata_commit && !source.metadata_commit->journal_id.is_nil()) {
-                written.push_back({.kind = operations::UndoKind::metadata,
-                                   .journal_id = source.metadata_commit->journal_id});
-            }
-            if (source.commit && !source.commit->journal_id.is_nil()) {
-                written.push_back({.kind = operations::UndoKind::publication,
-                                   .journal_id = source.commit->journal_id});
-            }
-            if (source.folder_image_commit && !source.folder_image_commit->journal_id.is_nil()) {
-                covers.push_back({.kind = operations::UndoKind::metadata,
-                                  .journal_id = source.folder_image_commit->journal_id});
-            }
-            if (grid_model_ != nullptr) {
-                const auto& selection = grid_model_->selection();
-                for (std::size_t item = 0U; item < selection.item_count(); ++item) {
-                    if (selection.source(item).raw_path == source.source_raw_path) {
-                        written_items_.push_back({.item = item,
-                                                  .raw_path = source.target_raw_path.empty()
-                                                                  ? source.source_raw_path
-                                                                  : source.target_raw_path});
-                    }
-                }
-            }
-        }
-        std::ranges::reverse(written);
-        written.insert(written.begin(), covers.begin(), covers.end());
-        rememberWrite(std::move(written));
-    }
-    const auto changed_count = outcome.committed_source_count();
-    const auto unchanged = outcome.unchanged_source_count();
-    // Limited destination filesystems publish successfully but may skip
-    // preservation: ownership on an NFS share, say, which is
-    // refused for every file on every save and leaves nothing to do about
-    // it. Said once in the status bar, per file in the debug log -- never a
-    // window to close, which would teach closing windows unread.
-    QStringList notes;
-    for (const auto& source : outcome.sources) {
-        if (!source.commit) {
-            continue;
-        }
-        for (const auto& note : source.commit->notes) {
-            const auto text = display_utf8(note);
-            qCDebug(tkDebug).noquote()
-                << QString::fromStdString(core::display_raw_path(source.source_raw_path)) << ":"
-                << text;
-            if (!notes.contains(text)) {
-                notes.push_back(text);
-            }
-        }
-    }
-    if (changed_count + unchanged == outcome.sources.size()) {
-        if (artwork_ != nullptr) {
-            artwork_->discardPendingChanges();
-        }
-        const auto updated =
-            QStringLiteral("Updated %1 %2")
-                .arg(changed_count)
-                .arg(pluralized(changed_count, QStringLiteral("file"), QStringLiteral("files")));
-        setStatus(updated);
-        written_status_ = updated;
-        emit changed();
-        if (!notes.isEmpty()) {
-            emit statusMessage(updated + QStringLiteral(". ") + notes.join(QStringLiteral(". ")) +
-                               QStringLiteral("."));
-        }
-        readWrittenAgain();
-        return;
-    }
-    std::vector<PreparationFeedbackRow> rows;
-    for (const auto& source : outcome.sources) {
-        if (source.state == operations::FilePublicationApplySourceState::committed ||
-            source.state == operations::FilePublicationApplySourceState::unchanged) {
-            continue;
-        }
-        rows.push_back(PreparationFeedbackRow{
-            .file = QString::fromStdString(core::display_raw_path(source.source_raw_path)),
-            .detail = source.issue ? display_utf8(source.issue->message)
-                                   : file_apply_state_text(source.state),
-        });
-    }
-    const auto stopped =
-        outcome.cancelled_source_count() > 0U && outcome.failed_source_count() == 0U;
-    const auto summary =
-        QStringLiteral("%1 updated · %2 failed · %3 stopped. Updated files are done; the files "
-                       "below were not touched.")
-            .arg(changed_count)
-            .arg(outcome.failed_source_count())
-            .arg(outcome.cancelled_source_count());
-    setStatus(QStringLiteral("%1 updated · %2 failed · %3 stopped")
-                  .arg(changed_count)
-                  .arg(outcome.failed_source_count())
-                  .arg(outcome.cancelled_source_count()));
-    emit changed();
-    showFeedback(stopped ? QStringLiteral("Update stopped")
-                         : QStringLiteral("Updated with problems"),
-                 summary, std::move(rows));
-}
-
 // Closing.
 
 TaggerSession::CloseAnswer TaggerSession::requestClose() {
-    if (artwork_ != nullptr && artwork_->hasPendingChanges() && !artwork_->isBusy()) {
+    if (reread_reason_ == metadata::MetadataReread::written ||
+        (artwork_ != nullptr && artwork_->hasPendingChanges() &&
+         (write_plan_running_ || (applyRunning() && apply_kind_ != ApplyKind::convert)))) {
+        close_waiting_ = true;
+        emit changed();
+        return CloseAnswer::wait;
+    }
+    if (artwork_ != nullptr && artwork_->hasPendingChanges() && !artwork_->isWritingFiles()) {
         return CloseAnswer::confirm_artwork;
     }
     // Waiting, the window closes itself once the work is done (closeWhenIdle).
@@ -3755,7 +2861,7 @@ TaggerSession::CloseAnswer TaggerSession::requestClose() {
         emit changed();
         return CloseAnswer::wait;
     }
-    if (apply_running_) {
+    if (applyRunning()) {
         apply_cancellation_.request_cancellation();
         close_waiting_ = true;
         setStatus(QStringLiteral("Stopping Apply · closing once files are safe…"));
@@ -3804,18 +2910,14 @@ void TaggerSession::releaseUndoCopies() {
 }
 
 void TaggerSession::readWrittenAgain() {
-    auto written = std::exchange(written_items_, {});
-    if (written.empty() || grid_model_ == nullptr) {
+    if (!readAgain(metadata::MetadataReread::written, std::exchange(written_paths_, {}))) {
         emit changed();
-        return;
     }
-    reading_written_ = true;
-    readAgain(std::move(written), {});
 }
 
 bool TaggerSession::canUndoWrite() const {
     return !writes_.empty() && static_cast<bool>(services_.undo) && grid_model_ != nullptr &&
-           !undoing_write_ && !apply_running_ && !write_plan_running_ && !provisional_ &&
+           !undoing_write_ && !applyRunning() && !write_plan_running_ && !provisional_ &&
            !artwork_operation_running_;
 }
 
@@ -3857,8 +2959,7 @@ void TaggerSession::writeUndone(
     operations::MetadataApplyResult restored;
     operations::FilePublicationApplyResult moved_back;
     std::size_t refused = 0U;
-    std::vector<Rewritten> rewritten;
-    const auto& selection = grid_model_->selection();
+    RereadPaths rewritten;
     for (const auto& undone : **outcome) {
         if (undone.issue) {
             ++refused;
@@ -3885,12 +2986,8 @@ void TaggerSession::writeUndone(
                 .published_metadata = undone.published_metadata,
                 .issue = std::nullopt});
         }
-        for (std::size_t item = 0U; item < selection.item_count(); ++item) {
-            if (selection.source(item).raw_path == undone.from_raw_path &&
-                std::ranges::none_of(rewritten, [item](const auto& r) { return r.item == item; })) {
-                rewritten.push_back({.item = item, .raw_path = undone.to_raw_path});
-            }
-        }
+        // A file can have several undo records. The first names its restored path.
+        rewritten.try_emplace(undone.from_raw_path, undone.to_raw_path);
     }
     if (!restored.sources.empty() && services_.apply_observer) {
         services_.apply_observer(restored);
@@ -3906,232 +3003,142 @@ void TaggerSession::writeUndone(
                   .arg(pluralized(refused, QStringLiteral("file"), QStringLiteral("files")));
     setStatus(written_status_);
     emit changed();
-    written_items_ = std::move(rewritten);
+    written_paths_ = std::move(rewritten);
     readWrittenAgain();
 }
 
-// The read-only technical summary, fed by a bounded background
-// prober with an editor-lifetime path cache.
-
+// The front stays queued until its reply, so there is only one probe in flight.
+// The worker owns its inputs and can finish safely after the editor closes.
 void TaggerSession::pumpTechnicalQueue() {
-    if (technical_probing_ || technical_queue_.empty()) {
-        return;
+    if (!technical_queue_.empty()) {
+        const auto& probe = services_.tools.probe;
+        technical_watcher_.setFuture(
+            QtConcurrent::run(probe ? probe : engine::probe_local_technicals,
+                              technical_queue_.front(), technical_cancellation_.token()));
     }
-    const auto path = technical_queue_.front();
-    technical_queue_.pop_front();
-    technical_probing_ = true;
-    technical_watcher_.setFuture(QtConcurrent::run(
-        [path, probe = services_.tools.probe, token = technical_cancellation_.token()]()
-            -> std::pair<std::string, std::optional<TechnicalInfo>> {
-            auto facts = probe ? probe(path, token) : engine::probe_local_technicals(path, token);
-            if (!facts) {
-                return {path, std::nullopt};
-            }
-            TechnicalInfo info;
-            info.codec = facts->codec;
-            info.sample_rate = facts->sample_rate;
-            info.bits = facts->bits;
-            info.channels = facts->channels;
-            info.bit_rate = facts->bit_rate;
-            info.duration_ms = facts->duration_ms;
-            return {path, info};
-        }));
 }
 
 void TaggerSession::updateTechnicalSummary() {
-    if (grid_model_ == nullptr) {
-        return;
+    // Group occurrences only when the selection changes. A late reply can
+    // populate the file cache without contributing to the current selection.
+    for (auto& [path, file] : technical_cache_) {
+        file.selected.clear();
     }
     const auto items = itemsOrAll();
-    const auto& selection = grid_model_->selection();
-    if (items.empty()) {
-        technical_.clear();
-        emit changed();
-        return;
-    }
-    std::vector<std::string> paths;
-    std::set<std::string> seen;
+    const auto idle = technical_queue_.empty();
+    technical_summary_ = {};
+    technical_summary_.tracks = items.size();
     for (const auto item : items) {
-        const auto& raw = selection.source(item).raw_path;
-        if (seen.insert(raw).second) {
-            paths.push_back(raw);
-        }
-    }
-    for (const auto& path : paths) {
-        if (technical_cache_.contains(path) || technical_pending_.contains(path)) {
+        const auto& path = grid_model_->selection().source(item).raw_path;
+        if (technical_cache_.size() == maximum_technical_probes &&
+            !technical_cache_.contains(path)) {
+            technical_summary_.truncated = true;
             continue;
         }
-        if (technical_cache_.size() + technical_pending_.size() >= maximum_technical_probes) {
-            technical_truncated_ = true;
-            break;
+        auto [entry, added] = technical_cache_.try_emplace(path);
+        if (added) {
+            technical_queue_.push_back(path);
         }
-        technical_queue_.push_back(path);
-        technical_pending_.insert(path);
+        entry->second.selected.push_back(item);
     }
-    pumpTechnicalQueue();
-
-    // Aggregate over analyzed paths: agreement shows the value,
-    // disagreement shows "mixed", unknowns stay silent.
-    const auto merge_text = [](std::optional<std::string>& slot, bool& mixed,
-                               const std::string& value) {
-        if (value.empty()) {
-            return;
-        }
-        if (!slot) {
-            slot = value;
-        } else if (*slot != value) {
-            mixed = true;
-        }
-    };
-    const auto merge_number = [](std::optional<std::int64_t>& slot, bool& mixed,
-                                 const std::int64_t value) {
-        if (value <= 0) {
-            return;
-        }
-        if (!slot) {
-            slot = value;
-        } else if (*slot != value) {
-            mixed = true;
-        }
-    };
-    std::optional<std::string> codec;
-    std::optional<std::int64_t> sample_rate;
-    std::optional<std::int64_t> bits;
-    std::optional<std::int64_t> channels;
-    std::optional<std::int64_t> bit_rate;
-    bool codec_mixed = false;
-    bool rate_mixed = false;
-    bool bits_mixed = false;
-    bool channels_mixed = false;
-    bool bit_rate_mixed = false;
-    std::size_t analyzing = 0U;
-    std::size_t failed = 0U;
-    for (const auto& path : paths) {
-        const auto found = technical_cache_.find(path);
-        if (found == technical_cache_.end()) {
-            if (technical_pending_.contains(path)) {
-                ++analyzing;
-            }
+    for (const auto& [path, file] : technical_cache_) {
+        if (file.selected.empty()) {
             continue;
         }
-        if (!found->second) {
-            ++failed;
-            continue;
-        }
-        const auto& info = *found->second;
-        merge_text(codec, codec_mixed, info.codec);
-        merge_number(sample_rate, rate_mixed, info.sample_rate);
-        merge_number(bits, bits_mixed, info.bits);
-        merge_number(channels, channels_mixed, info.channels);
-        merge_number(bit_rate, bit_rate_mixed, info.bit_rate);
-    }
-
-    // Duration sums per selected item once every involved path is known:
-    // logical tracks convert their sample range at the stream's rate.
-    bool duration_known = analyzing == 0U && failed == 0U;
-    std::int64_t total_ms = 0;
-    if (duration_known) {
-        for (const auto item : items) {
-            const auto found = technical_cache_.find(selection.source(item).raw_path);
-            if (found == technical_cache_.end() || !found->second) {
-                duration_known = false;
-                break;
-            }
-            const auto& info = *found->second;
-            const auto& audio = (*audio_sources_)[item];
-            const auto start_ms = [&]() -> std::int64_t {
-                if (!audio.range || info.sample_rate <= 0) {
-                    return 0;
-                }
-                return (audio.range->start_sample / info.sample_rate) * 1'000 +
-                       ((audio.range->start_sample % info.sample_rate) * 1'000) / info.sample_rate;
-            }();
-            if (audio.range && audio.range->end_sample && info.sample_rate > 0) {
-                const auto samples = *audio.range->end_sample - audio.range->start_sample;
-                total_ms += (samples / info.sample_rate) * 1'000 +
-                            ((samples % info.sample_rate) * 1'000) / info.sample_rate;
-            } else if (info.duration_ms >= 0) {
-                total_ms += std::max<std::int64_t>(info.duration_ms - start_ms, 0);
-            } else {
-                duration_known = false;
-                break;
-            }
+        if (file.pending) {
+            ++technical_summary_.pending;
+        } else {
+            includeTechnicalFile(file);
         }
     }
-
-    QStringList parts;
-    if (items.size() > 1U) {
-        parts << tr("%1 tracks").arg(items.size());
+    if (idle) {
+        pumpTechnicalQueue();
     }
-    if (codec_mixed) {
-        parts << tr("mixed codecs");
-    } else if (codec) {
-        parts << QString::fromStdString(*codec).toUpper();
-    }
-    if (rate_mixed) {
-        parts << tr("mixed rates");
-    } else if (sample_rate) {
-        parts << tr("%1 Hz").arg(*sample_rate);
-    }
-    if (bits_mixed) {
-        parts << tr("mixed depths");
-    } else if (bits) {
-        parts << tr("%1 bit").arg(*bits);
-    }
-    if (channels_mixed) {
-        parts << tr("mixed channels");
-    } else if (channels) {
-        parts << tr("%1 ch").arg(*channels);
-    }
-    if (bit_rate_mixed) {
-        parts << tr("mixed bitrates");
-    } else if (bit_rate) {
-        parts << tr("%1 kbit/s").arg((*bit_rate + 500) / 1'000);
-    }
-    if (duration_known) {
-        const auto seconds = total_ms / 1'000;
-        const auto text = seconds >= 3'600
-                              ? QStringLiteral("%1:%2:%3")
-                                    .arg(seconds / 3'600)
-                                    .arg((seconds % 3'600) / 60, 2, 10, QLatin1Char('0'))
-                                    .arg(seconds % 60, 2, 10, QLatin1Char('0'))
-                              : QStringLiteral("%1:%2")
-                                    .arg(seconds / 60)
-                                    .arg(seconds % 60, 2, 10, QLatin1Char('0'));
-        parts << (items.size() > 1U ? tr("total %1").arg(text) : text);
-    }
-    if (analyzing > 0U) {
-        parts << tr("analyzing %1…").arg(analyzing);
-    }
-    if (failed > 0U) {
-        parts << tr("%1 unreadable").arg(failed);
-    }
-    if (technical_truncated_) {
-        parts << tr("first %1 files").arg(maximum_technical_probes);
-    }
-    technical_ = parts.join(QStringLiteral(" · "));
-    emit changed();
+    showTechnicalSummary();
 }
 
-std::vector<QStringList>
-folderImageReviewRows(const std::vector<metadata::FolderImageWritePlan>& images) {
-    std::vector<QStringList> rows;
-    std::set<std::string> seen;
-    for (const auto& image : images) {
-        if (!seen.insert(image.raw_path).second) {
-            continue;
-        }
-        const auto identical = image.original && image.original->content_fingerprint ==
-                                                     image.image.content_fingerprint;
-        rows.push_back(QStringList{
-            QString::fromStdString(core::display_raw_path(image.raw_path)),
-            identical        ? QStringLiteral("Already matches")
-            : image.original ? QStringLiteral("Replace (retain backup)")
-                             : QStringLiteral("Create"),
-            QString::fromStdString(core::display_raw_path(image.image.raw_path)),
-        });
+void TaggerSession::includeTechnicalFile(const TechnicalFile& file) {
+    auto& summary = technical_summary_;
+    if (!file.info) {
+        ++summary.failed;
+        return;
     }
-    return rows;
+    const auto& info = *file.info;
+    if (!info.codec.empty()) {
+        summary.codecs.insert(info.codec);
+    }
+    const auto include = [](auto& values, auto value) {
+        if (value > 0) {
+            values.insert(value);
+        }
+    };
+    include(summary.rates, info.sample_rate);
+    include(summary.depths, info.bits);
+    include(summary.channels, info.channels);
+    include(summary.bitrates, info.bit_rate);
+
+    // Probe a physical file once, but count the length of every occurrence,
+    // including CUE ranges ending at the next track or at the end of the file.
+    if (!summary.total_ms) {
+        return;
+    }
+    const auto millis = [rate = info.sample_rate](std::int64_t samples) {
+        return (samples / rate) * 1'000 + (samples % rate) * 1'000 / rate;
+    };
+    for (const auto item : file.selected) {
+        const auto& range = (*audio_sources_)[item].range;
+        if (range && info.sample_rate > 0 && range->end_sample) {
+            *summary.total_ms += millis(*range->end_sample - range->start_sample);
+        } else if (info.duration_ms >= 0) {
+            const auto start = range && info.sample_rate > 0 ? millis(range->start_sample) : 0;
+            *summary.total_ms += std::max<std::int64_t>(info.duration_ms - start, 0);
+        } else {
+            summary.total_ms.reset();
+            break;
+        }
+    }
+}
+
+void TaggerSession::showTechnicalSummary() {
+    const auto& summary = technical_summary_;
+    QStringList parts;
+    if (summary.tracks > 1U) {
+        parts << tr("%1 tracks").arg(summary.tracks);
+    }
+    const auto describe = [&](const auto& values, const QString& mixed, auto format) {
+        if (values.size() > 1U) {
+            parts << mixed;
+        } else if (!values.empty()) {
+            parts << format(*values.begin());
+        }
+    };
+    describe(summary.codecs, tr("mixed codecs"),
+             [](const auto& codec) { return QString::fromStdString(codec).toUpper(); });
+    describe(summary.rates, tr("mixed rates"), [](int rate) { return tr("%1 Hz").arg(rate); });
+    describe(summary.depths, tr("mixed depths"), [](int bits) { return tr("%1 bit").arg(bits); });
+    describe(summary.channels, tr("mixed channels"),
+             [](int count) { return tr("%1 ch").arg(count); });
+    describe(summary.bitrates, tr("mixed bitrates"),
+             [](std::int64_t rate) { return tr("%1 kbit/s").arg((rate + 500) / 1'000); });
+    if (summary.pending) {
+        parts << tr("analyzing %1…").arg(summary.pending);
+    }
+    if (summary.failed) {
+        parts << tr("%1 unreadable").arg(summary.failed);
+    }
+    if (summary.truncated) {
+        parts << tr("first %1 files").arg(maximum_technical_probes);
+    }
+    if (!summary.pending && !summary.failed && !summary.truncated && summary.total_ms &&
+        summary.tracks) {
+        const auto text = ui::formatTrackDuration(*summary.total_ms);
+        parts << (summary.tracks > 1U ? tr("total %1").arg(text) : text);
+    }
+    const auto text = parts.join(QStringLiteral(" · "));
+    if (technical_ != text) {
+        technical_ = text;
+        emit technicalChanged(text);
+    }
 }
 
 } // namespace trackknife::bench

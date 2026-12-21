@@ -8,8 +8,8 @@
 #include "recording_audition.hpp"
 #include "test_checks.hpp"
 #include "trackknife/core/posix.hpp"
-#include "trackknife/engine/catalogue.hpp"
 #include "trackknife/engine/listenbrainz.hpp"
+#include "trackknife/engine/local_catalogue.hpp"
 #include "trackknife/engine/player.hpp"
 #include "trackknife/protocol/message.hpp"
 
@@ -24,11 +24,13 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <iterator>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -72,6 +74,10 @@ class FakeListenBrainz final {
     // Given with a trailing slash, as people paste it.
     [[nodiscard]] std::string server() const {
         return "http://127.0.0.1:" + std::to_string(port_) + "/";
+    }
+    void before_validation(std::function<void()> action) {
+        const std::lock_guard guard{mutex_};
+        validating_ = std::move(action);
     }
     void go_down(const bool down) { down_.store(down); }
     [[nodiscard]] std::vector<Request> requests() {
@@ -130,6 +136,14 @@ class FakeListenBrainz final {
             std::string status = "200 OK";
             std::string answer = R"({"status":"ok"})";
             if (request.path == "/1/validate-token") {
+                std::function<void()> action;
+                {
+                    const std::lock_guard guard{mutex_};
+                    action = std::exchange(validating_, {});
+                }
+                if (action) {
+                    action();
+                }
                 answer = request.authorization == "Token good-token"
                              ? R"({"code":200,"valid":true,"user_name":"listener"})"
                              : R"({"code":200,"valid":false,"message":"Invalid token"})";
@@ -164,6 +178,7 @@ class FakeListenBrainz final {
     std::atomic_bool running_{true};
     std::atomic_bool down_{false};
     std::mutex mutex_;
+    std::function<void()> validating_;
     std::vector<Request> requests_;
     std::thread worker_;
 };
@@ -289,6 +304,35 @@ int main(const int argc, char** argv) {
                 "and forgetting the account stops it");
     }
 
+    // One submission queue for the account, independent listening time.
+    {
+        auto other = engine::Player::create_without_audio();
+        trackknife::testing::RecordingAudition elsewhere;
+        require(other->set_output(&elsewhere).has_value(), "other output");
+        const auto track = entry("/music/elsewhere/another.flac", "Another");
+        other->replace_queue({track});
+        engine::ListenBrainz shared{*player, catalogue, directory / "shared.json"};
+        shared.add_player("kitchen", *other, catalogue);
+        require(shared.set_account(fake.server(), "good-token").has_value(), "shared account");
+        require(player->play_entry(song.entry_id).has_value() &&
+                    other->play_entry(track.entry_id).has_value(),
+                "two simultaneous listens");
+        require(
+            shared.love(std::nullopt, std::nullopt, std::nullopt, true, "kitchen").has_value() &&
+                fake.requests().back().body["track_name"] == "Another",
+            "love targets the controlled playback");
+        require(!shared.love(std::nullopt, std::nullopt, std::nullopt, true, "unknown"),
+                "an unknown playback never loves the main track");
+        fake.go_down(true);
+        for (std::int64_t second = 0; second <= 130; ++second) {
+            audition.advance_to(second * 1000);
+            elsewhere.advance_to(second * 1000);
+            shared.tick(second * 1000, 1'800'000'000 + second);
+        }
+        require(shared.status().pending == 2U, "one listen per playback");
+        fake.go_down(false);
+    }
+
     // The library's tracks, with their MusicBrainz ids, and only them when
     // asked.
     {
@@ -357,6 +401,20 @@ int main(const int argc, char** argv) {
         batch.stop();
     }
 
+    {
+        const auto file = directory / "delayed.json";
+        engine::ListenBrainz delayed{*player, catalogue, file};
+        require(delayed.set_account(fake.server(), "good-token").has_value(), "connected");
+        fake.before_validation([&delayed] {
+            require(delayed.clear().has_value(), "the account is removed while the server checks");
+        });
+        const auto late = delayed.set_account(fake.server(), "good-token");
+        require(!late && late.error().code == core::ErrorCode::conflict &&
+                    !delayed.status().enabled,
+                "a late token check cannot undo a sign-out");
+        engine::ListenBrainz restarted{*player, catalogue, file};
+        require(!restarted.status().enabled, "the account stays forgotten after restart");
+    }
     std::filesystem::remove_all(directory);
     std::cout << "engine listenbrainz: 4 scenarios\n";
     return EXIT_SUCCESS;

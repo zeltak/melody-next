@@ -126,9 +126,7 @@ core::Result<std::string> read_password_file(const std::filesystem::path& path) 
         password.pop_back();
     }
     if (password.empty()) {
-        return std::unexpected(core::Error{.code = core::ErrorCode::invalid_argument,
-                                           .message = "no password in " + path.string(),
-                                           .context = {}});
+        return core::fail(core::ErrorCode::invalid_argument, "no password in " + path.string());
     }
     return password;
 }
@@ -139,9 +137,8 @@ core::Result<int> open_connection(const Endpoint& endpoint) {
         address.sun_family = AF_UNIX;
         const auto text = endpoint.socket.string();
         if (text.size() + 1U > sizeof(address.sun_path)) {
-            return std::unexpected(core::Error{.code = core::ErrorCode::invalid_argument,
-                                               .message = "socket path is too long",
-                                               .context = {{.key = "path", .value = text}}});
+            return core::fail(core::ErrorCode::invalid_argument, "socket path is too long",
+                              {{.key = "path", .value = text}});
         }
         std::memcpy(address.sun_path, text.c_str(), text.size() + 1U);
         const auto descriptor = core::socket_cloexec(AF_UNIX, SOCK_STREAM, 0);
@@ -164,11 +161,9 @@ core::Result<int> open_connection(const Endpoint& endpoint) {
     const auto service = std::to_string(endpoint.port);
     if (const auto resolved = ::getaddrinfo(endpoint.host.c_str(), service.c_str(), &hints, &found);
         resolved != 0) {
-        return std::unexpected(
-            core::Error{.code = core::ErrorCode::io,
-                        .message = "could not resolve the engine's address",
-                        .context = {{.key = "host", .value = endpoint.host},
-                                    {.key = "reason", .value = ::gai_strerror(resolved)}}});
+        return core::fail(core::ErrorCode::io, "could not resolve the engine's address",
+                          {{.key = "host", .value = endpoint.host},
+                           {.key = "reason", .value = ::gai_strerror(resolved)}});
     }
     int descriptor = -1;
     int failure = 0;
@@ -263,10 +258,9 @@ core::Result<std::unique_ptr<Client>> Client::connect(const Endpoint& endpoint) 
     // no point connecting, and saying so beats the unauthorized answer to
     // whatever the caller asks first.
     if (endpoint.token.empty()) {
-        return std::unexpected(
-            core::Error{.code = core::ErrorCode::unauthorized,
-                        .message = "an engine on the network needs its password",
-                        .context = {{.key = "engine", .value = endpoint.describe()}}});
+        return core::fail(core::ErrorCode::unauthorized,
+                          "an engine on the network needs its password",
+                          {{.key = "engine", .value = endpoint.describe()}});
     }
     auto opened = open_connection(endpoint);
     if (!opened) {
@@ -311,7 +305,9 @@ void Client::close() {
     if (reader_.joinable()) {
         reader_.join();
     }
-    if (descriptor_ >= 0) {
+    // shutdown wakes a blocked writer. Let it leave send before closing the descriptor.
+    {
+        const std::lock_guard guard{write_mutex_};
         ::close(descriptor_);
         descriptor_ = -1;
     }
@@ -330,27 +326,58 @@ void Client::fail_everything(const std::string& reason) {
     arrived_.notify_all();
 }
 
-core::Result<void> Client::write_line(const std::string& line) {
-    if (!open_.load()) {
-        return std::unexpected(core::Error{
-            .code = core::ErrorCode::io, .message = "the connection is closed", .context = {}});
-    }
-    auto payload = line;
+core::Result<void> Client::write_line(std::string payload) {
     payload.push_back('\n');
     const std::lock_guard guard{write_mutex_};
-    std::size_t written = 0;
-    while (written < payload.size()) {
-        const auto sent =
-            ::send(descriptor_, payload.data() + written, payload.size() - written, MSG_NOSIGNAL);
-        if (sent < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            return std::unexpected(transport_error("could not send to the engine"));
-        }
-        written += static_cast<std::size_t>(sent);
+    if (!open_.load()) {
+        return core::fail(core::ErrorCode::io, "the connection is closed");
+    }
+    if (!core::send_all(descriptor_, payload)) {
+        return std::unexpected(transport_error("could not send to the engine"));
     }
     return {};
+}
+
+void Client::deliver_job_event(Event& event, const bool preserve) {
+    const auto identity = event.data.find("job_id");
+    if (identity == event.data.end() || !identity->is_string()) {
+        return;
+    }
+    const auto& id = identity->get_ref<const std::string&>();
+    // A waiter checks for early events as it registers. Keep lookup and
+    // delivery under the same lock so neither side can miss the other.
+    std::unique_lock lock{mutex_};
+    const auto found = jobs_.find(id);
+    if (event.name == "job.finished") {
+        Json outcome = Json::object();
+        if (auto value = event.data.find("outcome"); value != event.data.end()) {
+            // A general event handler must still see the original result.
+            outcome = preserve ? Json(*value) : std::move(*value);
+        }
+        if (found != jobs_.end()) {
+            found->second->outcome = std::move(outcome);
+            arrived_.notify_all();
+        } else {
+            finished_early_.emplace_back(id, std::move(outcome));
+            if (finished_early_.size() > max_finished_early) {
+                finished_early_.pop_front();
+            }
+        }
+        return;
+    }
+    if (found == jobs_.end()) {
+        progress_early_.emplace_back(id, event.data);
+        if (progress_early_.size() > max_progress_early) {
+            progress_early_.pop_front();
+        }
+        return;
+    }
+    auto waiting = found->second;
+    lock.unlock();
+    const std::lock_guard telling{waiting->telling};
+    if (waiting->on_progress) {
+        waiting->on_progress(event.data);
+    }
 }
 
 void Client::read_loop() {
@@ -391,10 +418,10 @@ void Client::read_loop() {
                 searched = pending.size();
                 break;
             }
-            auto line = pending.substr(start, newline - start);
+            auto line = std::string_view{pending}.substr(start, newline - start);
             start = newline + 1U;
             if (!line.empty() && line.back() == '\r') {
-                line.pop_back();
+                line.remove_suffix(1);
             }
             if (line.empty()) {
                 continue;
@@ -418,59 +445,14 @@ void Client::read_loop() {
                 // with the answer.
                 continue;
             }
-            if (const auto* event = std::get_if<Event>(&*parsed)) {
-                // A job event is delivered to whoever is waiting on that job
-                // as well as to the general handler: run_job must not depend
-                // on a caller having installed one, and a caller that did
-                // install one should still see everything.
-                if (event->name == "job.progress" || event->name == "job.finished") {
-                    const auto identity = event->data.find("job_id");
-                    if (identity != event->data.end() && identity->is_string()) {
-                        std::shared_ptr<RunningJob> waiting;
-                        {
-                            const std::lock_guard guard{mutex_};
-                            if (const auto found = jobs_.find(identity->get<std::string>());
-                                found != jobs_.end()) {
-                                waiting = found->second;
-                            }
-                        }
-                        if (waiting) {
-                            if (event->name == "job.progress") {
-                                const std::lock_guard telling{waiting->telling};
-                                if (waiting->on_progress) {
-                                    waiting->on_progress(event->data);
-                                }
-                            } else {
-                                const std::lock_guard guard{mutex_};
-                                waiting->outcome = event->data.value("outcome", Json::object());
-                                arrived_.notify_all();
-                            }
-                        } else if (event->name == "job.progress") {
-                            // Before run_job knew its name: kept for it, or
-                            // its first reports -- a short job's all -- were
-                            // never told.
-                            const std::lock_guard guard{mutex_};
-                            progress_early_.emplace_back(identity->get<std::string>(), event->data);
-                            while (progress_early_.size() > max_progress_early) {
-                                progress_early_.pop_front();
-                            }
-                        } else if (event->name == "job.finished") {
-                            // Finished before run_job knew its name -- or a
-                            // job nobody here waits on: kept a while for it.
-                            const std::lock_guard guard{mutex_};
-                            finished_early_.emplace_back(
-                                identity->get<std::string>(),
-                                event->data.value("outcome", Json::object()));
-                            while (finished_early_.size() > max_finished_early) {
-                                finished_early_.pop_front();
-                            }
-                        }
-                    }
-                }
+            if (auto* event = std::get_if<Event>(&*parsed)) {
                 EventHandler handler;
                 {
                     const std::lock_guard guard{handler_mutex_};
                     handler = handler_;
+                }
+                if (event->name == "job.progress" || event->name == "job.finished") {
+                    deliver_job_event(*event, static_cast<bool>(handler));
                 }
                 if (handler) {
                     handler(*event);
@@ -566,22 +548,21 @@ void Client::send_ping() {
     }
 }
 
-core::Result<Json> Client::call(const std::string& method, const Json& params,
+core::Result<Json> Client::call(const std::string& method, Json params,
                                 const std::chrono::milliseconds timeout) {
     auto slot = std::make_shared<Pending>();
     std::int64_t id = 0;
     {
         const std::lock_guard guard{mutex_};
         if (!failure_.empty()) {
-            return std::unexpected(
-                core::Error{.code = core::ErrorCode::io, .message = failure_, .context = {}});
+            return core::fail(core::ErrorCode::io, failure_);
         }
         id = next_id_++;
         pending_.emplace(id, slot);
     }
 
-    const auto sent =
-        write_line(encode_message(Request{.id = id, .method = method, .params = params}));
+    const auto sent = write_line(
+        encode_message(Request{.id = id, .method = method, .params = std::move(params)}));
     if (!sent) {
         const std::lock_guard guard{mutex_};
         pending_.erase(id);
@@ -595,15 +576,13 @@ core::Result<Json> Client::call(const std::string& method, const Json& params,
     if (!answered) {
         // A timeout is an error, not a hang. An engine that has gone away
         // must not wedge the thread that asked it something.
-        return std::unexpected(core::Error{.code = core::ErrorCode::io,
-                                           .message = "the engine did not answer in time",
-                                           .context = {{.key = "method", .value = method}}});
+        return core::fail(core::ErrorCode::io, "the engine did not answer in time",
+                          {{.key = "method", .value = method}});
     }
     if (!slot->response) {
-        return std::unexpected(
-            core::Error{.code = core::ErrorCode::io,
-                        .message = failure_.empty() ? "the connection was lost" : failure_,
-                        .context = {{.key = "method", .value = method}}});
+        return core::fail(core::ErrorCode::io,
+                          failure_.empty() ? "the connection was lost" : failure_,
+                          {{.key = "method", .value = method}});
     }
     auto& response = *slot->response;
     if (response.error) {
@@ -622,23 +601,22 @@ core::Result<Json> Client::call(const std::string& method, const Json& params,
     return response.result ? std::move(*response.result) : Json{};
 }
 
-core::Result<Json> Client::run_job(const std::string& job, const Json& params,
+core::Result<Json> Client::run_job(const std::string& job, Json params,
                                    const std::function<void(const Json&)>& on_progress,
                                    const core::CancellationToken& cancellation) {
     Json submission = Json::object();
     submission["job"] = job;
     if (!params.is_null() && !params.empty()) {
-        submission["params"] = params;
+        submission["params"] = std::move(params);
     }
-    auto submitted = call("job.submit", submission);
+    auto submitted = call("job.submit", std::move(submission));
     if (!submitted) {
         return std::unexpected(std::move(submitted.error()));
     }
     const auto identity = submitted->find("job_id");
     if (identity == submitted->end() || !identity->is_string()) {
-        return std::unexpected(core::Error{.code = core::ErrorCode::backend,
-                                           .message = "the engine did not name the job it started",
-                                           .context = {{.key = "job", .value = job}}});
+        return core::fail(core::ErrorCode::backend, "the engine did not name the job it started",
+                          {{.key = "job", .value = job}});
     }
     return await_job(identity->get<std::string>(), on_progress, cancellation);
 }
@@ -655,6 +633,11 @@ core::Result<Json> Client::await_job(const std::string& job_id,
         const std::lock_guard telling{slot->telling};
         {
             const std::lock_guard guard{mutex_};
+            if (!jobs_.emplace(job_id, slot).second) {
+                return core::fail(core::ErrorCode::conflict, "already waiting for this job",
+                                  {{"job_id", job_id}});
+            }
+            slot->abandoned = !failure_.empty();
             for (auto early = progress_early_.begin(); early != progress_early_.end();) {
                 if (early->first == job_id) {
                     reported.push_back(std::move(early->second));
@@ -670,7 +653,6 @@ core::Result<Json> Client::await_job(const std::string& job_id,
                 slot->outcome = std::move(early->second);
                 finished_early_.erase(early);
             }
-            jobs_.emplace(job_id, slot);
         }
         if (on_progress) {
             for (const auto& each : reported) {
@@ -693,15 +675,13 @@ core::Result<Json> Client::await_job(const std::string& job_id,
             lock.lock();
         }
     }
-    const auto outcome = slot->outcome;
     jobs_.erase(job_id);
-    if (!outcome) {
-        return std::unexpected(
-            core::Error{.code = core::ErrorCode::io,
-                        .message = failure_.empty() ? "the connection was lost" : failure_,
-                        .context = {{.key = "job_id", .value = job_id}}});
+    if (!slot->outcome) {
+        return core::fail(core::ErrorCode::io,
+                          failure_.empty() ? "the connection was lost" : failure_,
+                          {{.key = "job_id", .value = job_id}});
     }
-    return *outcome;
+    return std::move(*slot->outcome);
 }
 
 core::Result<void> Client::notify(const std::string& method, const Json& params) {

@@ -2,6 +2,7 @@
 
 #include "trackknife/engine/file_work_wire.hpp"
 
+#include "trackknife/output/source_wire.hpp"
 #include "trackknife/protocol/dispatch.hpp"
 
 #include <array>
@@ -225,62 +226,46 @@ core::Result<core::LocalSourceRevision> decode_revision(const Json& value) {
                                      .modification_time_nanoseconds = *nanoseconds};
 }
 
-Json encode(const formats::AudioSourceSelection& selection) {
-    return Json{
-        {"stream_index", selection.stream_index ? Json(*selection.stream_index) : Json()},
-        {"subsong_index", selection.subsong_index ? Json(*selection.subsong_index) : Json()}};
+Json describe_revision(const core::LocalSourceRevision& revision) {
+    return Json{{"device", revision.device},
+                {"inode", revision.inode},
+                {"size", revision.size},
+                {"seconds", revision.modification_time_seconds},
+                {"nanoseconds", revision.modification_time_nanoseconds}};
 }
 
-core::Result<formats::AudioSourceSelection> decode_selection(const Json& value) {
-    if (!value.is_object()) {
-        return std::unexpected(malformed("a selection is an object"));
+// A revision as describe_revision gives it, under "revision".
+std::optional<core::LocalSourceRevision> described_revision(const Json& value) {
+    const auto found = value.find("revision");
+    if (found == value.end() || !found->is_object()) {
+        return std::nullopt;
     }
-    formats::AudioSourceSelection selection;
-    for (const auto& [name, target] : {std::pair{"stream_index", &selection.stream_index},
-                                       std::pair{"subsong_index", &selection.subsong_index}}) {
-        if (const auto* index = optional_member(value, name)) {
-            auto number = signed_of(*index, name);
-            if (!number || *number < std::numeric_limits<int>::min() ||
-                *number > std::numeric_limits<int>::max()) {
-                return std::unexpected(malformed(std::string{name} + " must be an index"));
-            }
-            *target = static_cast<int>(*number);
+    for (const auto* key : {"device", "inode", "size"}) {
+        const auto field = found->find(key);
+        if (field == found->end() || !field->is_number_unsigned()) {
+            return std::nullopt;
         }
     }
-    return selection;
-}
-
-Json encode(const formats::SampleRange& range) {
-    return Json{{"start_sample", range.start_sample},
-                {"end_sample", range.end_sample ? Json(*range.end_sample) : Json()}};
-}
-
-core::Result<formats::SampleRange> decode_range(const Json& value) {
-    auto start = member(value, "start_sample");
-    if (!start) {
-        return std::unexpected(std::move(start.error()));
-    }
-    auto start_sample = signed_of(**start, "start_sample");
-    if (!start_sample) {
-        return std::unexpected(std::move(start_sample.error()));
-    }
-    formats::SampleRange range{.start_sample = *start_sample, .end_sample = std::nullopt};
-    if (const auto* end = optional_member(value, "end_sample")) {
-        auto end_sample = signed_of(*end, "end_sample");
-        if (!end_sample) {
-            return std::unexpected(std::move(end_sample.error()));
+    for (const auto* key : {"seconds", "nanoseconds"}) {
+        const auto field = found->find(key);
+        if (field == found->end() || !field->is_number_integer()) {
+            return std::nullopt;
         }
-        range.end_sample = *end_sample;
     }
-    return range;
+    return core::LocalSourceRevision{
+        .device = found->at("device").get<std::uint64_t>(),
+        .inode = found->at("inode").get<std::uint64_t>(),
+        .size = found->at("size").get<std::uint64_t>(),
+        .modification_time_seconds = found->at("seconds").get<std::int64_t>(),
+        .modification_time_nanoseconds = found->at("nanoseconds").get<std::int64_t>()};
 }
 
 Json encode(const loudness::LoudnessScanItem& item) {
     return Json{
         {"item_index", item.item_index},
         {"path", protocol::encode_raw_path(item.raw_path)},
-        {"selection", encode(item.selection)},
-        {"range", item.range ? encode(*item.range) : Json()},
+        {"selection", output::selection_json(item.selection)},
+        {"range", item.range ? output::segment_json(*item.range) : Json()},
         {"album_key", item.album_key ? Json(protocol::encode_raw_path(*item.album_key)) : Json()}};
 }
 
@@ -295,7 +280,7 @@ core::Result<loudness::LoudnessScanItem> decode_scan_item(const Json& value) {
     }
     auto item_index = unsigned_of(**index, "item_index");
     auto raw_path = bytes_of(**path, "path");
-    auto chosen = decode_selection(**selection);
+    auto chosen = output::selection_from_json(**selection);
     if (!item_index || !raw_path || !chosen) {
         return std::unexpected(std::move(!item_index ? item_index.error()
                                          : !raw_path ? raw_path.error()
@@ -307,7 +292,7 @@ core::Result<loudness::LoudnessScanItem> decode_scan_item(const Json& value) {
                                     .range = std::nullopt,
                                     .album_key = std::nullopt};
     if (const auto* range = optional_member(value, "range")) {
-        auto decoded = decode_range(*range);
+        auto decoded = output::segment_from_json(*range);
         if (!decoded) {
             return std::unexpected(std::move(decoded.error()));
         }

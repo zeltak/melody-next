@@ -2,15 +2,14 @@
 
 #pragma once
 
-#include "trackknife/engine/interruptible_pause.hpp"
+#include "trackknife/engine/periodic_worker.hpp"
 
 #include "trackknife/engine/player.hpp"
 #include "trackknife/engine/workspace.hpp"
 
-#include <atomic>
 #include <chrono>
+#include <mutex>
 #include <string>
-#include <thread>
 
 namespace trackknife::engine {
 
@@ -36,11 +35,8 @@ class PlaybackStore final {
     static constexpr auto output_key = "playback.output.v1";
 
     PlaybackStore(Player& player, Workspace& workspace,
-                  std::chrono::milliseconds interval = std::chrono::seconds{5});
-    PlaybackStore(const PlaybackStore&) = delete;
-    PlaybackStore(PlaybackStore&&) = delete;
-    PlaybackStore& operator=(const PlaybackStore&) = delete;
-    PlaybackStore& operator=(PlaybackStore&&) = delete;
+                  std::chrono::milliseconds interval = std::chrono::seconds{5},
+                  std::string suffix = {});
     ~PlaybackStore();
 
     // Reads what was stored and hands it to the player, paused where it left
@@ -57,15 +53,15 @@ class PlaybackStore final {
     void stop();
 
   private:
+    std::mutex writer_;
+    std::string suffix_;
     Player* player_;
     Workspace* workspace_;
     std::chrono::milliseconds interval_;
-    std::uint64_t written_revision_{0};
-    bool written_anything_{false};
+    std::optional<std::uint64_t> written_revision_;
+    Player::Position written_position_;
     std::string written_output_;
-    std::atomic_bool running_{false};
-    InterruptiblePause pause_;
-    std::thread worker_;
+    PeriodicWorker worker_;
 };
 
 } // namespace trackknife::engine

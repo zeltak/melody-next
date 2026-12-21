@@ -2,6 +2,7 @@
 
 // The window test: covers: fetched, written, removed and resized.
 
+#include "trackknife/engine/remote_file_work.hpp"
 #include "window_test.hpp"
 
 #include "bench/file_scope_view.hpp"
@@ -13,6 +14,9 @@
 #include "workspace/tab_store.hpp"
 
 #include <QCheckBox>
+#include <QSemaphore>
+
+#include <algorithm>
 
 namespace trackknife::bench {
 
@@ -21,6 +25,7 @@ class BenchMainWindowTest::Artwork final : public window_test::Fixture {
 
   private slots:
     void coversAreResizedBeforeTheyTravel();
+    void leavingArtworkAndClosingCancelPendingReads();
     void artworkFetchesCoverArtFromArchiveAndAddsFront();
     void closingWaitsForACoverThenCloses();
     void coverThumbnailAppliesPolicy_data();
@@ -30,6 +35,39 @@ class BenchMainWindowTest::Artwork final : public window_test::Fixture {
     void artworkOfAWholeReleaseIsOneRowAndSkipsFilesWithoutCovers();
     void removingEmbeddedCoversKeepsTheOneBesideTheFiles();
 };
+
+void BenchMainWindowTest::Artwork::leavingArtworkAndClosingCancelPendingReads() {
+    auto started = std::make_shared<QSemaphore>();
+    auto resume = std::make_shared<QSemaphore>();
+    auto cancelled = std::make_shared<QSemaphore>();
+    FileWorkTools tools;
+    tools.artwork.inventory = [started, resume, cancelled](const auto&, const auto&,
+                                                           const core::CancellationToken& token) {
+        started->release();
+        if (resume->tryAcquire(1, 5000) && token.is_cancellation_requested()) {
+            cancelled->release();
+        }
+        return metadata::LocalArtworkInventory{};
+    };
+    {
+        ArtworkSession session;
+        session.setFileWorkTools(std::move(tools));
+        MetadataArtworkScopeSource source;
+        source.raw_path = "/pending.flac";
+        session.setScope({source});
+        session.setActive(true);
+        QTRY_COMPARE(started->available(), 1);
+        // Same scope, but the cancelled read can no longer supply a preview.
+        session.setActive(false);
+        session.setActive(true);
+        resume->release();
+        QTRY_COMPARE(started->available(), 2);
+        QCOMPARE(cancelled->available(), 1);
+    }
+    // A worker still waiting for the engine must not hold up close.
+    resume->release();
+    QTRY_COMPARE(cancelled->available(), 2);
+}
 
 // A cover picked on this computer for an engine's files is resized here, to
 // the largest size any destination keeps, before it travels: what the engine
@@ -82,6 +120,21 @@ void BenchMainWindowTest::Artwork::coversAreResizedBeforeTheyTravel() {
     policy.write_folder_image = false;
     QVERIFY(send(policy));
     QCOMPARE(sent.back(), QSize(500, 400));
+
+    // Copy to Selection uses the engine's inventory, even when this computer
+    // has no file at either path.
+    metadata::ArtworkWritePlanIntent copy;
+    copy.kind = metadata::ArtworkWritePlanIntentKind::add;
+    for (const bool embedded : {true, false}) {
+        auto& donor = copy.replacement_donor.emplace();
+        donor.raw_path = embedded ? "/engine/song.flac" : "/engine/cover.jpg";
+        if (embedded)
+            donor.embedded_source_ordinal = 0U;
+        copy.replacement_raw_path = donor.raw_path;
+        auto staged = stageReplacements({copy}, tools, {}, policy);
+        QVERIFY(staged && staged->front() == copy);
+    }
+    QCOMPARE(sent.size(), 3U);
 }
 
 void BenchMainWindowTest::Artwork::metadataApplyCombinesTagsAndArtwork_data() {
@@ -122,7 +175,7 @@ void BenchMainWindowTest::Artwork::coverThumbnailAppliesPolicy() {
                                               QFile::encodeName(seed_image).toStdString(),
                                           .added_role = metadata::ArtworkRole::front,
                                           .added_description = {},
-                                          .replacement_embedded_source = std::nullopt};
+                                          .replacement_donor = std::nullopt};
     auto seed_plan = metadata::revalidate_artwork_write_plan({seed});
     auto seed_journal = persistence::SqliteMetadataOperationJournal::open(
         std::filesystem::path{media.filePath(QStringLiteral("seed.sqlite3")).toStdString()});
@@ -221,6 +274,10 @@ void BenchMainWindowTest::Artwork::coverThumbnailAppliesPolicy() {
     QPointer<QDialog> cancelled_review{review};
     review_buttons->button(QDialogButtonBox::Cancel)->click();
     QTRY_VERIFY(cancelled_review.isNull());
+    auto* tagger = dialog->findChild<TaggerSession*>();
+    QVERIFY(tagger);
+    tagger->folderImagesReviewed(true); // A cancelled review no longer owns a plan.
+    QVERIFY(!tagger->applyRunning());
     QVERIFY(!QFile::exists(destination));
     QVERIFY(section->hasPendingChanges());
     apply->click();
@@ -332,13 +389,23 @@ void BenchMainWindowTest::Artwork::metadataApplyCombinesTagsAndArtwork() {
     QCOMPARE(metadata::read_local_artwork_inventory(raw)->items.size(), 1U);
     QTRY_VERIFY(apply->isEnabled());
     QPointer guard{dialog};
+    auto* session = dialog->findChild<TaggerSession*>();
+    QVERIFY(session != nullptr);
+    QCOMPARE(session->requestClose(), TaggerSession::CloseAnswer::confirm_artwork);
     apply->click();
+    if (save_tags) {
+        QCOMPARE(session->requestClose(), TaggerSession::CloseAnswer::wait);
+    }
     QTRY_VERIFY_WITH_TIMEOUT(observed.has_value(), 10000);
     QVERIFY2(observed->committed_source_count() == 1U,
              qPrintable(observed->sources.front().issue
                             ? QString::fromStdString(observed->sources.front().issue->message)
                             : QString{}));
-    QVERIFY(window_test::closeTaggerAfterWrite(guard));
+    if (save_tags) {
+        QTRY_VERIFY(guard.isNull() || !guard->isVisible());
+    } else {
+        QVERIFY(window_test::closeTaggerAfterWrite(guard));
+    }
     const auto after = metadata::read_local_metadata(raw);
     const auto artwork = metadata::read_local_artwork_inventory(raw);
     QVERIFY(after && artwork);
@@ -412,7 +479,7 @@ void BenchMainWindowTest::Artwork::closingWaitsForACoverThenCloses() {
         ArtworkWritePlanApplierFactory{[released, saving] {
             return ArtworkWritePlanApplier{
                 [released, saving](const metadata::ArtworkWritePlan&,
-                                   const operations::ArtworkApplyProgressCallback&,
+                                   const operations::MetadataApplyProgressCallback&,
                                    const core::CancellationToken&)
                     -> core::Result<operations::ArtworkApplyResult> {
                     *saving = true;
@@ -534,7 +601,7 @@ void BenchMainWindowTest::Artwork::artworkFetchesCoverArtFromArchiveAndAddsFront
         ArtworkWritePlanApplierFactory{[work] {
             return ArtworkWritePlanApplier{
                 [work](const metadata::ArtworkWritePlan& plan,
-                       const operations::ArtworkApplyProgressCallback& progress,
+                       const operations::MetadataApplyProgressCallback& progress,
                        const core::CancellationToken& cancellation) {
                     return work->artwork_apply(plan, progress, cancellation);
                 }};
@@ -571,7 +638,7 @@ void BenchMainWindowTest::Artwork::artworkFetchesCoverArtFromArchiveAndAddsFront
         metadata::metadata_proposal_preview(grid->selection(), grid->patches(), proposals, 0.5);
     QVERIFY(proposal.has_value());
     QVERIFY(grid->stageTransformation(*proposal, {QStringLiteral("MusicBrainz")}));
-    const auto draft = grid->patches().patches();
+    const auto draft = grid->patches();
     files->selectAll();
     sections->setCurrentIndex(0);
     auto* items =
@@ -609,7 +676,7 @@ void BenchMainWindowTest::Artwork::artworkFetchesCoverArtFromArchiveAndAddsFront
     // The staged tags survive the cover's save, on the file's new revision.
     QCOMPARE(grid->selection().source(0).source_revision,
              std::optional{observed->sources.front().commit->published_revision});
-    QCOMPARE(grid->patches().patches(), draft);
+    QVERIFY(std::ranges::equal(grid->patches().ordered(), draft.ordered()));
 
     auto* apply =
         properties->findChild<QPushButton*>(QStringLiteral("bench-metadata-apply-changes"));
@@ -725,7 +792,7 @@ void BenchMainWindowTest::Artwork::removingEmbeddedCoversKeepsTheOneBesideTheFil
         .replacement_raw_path = QFile::encodeName(cover_path).toStdString(),
         .added_role = initial->items.front().role,
         .added_description = {},
-        .replacement_embedded_source = std::nullopt};
+        .replacement_donor = std::nullopt};
     const auto seed_plan = metadata::revalidate_artwork_write_plan({duplicate_role});
     QVERIFY(seed_plan && seed_plan->ready());
     auto seed_journal = persistence::SqliteMetadataOperationJournal::open(
@@ -762,7 +829,7 @@ void BenchMainWindowTest::Artwork::removingEmbeddedCoversKeepsTheOneBesideTheFil
         ArtworkWritePlanApplierFactory{[work] {
             return ArtworkWritePlanApplier{
                 [work](const metadata::ArtworkWritePlan& plan,
-                       const operations::ArtworkApplyProgressCallback& progress,
+                       const operations::MetadataApplyProgressCallback& progress,
                        const core::CancellationToken& cancellation) {
                     return work->artwork_apply(plan, progress, cancellation);
                 }};

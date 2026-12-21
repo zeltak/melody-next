@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 #include "trackknife/engine/rating_tags.hpp"
+#include "metadata_writes.hpp"
 
 #include "trackknife/engine/workspace.hpp"
 #include "trackknife/metadata/document.hpp"
@@ -113,10 +114,8 @@ std::string RatingTags::backup_tag() const {
 core::Result<void> RatingTags::set_backup_tag(std::string tag) {
     if (!tag.empty()) {
         if (auto problem = metadata::rating_backup_tag_problem(tag)) {
-            return std::unexpected(
-                core::Error{.code = core::ErrorCode::invalid_argument,
-                            .message = std::move(*problem),
-                            .context = {{.key = "param", .value = "backup_tag"}}});
+            return core::fail(core::ErrorCode::invalid_argument, std::move(*problem),
+                              {{.key = "param", .value = "backup_tag"}});
         }
     }
     if (tag == backup_tag()) {
@@ -382,31 +381,14 @@ core::Result<bool> RatingTags::write(const std::filesystem::path& database,
         return std::unexpected(std::move(plan.error()));
     }
     if (!plan->ready() || plan->sources.size() != 1U) {
-        return std::unexpected(core::Error{.code = core::ErrorCode::conflict,
-                                           .message = "the file cannot take the rating now",
-                                           .context = {}});
+        return core::fail(core::ErrorCode::conflict, "the file cannot take the rating now");
     }
     auto opened = persistence::SqliteMetadataOperationJournal::open(database);
     if (!opened) {
         return std::unexpected(std::move(opened.error()));
     }
-    auto journal = std::move(*opened);
-    const operations::MetadataDependentStateCommitter dependent =
-        [&catalogue](const operations::MetadataCommitResult& result) -> core::Result<void> {
-        auto refreshed = catalogue.refresh({result.source_raw_path});
-        return refreshed ? core::Result<void>{} : std::unexpected(std::move(refreshed.error()));
-    };
-    auto committed =
-        operations::commit_metadata_source(plan->sources.front(), journal, dependent, cancellation);
-    if (!committed) {
-        return std::unexpected(std::move(committed.error()));
-    }
-    // Nothing to undo -- the rating is the library's, written
-    // again at will -- so the file it replaced is let go of at once.
-    if (auto released = operations::release_metadata_backup(committed->journal_id, journal);
-        !released) {
-        std::cerr << "melodyd: an undo copy was not let go: " << released.error().message << "\n";
-    }
+    auto write = journaled(operations::commit_metadata_source, *opened, catalogue);
+    return write(plan->sources.front(), cancellation).transform([](const auto&) { return true; });
     return true;
 }
 
@@ -424,17 +406,14 @@ void register_rating_tag_methods(protocol::Dispatcher& dispatcher, RatingTags& t
         const auto scale = params.find("rating_scale");
         const auto backup = params.find("backup_tag");
         if (backup != params.end() && !backup->is_string()) {
-            return std::unexpected(
-                core::Error{.code = core::ErrorCode::invalid_argument,
-                            .message = "backup_tag must be a tag name, or empty for none",
-                            .context = {{.key = "param", .value = "backup_tag"}}});
+            return core::fail(core::ErrorCode::invalid_argument,
+                              "backup_tag must be a tag name, or empty for none",
+                              {{.key = "param", .value = "backup_tag"}});
         }
         if ((wanted == params.end() && scale == params.end() && backup == params.end()) ||
             (wanted != params.end() && !wanted->is_boolean())) {
-            return std::unexpected(
-                core::Error{.code = core::ErrorCode::invalid_argument,
-                            .message = "write_tags must be true or false",
-                            .context = {{.key = "param", .value = "write_tags"}}});
+            return core::fail(core::ErrorCode::invalid_argument, "write_tags must be true or false",
+                              {{.key = "param", .value = "write_tags"}});
         }
         std::optional<metadata::PlainRatingScale> named;
         if (scale != params.end()) {
@@ -442,10 +421,9 @@ void register_rating_tag_methods(protocol::Dispatcher& dispatcher, RatingTags& t
                         ? metadata::plain_rating_scale_named(scale->get<std::string>())
                         : std::nullopt;
             if (!named) {
-                return std::unexpected(
-                    core::Error{.code = core::ErrorCode::invalid_argument,
-                                .message = "rating_scale must be off, 5, 10 or 100",
-                                .context = {{.key = "param", .value = "rating_scale"}}});
+                return core::fail(core::ErrorCode::invalid_argument,
+                                  "rating_scale must be off, 5, 10 or 100",
+                                  {{.key = "param", .value = "rating_scale"}});
             }
         }
         if (wanted != params.end()) {

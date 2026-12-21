@@ -3,11 +3,14 @@
 // The window test: engines elsewhere: their tabs, passwords and libraries.
 
 #include "bench/setup_dialog.hpp"
+#include "trackknife/discovery/mdns.hpp"
+#include "trackknife/engine/catalogue.hpp"
 #include "window_test.hpp"
 #include "workspace/file_opening.hpp"
 #include "workspace/settings_session.hpp"
 
 #include "trackknife/core/engine_state.hpp"
+#include "trackknife/persistence/saved_profiles.hpp"
 #include "uicommon/library_tree_view.hpp"
 #include "workspace/artwork_session.hpp"
 #include "workspace/sources.hpp"
@@ -505,7 +508,7 @@ void BenchMainWindowTest::RemoteEngines::thisComputersFilesMoveIntoTheLibrary() 
     library->browser->reload();
     QTRY_VERIFY(!library->browser->rootPaths().empty());
     bool layout_saved = false;
-    window.workspace_->persistence_->saveOutputLayoutProfile(
+    window.workspace_->preset_service_->saveOutputLayoutProfile(
         persistence::SavedOutputLayoutProfile{
             .id = core::StableId::random(),
             .profile =

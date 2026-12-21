@@ -6,6 +6,7 @@
 #include "trackknife/core/stable_id.hpp"
 #include "trackknife/formats/artwork.hpp"
 #include "trackknife/formats/cue_sheet.hpp"
+#include "trackknife/metadata/artwork_writers.hpp"
 #include "trackknife/metadata/flac_writer.hpp"
 #include "trackknife/metadata/in_place_writer.hpp"
 #include "trackknife/metadata/local_reader.hpp"
@@ -234,7 +235,7 @@ replacement_artwork_plan(const std::filesystem::path& source,
             .replacement_raw_path = replacement.native(),
             .added_role = metadata::ArtworkRole::front,
             .added_description = {},
-            .replacement_embedded_source = std::nullopt,
+            .replacement_donor = std::nullopt,
         });
     }
     auto plan = metadata::revalidate_artwork_write_plan(intents);
@@ -283,8 +284,9 @@ open_journal(const TemporaryDirectory& directory, const std::string_view name) {
 
 class CapturingJournal final : public operations::MetadataOperationJournal {
   public:
-    explicit CapturingJournal(operations::MetadataOperationJournal& delegate)
-        : delegate_{delegate} {}
+    explicit CapturingJournal(operations::MetadataOperationJournal& delegate,
+                              std::optional<State> fail_once = std::nullopt)
+        : delegate_{delegate}, fail_once_(fail_once) {}
 
     core::Result<void> create(const operations::MetadataOperationJournalRecord& record) override {
         created_id = record.id;
@@ -294,61 +296,9 @@ class CapturingJournal final : public operations::MetadataOperationJournal {
     core::Result<void>
     transition(const core::StableId& id,
                const operations::MetadataOperationJournalTransition& transition) override {
-        return delegate_.transition(id, transition);
-    }
-
-    core::Result<std::optional<operations::MetadataOperationJournalRecord>>
-    load(const core::StableId& id) const override {
-        return delegate_.load(id);
-    }
-
-    core::Result<std::vector<operations::MetadataOperationJournalRecord>>
-    load_incomplete() const override {
-        return delegate_.load_incomplete();
-    }
-
-    core::Result<std::optional<operations::MetadataOperationBackupRecord>>
-    load_backup(const core::StableId& id) const override {
-        return delegate_.load_backup(id);
-    }
-
-    core::Result<std::vector<operations::MetadataOperationBackupRecord>>
-    load_backups() const override {
-        return delegate_.load_backups();
-    }
-
-    core::Result<void>
-    transition_backup(const core::StableId& id,
-                      const operations::MetadataOperationBackupTransition& transition) override {
-        return delegate_.transition_backup(id, transition);
-    }
-
-    std::optional<core::StableId> created_id;
-
-  private:
-    operations::MetadataOperationJournal& delegate_;
-};
-
-class FailingPublishedTransitionJournal final : public operations::MetadataOperationJournal {
-  public:
-    explicit FailingPublishedTransitionJournal(operations::MetadataOperationJournal& delegate)
-        : delegate_{delegate} {}
-
-    core::Result<void> create(const operations::MetadataOperationJournalRecord& record) override {
-        created_id = record.id;
-        return delegate_.create(record);
-    }
-
-    core::Result<void>
-    transition(const core::StableId& id,
-               const operations::MetadataOperationJournalTransition& transition) override {
-        if (!failed_ && transition.state == State::published) {
-            failed_ = true;
-            return std::unexpected(core::Error{
-                .code = core::ErrorCode::database,
-                .message = "injected published-transition failure",
-                .context = {},
-            });
+        if (transition.state == fail_once_) {
+            fail_once_.reset();
+            return core::fail(core::ErrorCode::database, "injected journal transition failure");
         }
         return delegate_.transition(id, transition);
     }
@@ -383,7 +333,7 @@ class FailingPublishedTransitionJournal final : public operations::MetadataOpera
 
   private:
     operations::MetadataOperationJournal& delegate_;
-    bool failed_{false};
+    std::optional<State> fail_once_;
 };
 
 [[nodiscard]] core::Result<void>
@@ -397,11 +347,14 @@ void commits_atomically_and_retains_verified_backup(
     const auto source = materialize(fixture_directory, directory.path() / "success.flac");
     CHECK(::chmod(source.c_str(), 0640) == 0);
     constexpr std::string_view attribute_name{"user.trackknife.metadata-commit-test"};
-    constexpr std::string_view attribute_value{"preserved-xattr"};
+    constexpr std::string_view attribute_value{"binary\0data", 11U};
+    constexpr auto empty_name = "user.trackknife.empty";
     const bool xattrs_supported =
         core::set_path_extended_attribute(source.c_str(), attribute_name.data(),
                                           attribute_value.data(), attribute_value.size()) == 0;
-    if (!xattrs_supported) {
+    if (xattrs_supported) {
+        CHECK(core::set_path_extended_attribute(source.c_str(), empty_name, "", 0U) == 0);
+    } else {
         CHECK(errno == ENOTSUP || errno == EOPNOTSUPP);
     }
     const auto original_bytes = read_bytes(source);
@@ -448,12 +401,16 @@ void commits_atomically_and_retains_verified_backup(
     CHECK(::stat(source.c_str(), &status) == 0);
     CHECK((status.st_mode & 07777) == 0640);
     if (xattrs_supported) {
-        std::array<char, 64> value{};
-        const auto size = core::get_path_extended_attribute(source.c_str(), attribute_name.data(),
-                                                            value.data(), value.size());
-        CHECK(size == static_cast<ssize_t>(attribute_value.size()));
-        CHECK((size >= 0 &&
-               std::string_view{value.data(), static_cast<std::size_t>(size)} == attribute_value));
+        for (const auto* path : {source.c_str(), committed->backup_raw_path.c_str()}) {
+            std::array<char, 64> value{};
+            const auto size = core::get_path_extended_attribute(path, attribute_name.data(),
+                                                                value.data(), value.size());
+            CHECK(size == static_cast<ssize_t>(attribute_value.size()));
+            CHECK((size >= 0 && std::string_view{value.data(), static_cast<std::size_t>(size)} ==
+                                    attribute_value));
+            CHECK(core::get_path_extended_attribute(path, empty_name, value.data(), value.size()) ==
+                  0);
+        }
     }
     const auto record = journal->load(committed->journal_id);
     CHECK(record.has_value() && record->has_value() && (**record).state == State::complete);
@@ -506,7 +463,7 @@ void rolls_back_dependent_and_journal_failures(const std::filesystem::path& fixt
     if (!journal_plan || !journal_store) {
         return;
     }
-    FailingPublishedTransitionJournal injected{*journal_store};
+    CapturingJournal injected{*journal_store, State::published};
     const auto journal_failed =
         operations::commit_metadata_source(*journal_plan, injected, successful_dependent_commit);
     CHECK(!journal_failed && journal_failed.error().code == core::ErrorCode::database);
@@ -653,6 +610,33 @@ interrupted_record(const metadata::MetadataWritePlanSource& plan, const core::St
     };
 }
 
+bool interrupt_publication(const metadata::MetadataWritePlanSource& plan,
+                           operations::MetadataOperationJournal& journal,
+                           operations::MetadataOperationJournalRecord& record) {
+    CHECK(journal.create(record).has_value());
+    const auto prepared =
+        metadata::prepare_flac_metadata_write_copy(plan, record.prepared_raw_path);
+    CHECK(prepared.has_value());
+    if (!prepared) {
+        return false;
+    }
+    record.prepared_revision = prepared->prepared_revision;
+    CHECK(journal
+              .transition(record.id,
+                          operations::MetadataOperationJournalTransition{
+                              .expected_state = State::planned,
+                              .state = State::prepared,
+                              .prepared_revision = record.prepared_revision,
+                              .published_revision = std::nullopt,
+                              .failure = std::nullopt,
+                          })
+              .has_value());
+    CHECK(::link(record.source_raw_path.c_str(), record.backup_raw_path.c_str()) == 0);
+    CHECK(::rename(record.prepared_raw_path.c_str(), record.source_raw_path.c_str()) == 0);
+
+    return true;
+}
+
 void recovers_publication_interrupted_before_journal_transition(
     const std::filesystem::path& fixture_directory) {
     TemporaryDirectory directory;
@@ -664,26 +648,9 @@ void recovers_publication_interrupted_before_journal_transition(
         return;
     }
     auto record = interrupted_record(*plan, core::StableId::random());
-    CHECK(journal->create(record).has_value());
-    const auto prepared =
-        metadata::prepare_flac_metadata_write_copy(*plan, record.prepared_raw_path);
-    CHECK(prepared.has_value());
-    if (!prepared) {
+    if (!interrupt_publication(*plan, *journal, record)) {
         return;
     }
-    record.prepared_revision = prepared->prepared_revision;
-    CHECK(journal
-              ->transition(record.id,
-                           operations::MetadataOperationJournalTransition{
-                               .expected_state = State::planned,
-                               .state = State::prepared,
-                               .prepared_revision = record.prepared_revision,
-                               .published_revision = std::nullopt,
-                               .failure = std::nullopt,
-                           })
-              .has_value());
-    CHECK(::link(record.source_raw_path.c_str(), record.backup_raw_path.c_str()) == 0);
-    CHECK(::rename(record.prepared_raw_path.c_str(), record.source_raw_path.c_str()) == 0);
 
     std::size_t callback_count = 0U;
     const auto recovered = operations::recover_metadata_operations(
@@ -986,6 +953,20 @@ void recovers_a_write_interrupted_in_place(const std::filesystem::path& fixture_
         return;
     }
     auto record = interrupted_record(*plan, core::StableId::random());
+    record.in_place = true;
+    CHECK(journal->create(record).has_value());
+    // A crash before creating the backup still requires a durable rollback.
+    CapturingJournal failing{*journal, State::rolled_back};
+    const auto first =
+        operations::recover_metadata_operations(failing, successful_dependent_commit);
+    CHECK(!first && first.error().code == core::ErrorCode::database);
+    const auto retry =
+        operations::recover_metadata_operations(failing, successful_dependent_commit);
+    CHECK(retry && retry->size() == 1U &&
+          retry->front().outcome == operations::MetadataRecoveryOutcome::rolled_back);
+    CHECK(read_bytes(source) == original_bytes);
+
+    record = interrupted_record(*plan, core::StableId::random());
     record.in_place = true;
     CHECK(journal->create(record).has_value());
     // The kept bytes, as the commit writes them.
@@ -1404,7 +1385,7 @@ void commits_and_undoes_artwork_in_other_containers(
             .replacement_raw_path = replacement.native(),
             .added_role = added_role,
             .added_description = {},
-            .replacement_embedded_source = std::nullopt,
+            .replacement_donor = std::nullopt,
         }});
         CHECK(plan && plan->ready() && plan->sources.size() == 1U);
         if (!plan || !plan->ready() || plan->sources.size() != 1U) {
@@ -1559,7 +1540,7 @@ void commits_and_recovers_artwork_at_unchanged_paths(
         .replacement_raw_path = replacement.native(),
         .added_role = metadata::ArtworkRole::front,
         .added_description = "Added cover",
-        .replacement_embedded_source = std::nullopt,
+        .replacement_donor = std::nullopt,
     };
     const auto add_plan = metadata::revalidate_artwork_write_plan({add_intent});
     CHECK(add_plan && add_plan->ready() && add_plan->sources.size() == 1U);
@@ -1657,7 +1638,7 @@ void commits_and_recovers_artwork_at_unchanged_paths(
     };
     CHECK(journal->create(record).has_value());
     const auto prepared =
-        metadata::prepare_flac_artwork_write_copy(*recovery_plan, record.prepared_raw_path);
+        metadata::prepare_qualified_artwork_write_copy(*recovery_plan, record.prepared_raw_path);
     CHECK(prepared.has_value());
     if (!prepared) {
         return;
@@ -1699,6 +1680,137 @@ void commits_and_recovers_artwork_at_unchanged_paths(
     const auto recovered_record = restarted->load(record.id);
     CHECK(recovered_record && *recovered_record && (**recovered_record).state == State::complete &&
           (**recovered_record).published_revision == prepared->prepared_revision);
+}
+
+void recovery_requires_durable_reconciliation(const std::filesystem::path& fixture_directory) {
+    TemporaryDirectory directory;
+    const auto source = materialize(fixture_directory, directory.path() / "observe.flac");
+    const auto original = read_bytes(source);
+    auto plan = title_plan(source, "Unused");
+    auto journal = open_journal(directory, "observe.sqlite3");
+    CHECK(plan && journal);
+    if (!plan || !journal) {
+        return;
+    }
+    const auto record = interrupted_record(*plan, core::StableId::random());
+    CHECK(journal->create(record).has_value());
+    // The prepared path is no longer a file. The first attempt to record
+    // this fails, leaving the same evidence for the next start.
+    CHECK(std::filesystem::create_directory(record.prepared_raw_path));
+    CapturingJournal failing{*journal, State::needs_reconciliation};
+    const auto first =
+        operations::recover_metadata_operations(failing, successful_dependent_commit);
+    CHECK(!first && first.error().code == core::ErrorCode::database);
+    const auto retry =
+        operations::recover_metadata_operations(failing, successful_dependent_commit);
+    CHECK(retry && retry->size() == 1U &&
+          retry->front().outcome == operations::MetadataRecoveryOutcome::needs_reconciliation &&
+          retry->front().issue && retry->front().issue->code == core::ErrorCode::unsupported);
+    const auto stored = journal->load(record.id);
+    CHECK(stored && *stored && (**stored).state == State::needs_reconciliation);
+    CHECK(read_bytes(source) == original &&
+          std::filesystem::is_directory(record.prepared_raw_path));
+}
+
+void recovery_preserves_unrelated_siblings(const std::filesystem::path& fixture_directory) {
+    for (const auto* suffix : {"aside", "restore"}) {
+        TemporaryDirectory directory;
+        const auto source = materialize(fixture_directory, directory.path() / "sibling.flac");
+        auto plan = title_plan(source, "Unused");
+        auto journal = open_journal(directory, "sibling.sqlite3");
+        CHECK(plan && journal);
+        if (!plan || !journal) {
+            return;
+        }
+        const auto record = interrupted_record(*plan, core::StableId::random());
+        CHECK(journal->create(record).has_value());
+        const auto sibling =
+            directory.path() / (".trackknife-" + record.id.to_string() + ".metadata-" + suffix);
+        CHECK(std::filesystem::copy_file(source, sibling));
+        const auto original = read_bytes(source);
+        const auto recovered =
+            operations::recover_metadata_operations(*journal, successful_dependent_commit);
+        CHECK(recovered && recovered->size() == 1U &&
+              recovered->front().outcome ==
+                  operations::MetadataRecoveryOutcome::needs_reconciliation);
+        CHECK(read_bytes(source) == original);
+        CHECK(std::filesystem::exists(sibling) && read_bytes(sibling) == original);
+    }
+}
+
+void interrupted_rollback_checks_the_original(const std::filesystem::path& fixture_directory) {
+    enum class Step {
+        staged,
+        aside,
+        restored,
+        copied,
+        damaged_copy,
+        changed_aside,
+        dangling_source
+    };
+    for (const auto step : {Step::staged, Step::aside, Step::restored, Step::copied,
+                            Step::damaged_copy, Step::changed_aside, Step::dangling_source}) {
+        TemporaryDirectory directory;
+        const auto source = materialize(fixture_directory, directory.path() / "rollback.flac");
+        const auto original = read_bytes(source);
+        auto plan = title_plan(source, "Recovered title");
+        auto journal = open_journal(directory, "rollback.sqlite3");
+        CHECK(plan && journal);
+        if (!plan || !journal) {
+            return;
+        }
+        auto record = interrupted_record(*plan, core::StableId::random());
+        if (!interrupt_publication(*plan, *journal, record)) {
+            return;
+        }
+        const auto stem = ".trackknife-" + record.id.to_string() + ".metadata-";
+        const auto aside = directory.path() / (stem + "aside");
+        const auto restore = directory.path() / (stem + "restore");
+        const bool copied = step == Step::copied || step == Step::damaged_copy;
+        if (copied) {
+            CHECK(std::filesystem::copy_file(record.backup_raw_path, restore));
+        } else {
+            std::filesystem::rename(record.backup_raw_path, restore);
+        }
+        if (step != Step::staged) {
+            std::filesystem::rename(source, aside);
+        }
+        if (step == Step::restored) {
+            std::filesystem::rename(restore, source);
+        } else if (step == Step::damaged_copy) {
+            std::ofstream{restore, std::ios::binary}.write("bad!", 4);
+            std::filesystem::resize_file(restore, original.size());
+        } else if (step == Step::changed_aside) {
+            std::ofstream{aside, std::ios::binary | std::ios::app}.put('!');
+        } else if (step == Step::dangling_source) {
+            std::filesystem::create_symlink("missing", source);
+        }
+        const auto recovered =
+            operations::recover_metadata_operations(*journal, successful_dependent_commit);
+        CHECK(recovered && recovered->size() == 1U);
+        if (!recovered || recovered->empty()) {
+            return;
+        }
+        const auto outcome = recovered->front().outcome;
+        using Outcome = operations::MetadataRecoveryOutcome;
+        if (step == Step::damaged_copy || step == Step::changed_aside ||
+            step == Step::dangling_source) {
+            CHECK(outcome == Outcome::needs_reconciliation);
+            CHECK(std::filesystem::exists(aside) && std::filesystem::exists(restore));
+            CHECK(std::filesystem::is_symlink(source) == (step == Step::dangling_source));
+            CHECK(read_bytes(copied ? std::filesystem::path(record.backup_raw_path) : restore) ==
+                  original);
+        } else {
+            CHECK(!std::filesystem::exists(aside) && !std::filesystem::exists(restore));
+            if (step == Step::staged) {
+                CHECK(outcome == Outcome::completed &&
+                      read_bytes(record.backup_raw_path) == original);
+            } else {
+                CHECK(outcome == Outcome::rolled_back && read_bytes(source) == original);
+                CHECK(!std::filesystem::exists(record.backup_raw_path));
+            }
+        }
+    }
 }
 
 void recovers_safe_prepublication_debris_but_retains_ambiguous_paths(
@@ -2224,9 +2336,9 @@ void batch_apply_commits_real_sources_and_reports_partial_results(
           partial->sources[1].issue->message == "injected source failure");
 }
 
-void batch_apply_cancellation_stops_new_source_admission() {
-    metadata::MetadataWritePlan plan{.sources = {}, .patch_count = 4U};
-    for (std::size_t index = 0U; index < 4U; ++index) {
+metadata::MetadataWritePlan synthetic_metadata_plan(std::size_t count) {
+    metadata::MetadataWritePlan plan{.sources = {}, .patch_count = count};
+    for (std::size_t index = 0U; index < count; ++index) {
         plan.sources.push_back(metadata::MetadataWritePlanSource{
             .raw_path = "cancel-" + std::to_string(index),
             .occurrence_indexes = {index},
@@ -2237,6 +2349,37 @@ void batch_apply_cancellation_stops_new_source_admission() {
             .issues = {},
         });
     }
+    return plan;
+}
+
+void batch_progress_counts_terminal_events_in_delivery_order() {
+    const auto plan = synthetic_metadata_plan(256U);
+    std::vector<operations::MetadataApplyProgress> events;
+    const auto applied = operations::apply_metadata_write_plan(
+        plan,
+        [](const auto&, const auto&) -> core::Result<operations::MetadataCommitResult> {
+            return core::fail(core::ErrorCode::io, "injected source failure");
+        },
+        {}, {},
+        [&](const auto& event) {
+            events.push_back(event);
+            std::this_thread::yield();
+        },
+        {}, {.maximum_parallelism = 8U});
+    CHECK(applied && applied->failed_source_count() == plan.sources.size());
+    CHECK(events.size() == 2U * plan.sources.size());
+    std::size_t completed = 0U;
+    for (const auto& event : events) {
+        if (event.state == operations::MetadataApplySourceState::failed) {
+            ++completed;
+        }
+        CHECK(event.completed_sources == completed && event.total_sources == plan.sources.size());
+    }
+    CHECK(completed == plan.sources.size());
+}
+
+void batch_apply_cancellation_stops_new_source_admission() {
+    const auto plan = synthetic_metadata_plan(4U);
     core::CancellationSource cancellation;
     std::atomic_size_t admitted{0U};
     auto future = std::async(std::launch::async, [&] {
@@ -2365,7 +2508,7 @@ void artwork_multiple_changes_per_file(const std::filesystem::path& fixture_dire
                 .replacement_raw_path = image.native(),
                 .added_role = metadata::ArtworkRole::front,
                 .added_description = {},
-                .replacement_embedded_source = std::nullopt};
+                .replacement_donor = std::nullopt};
             const auto plan = metadata::revalidate_artwork_write_plan({add});
             CHECK(plan && plan->ready());
             if (plan && plan->ready()) {
@@ -2390,7 +2533,7 @@ void artwork_multiple_changes_per_file(const std::filesystem::path& fixture_dire
                                    .replacement_raw_path = std::nullopt,
                                    .added_role = metadata::ArtworkRole::front,
                                    .added_description = {},
-                                   .replacement_embedded_source = std::nullopt});
+                                   .replacement_donor = std::nullopt});
             }
         }
         // Re-adding an image being removed must be allowed.
@@ -2570,7 +2713,7 @@ void artwork_multiple_changes_per_file(const std::filesystem::path& fixture_dire
 void artwork_batch_apply_reports_ordered_partial_results_and_cancellation() {
     auto plan = synthetic_artwork_plan(3U);
     CHECK(plan.ready());
-    std::vector<operations::ArtworkApplyProgress> progress;
+    std::vector<operations::MetadataApplyProgress> progress;
     const auto partial = operations::apply_artwork_write_plan(
         plan,
         [](const metadata::ArtworkWritePlanSource& source_plan,
@@ -2592,14 +2735,16 @@ void artwork_batch_apply_reports_ordered_partial_results_and_cancellation() {
                 .occurrence_indexes = source_plan.occurrence_indexes,
             };
         },
-        [&progress](const operations::ArtworkApplyProgress& update) { progress.push_back(update); },
-        {}, operations::ArtworkApplyOptions{.maximum_parallelism = 2U});
+        [&progress](const operations::MetadataApplyProgress& update) {
+            progress.push_back(update);
+        },
+        {}, operations::MetadataApplyOptions{.maximum_parallelism = 2U});
     CHECK(partial && partial->sources.size() == 3U &&
-          partial->sources[0].state == operations::ArtworkApplySourceState::committed &&
-          partial->sources[1].state == operations::ArtworkApplySourceState::failed &&
+          partial->sources[0].state == operations::MetadataApplySourceState::committed &&
+          partial->sources[1].state == operations::MetadataApplySourceState::failed &&
           partial->sources[1].issue &&
           partial->sources[1].issue->message == "injected artwork source failure" &&
-          partial->sources[2].state == operations::ArtworkApplySourceState::committed &&
+          partial->sources[2].state == operations::MetadataApplySourceState::committed &&
           partial->committed_source_count() == 2U && partial->failed_source_count() == 1U &&
           progress.size() == 6U && progress.back().completed_sources == 3U);
 
@@ -2647,7 +2792,7 @@ void artwork_batch_apply_reports_ordered_partial_results_and_cancellation() {
                     .context = {},
                 });
             },
-            {}, cancellation.token(), operations::ArtworkApplyOptions{.maximum_parallelism = 2U});
+            {}, cancellation.token(), operations::MetadataApplyOptions{.maximum_parallelism = 2U});
     });
     while (admitted.load(std::memory_order_relaxed) < 2U) {
         std::this_thread::sleep_for(std::chrono::milliseconds{1});
@@ -2686,7 +2831,7 @@ void publishes_verified_native_flac_directly_at_changed_destination(
           .replacement_raw_path = {},
           .added_role = metadata::ArtworkRole::front,
           .added_description = {},
-          .replacement_embedded_source = std::nullopt}});
+          .replacement_donor = std::nullopt}});
     CHECK(art && art->ready());
     if (!art || !art->ready()) {
         return;
@@ -2917,8 +3062,12 @@ void combined_apply_reuses_directories_created_by_a_rolled_back_member(
     const auto second_target = target_parent / "second-target.flac";
     auto first_plan = title_plan(first, "First rolled-back title");
     auto second_plan = title_plan(second, "Second committed title");
-    CHECK(first_plan && second_plan);
-    if (!first_plan || !second_plan) {
+    const auto move_only = materialize(fixture_directory, directory.path() / "move.flac");
+    const auto leave = materialize(fixture_directory, directory.path() / "leave.flac");
+    auto moved = title_plan(move_only, "Not submitted");
+    auto unchanged = title_plan(leave, "Not submitted");
+    CHECK(first_plan && second_plan && moved && unchanged);
+    if (!first_plan || !second_plan || !moved || !unchanged) {
         return;
     }
 
@@ -2942,13 +3091,15 @@ void combined_apply_reuses_directories_created_by_a_rolled_back_member(
             .sanitized_basename = target.stem().native(),
             .item_indexes = {index},
             .sanitized = false,
-            .no_change = false,
+            .no_change = source_plan.raw_path == target.native(),
         });
     };
     add_path(*first_plan, first_target, 0U);
     add_path(*second_plan, second_target, 1U);
+    add_path(*moved, target_parent / "moved.flac", 2U);
+    add_path(*unchanged, leave, 3U);
     auto checked = operations::preflight_output_paths(path_plan);
-    CHECK(checked && checked->ready() && checked->sources.size() == 2U &&
+    CHECK(checked && checked->ready() && checked->sources.size() == 4U &&
           checked->sources[0].missing_directory_raw_paths ==
               checked->sources[1].missing_directory_raw_paths);
     if (!checked || !checked->ready()) {
@@ -2956,7 +3107,7 @@ void combined_apply_reuses_directories_created_by_a_rolled_back_member(
     }
     auto plan = operations::assemble_preparation_plan(
         {.save_tags = true, .rename_files = true, .move_files = false, .replaygain = false}, 2U,
-        metadata::MetadataWritePlan{.sources = {*first_plan, *second_plan}, .patch_count = 2U},
+        metadata::MetadataWritePlan{.sources = {*second_plan, *first_plan}, .patch_count = 2U},
         path_plan, *checked);
     const auto database_path = directory.path() / "rollback-directories.sqlite3";
     auto file_journal = persistence::SqliteFilePublicationJournal::open(database_path);
@@ -2966,6 +3117,9 @@ void combined_apply_reuses_directories_created_by_a_rolled_back_member(
         return;
     }
 
+    // Metadata edits can be reviewed in a different order than the paths.
+    // Unchanged rows finish before any worker starts.
+    std::vector<operations::FilePublicationApplyProgress> progress;
     auto applied = operations::apply_preparation_publications(
         *plan, *file_journal, *metadata_journal,
         [](const operations::MetadataCommitResult&) -> core::Result<void> { return {}; },
@@ -2981,9 +3135,19 @@ void combined_apply_reuses_directories_created_by_a_rolled_back_member(
             }
             return {};
         },
-        {}, {}, operations::FilePublicationApplyOptions{.maximum_parallelism = 1U});
+        [&progress](const auto& event) { progress.push_back(event); }, {},
+        operations::FilePublicationApplyOptions{.maximum_parallelism = 1U});
+    using ApplyState = operations::FilePublicationApplySourceState;
+    CHECK(progress.size() == 7U && progress.front().state == ApplyState::unchanged &&
+          progress.front().source_index == 3U && progress.front().completed_sources == 1U &&
+          progress.back().completed_sources == 4U && progress.back().total_sources == 4U);
+    CHECK(applied && applied->sources.size() == 4U && applied->sources[2].commit &&
+          !applied->sources[2].published_metadata &&
+          applied->sources[3].state == ApplyState::unchanged);
+    CHECK(!std::filesystem::exists(move_only) &&
+          std::filesystem::exists(target_parent / "moved.flac") && std::filesystem::exists(leave));
     CHECK(applied && applied->failed_source_count() == 1U &&
-          applied->committed_source_count() == 1U && applied->sources[0].issue &&
+          applied->committed_source_count() == 2U && applied->sources[0].issue &&
           applied->sources[0].issue->message == "injected combined dependent-state conflict" &&
           applied->sources[1].state == operations::FilePublicationApplySourceState::committed);
     CHECK(std::filesystem::exists(first) && !std::filesystem::exists(first_target) &&
@@ -3573,7 +3737,7 @@ void damaged_unrelated_journal_does_not_block_cover_save(const std::filesystem::
         .replacement_raw_path = donor.native(),
         .added_role = metadata::ArtworkRole::front,
         .added_description = {},
-        .replacement_embedded_source = std::nullopt};
+        .replacement_donor = std::nullopt};
     metadata::ArtworkStoragePolicy policy;
     policy.write_folder_image = true;
     auto plan = operations::plan_artwork_storage({intent}, policy);
@@ -3631,7 +3795,7 @@ void folder_cover_policy_publication_and_recovery(const std::filesystem::path& f
                                             .replacement_raw_path = donor.native(),
                                             .added_role = metadata::ArtworkRole::front,
                                             .added_description = {},
-                                            .replacement_embedded_source = std::nullopt};
+                                            .replacement_donor = std::nullopt};
     metadata::ArtworkStoragePolicy policy{.embed = false,
                                           .write_folder_image = true,
                                           .folder_image_name = "cover.jpg",
@@ -3660,7 +3824,7 @@ void folder_cover_policy_publication_and_recovery(const std::filesystem::path& f
     // original inode or calling the media-dependent-state callback.
     auto new_folder = folder_plan;
     new_folder.raw_path = (directory.path() / "created.jpg").native();
-    FailingPublishedTransitionJournal interrupted_create{*journal};
+    CapturingJournal interrupted_create{*journal, State::published};
     CHECK(!operations::commit_folder_image(new_folder, interrupted_create));
     auto created_recovery =
         operations::recover_metadata_operations(*journal, successful_dependent_commit);
@@ -3708,7 +3872,7 @@ void folder_cover_policy_publication_and_recovery(const std::filesystem::path& f
         return;
     metadata::FolderImageWritePlan replace{
         .raw_path = folder_plan.raw_path, .image = *red_image, .original = *old_image};
-    FailingPublishedTransitionJournal interrupted{*journal};
+    CapturingJournal interrupted{*journal, State::published};
     CHECK(!operations::commit_folder_image(replace, interrupted));
     CHECK(read_bytes(folder_plan.raw_path) == read_bytes(red));
     auto recovery = operations::recover_metadata_operations(*journal, successful_dependent_commit);
@@ -3860,7 +4024,7 @@ void folder_cover_without_hard_links(const std::filesystem::path& fixtures) {
 
     // Published, then interrupted before the journal said so: recovery
     // completes it and keeps the copy.
-    FailingPublishedTransitionJournal interrupted{*journal};
+    CapturingJournal interrupted{*journal, State::published};
     CHECK(!operations::commit_folder_image(replace(*red_image), interrupted));
     CHECK(read_bytes(cover) == read_bytes(red));
     auto recovered = operations::recover_metadata_operations(*journal, successful_dependent_commit);
@@ -3962,7 +4126,7 @@ void cover_size_limits_convert_each_destination(const std::filesystem::path& fix
             .replacement_raw_path = donor.native(),
             .added_role = metadata::ArtworkRole::front,
             .added_description = {},
-            .replacement_embedded_source = std::nullopt};
+            .replacement_donor = std::nullopt};
     };
     const auto intent = intent_for("track.flac");
     metadata::ArtworkStoragePolicy policy;
@@ -4009,6 +4173,44 @@ void cover_size_limits_convert_each_destination(const std::filesystem::path& fix
               }));
     }
 
+    // Two different originals can shrink to exactly the same embedded JPEG.
+    // The full-size folder copies must still agree within a directory.
+    const auto first_album = intent_for("first-album.flac");
+    auto other_album = intent_for("other-album.flac");
+    other_album.replacement_raw_path = (directory.path() / "fitted-2.jpg").native();
+    const auto same_thumbnail = [&](const metadata::ArtworkImageFile&, std::uint32_t,
+                                    const core::CancellationToken&) {
+        return metadata::read_artwork_image_file((directory.path() / "fitted-1.jpg").native());
+    };
+    policy.max_folder_edge = 0U;
+    auto conflict =
+        operations::plan_artwork_storage({first_album, other_album}, policy, {}, same_thumbnail);
+    CHECK(!conflict && conflict.error().code == core::ErrorCode::conflict);
+    CHECK(std::filesystem::create_directory(directory.path() / "other"));
+    other_album = intent_for("other/track.flac");
+    other_album.replacement_raw_path = (directory.path() / "fitted-2.jpg").native();
+    auto separate =
+        operations::plan_artwork_storage({first_album, other_album}, policy, {}, same_thumbnail);
+    CHECK(separate && separate->ready() && separate->sources.size() == 2U &&
+          separate->sources.front().folder_image && separate->sources.back().folder_image &&
+          separate->sources.front().folder_image->image.content_fingerprint ==
+              donor_image->content_fingerprint &&
+          separate->sources.back().folder_image->image.content_fingerprint == fitted(2U));
+
+    // Matching limits share one conversion and one destination inspection.
+    calls.clear();
+    policy.max_folder_edge = 1U;
+    auto access = operations::local_artwork_file_access();
+    int inspections = 0;
+    access.destination = [&, inspect = access.destination](const auto& path, const auto& token) {
+        ++inspections;
+        return inspect(path, token);
+    };
+    auto shared = operations::plan_artwork_storage({first_album, intent_for("shared.flac")}, policy,
+                                                   {}, fitter, access);
+    CHECK(shared && shared->ready() && calls == std::vector<std::uint32_t>{1U} && inspections == 1);
+    policy.max_folder_edge = 2U;
+
     // Folder only: the plan carries the folder's conversion itself.
     const auto third = intent_for("third.flac");
     calls.clear();
@@ -4019,6 +4221,19 @@ void cover_size_limits_convert_each_destination(const std::filesystem::path& fix
     if (plan && plan->ready())
         CHECK(plan->sources.front().folder_image &&
               plan->sources.front().folder_image->image.content_fingerprint == fitted(2U));
+
+    // A shared folder-only input is inspected once during this review.
+    int input_reads = 0;
+    inspections = 0;
+    access.image_file = [&, read = access.image_file](const auto& path, auto limit,
+                                                      const auto& token) {
+        ++input_reads;
+        return read(path, limit, token);
+    };
+    policy.max_folder_edge = 0U;
+    auto folder_only =
+        operations::plan_artwork_storage({first_album, third}, policy, {}, {}, access);
+    CHECK(folder_only && folder_only->ready() && input_reads == 1 && inspections == 1);
 
     // A cover within its limits is not touched.
     calls.clear();
@@ -4068,6 +4283,9 @@ int main(const int argc, char** argv) {
         script_written_rating_verifies_over_an_existing_one(fixture_directory);
         commits_and_recovers_artwork_at_unchanged_paths(fixture_directory);
         commits_and_undoes_artwork_in_other_containers(fixture_directory);
+        recovery_requires_durable_reconciliation(fixture_directory);
+        recovery_preserves_unrelated_siblings(fixture_directory);
+        interrupted_rollback_checks_the_original(fixture_directory);
         recovers_safe_prepublication_debris_but_retains_ambiguous_paths(fixture_directory);
         undoes_completed_metadata_and_recovers_interrupted_undo(fixture_directory);
         undoes_text_edits_in_every_writable_container(fixture_directory);
@@ -4076,6 +4294,7 @@ int main(const int argc, char** argv) {
         release_lets_go_of_a_backup(fixture_directory);
         undo_conflicts_become_visible_reconciliation_evidence(fixture_directory);
         batch_apply_commits_real_sources_and_reports_partial_results(fixture_directory);
+        batch_progress_counts_terminal_events_in_delivery_order();
         batch_apply_cancellation_stops_new_source_admission();
         artwork_batch_apply_reports_ordered_partial_results_and_cancellation();
         artwork_multiple_changes_per_file(fixture_directory);

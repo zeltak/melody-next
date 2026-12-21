@@ -3,8 +3,8 @@
 #include "trackknife/engine/naming_methods.hpp"
 
 #include "trackknife/core/environment.hpp"
-#include "trackknife/engine/catalogue.hpp"
 #include "trackknife/engine/file_work_wire.hpp"
+#include "trackknife/engine/local_catalogue.hpp"
 #include "trackknife/engine/workspace.hpp"
 
 #include <algorithm>
@@ -107,10 +107,9 @@ void register_naming_methods(protocol::Dispatcher& dispatcher, Workspace& worksp
         std::filesystem::directory_iterator entries{
             folder, std::filesystem::directory_options::skip_permission_denied, error};
         if (error) {
-            return std::unexpected(
-                core::Error{.code = core::ErrorCode::not_found,
-                            .message = "the folder cannot be read: " + error.message(),
-                            .context = {{.key = "path", .value = folder.native()}}});
+            return core::fail(core::ErrorCode::not_found,
+                              "the folder cannot be read: " + error.message(),
+                              {{.key = "path", .value = folder.native()}});
         }
         const bool links = params.value("links", false);
         std::vector<std::string> names;
@@ -131,10 +130,9 @@ void register_naming_methods(protocol::Dispatcher& dispatcher, Workspace& worksp
                 linked.push_back(entries->path().filename().native());
             }
             if (names.size() > folder_list_limit) {
-                return std::unexpected(
-                    core::Error{.code = core::ErrorCode::limit_exceeded,
-                                .message = "the folder holds more folders than can be listed",
-                                .context = {{.key = "path", .value = folder.native()}}});
+                return core::fail(core::ErrorCode::limit_exceeded,
+                                  "the folder holds more folders than can be listed",
+                                  {{.key = "path", .value = folder.native()}});
             }
         }
         std::ranges::sort(names);
@@ -188,16 +186,13 @@ void register_naming_methods(protocol::Dispatcher& dispatcher, Workspace& worksp
         const auto made = std::filesystem::path{*path} / name;
         std::error_code error;
         if (std::filesystem::exists(made, error)) {
-            return std::unexpected(
-                core::Error{.code = core::ErrorCode::conflict,
-                            .message = "there is already something of that name",
-                            .context = {{.key = "path", .value = made.native()}}});
+            return core::fail(core::ErrorCode::conflict, "there is already something of that name",
+                              {{.key = "path", .value = made.native()}});
         }
         if (!std::filesystem::create_directory(made, error) || error) {
-            return std::unexpected(
-                core::Error{.code = core::ErrorCode::io,
-                            .message = "the folder could not be made: " + error.message(),
-                            .context = {{.key = "path", .value = made.native()}}});
+            return core::fail(core::ErrorCode::io,
+                              "the folder could not be made: " + error.message(),
+                              {{.key = "path", .value = made.native()}});
         }
         return Json{{"path", protocol::encode_raw_path(made.native())}};
     });

@@ -74,9 +74,8 @@ struct ArtworkImageFile {
     std::optional<std::uint32_t> height;
     std::uint64_t byte_size{0U};
     core::ContentFingerprint content_fingerprint;
-    // Present when raw_path is a native FLAC donor rather than a standalone
-    // PNG/JPEG file. The encoded picture bytes are reread transiently from
-    // this revision-qualified ordinal.
+    // Present when raw_path names a track with an embedded picture. For a standalone
+    // PNG/JPEG file the ordinal is absent.
     std::optional<std::size_t> embedded_source_ordinal;
 
     friend bool operator==(const ArtworkImageFile&, const ArtworkImageFile&) = default;
@@ -88,6 +87,12 @@ struct ArtworkImageFile {
 read_artwork_image_file(const std::string& raw_path,
                         std::uint64_t maximum_bytes = 16U * 1024U * 1024U,
                         const core::CancellationToken& cancellation = {});
+
+// Inspect and return a newly picked local image in one bounded read.
+// For a previously reviewed image, use read_artwork_image_bytes.
+[[nodiscard]] core::Result<std::vector<unsigned char>>
+read_picked_artwork_bytes(const std::string& raw_path, std::uint64_t maximum_bytes,
+                          const core::CancellationToken& cancellation = {});
 
 // Rereads one already inspected standalone or embedded image under its exact
 // source revision and content fingerprint. The returned bytes are transient;
@@ -117,6 +122,8 @@ struct ArtworkInventoryItem {
     // Earlier inventory item with identical encoded bytes, if any. Both
     // provenance records remain visible.
     std::optional<std::size_t> duplicate_of;
+
+    [[nodiscard]] ArtworkImageFile image_file() const;
 
     friend bool operator==(const ArtworkInventoryItem&, const ArtworkInventoryItem&) = default;
 };

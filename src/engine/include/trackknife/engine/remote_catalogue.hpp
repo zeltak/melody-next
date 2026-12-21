@@ -5,34 +5,19 @@
 #include "trackknife/engine/catalogue.hpp"
 #include "trackknife/protocol/client.hpp"
 
+#include <functional>
 #include <memory>
+#include <mutex>
 
 namespace trackknife::engine {
 
-// The catalogue of an engine reached over a socket.
-//
-// "Remote" here means another process, not another machine. The transport is
-// a unix socket and nothing else: TCP and the authentication it requires are
-// Phase 3. Until then every engine is on this host, which is why a path this
-// returns still resolves for the caller -- a coincidence that stops holding
-// the moment the socket can cross a network.
-//
-// A connection profile chooses between this and LocalCatalogue, and
-// the workspace cannot tell which it has. Every call blocks on a round trip,
-// which is only affordable because callers are already on worker threads --
-// the library panel's pool, the search dialog's runner. Calling one of these
-// from a UI thread would be a mistake, and the same mistake it would be with
-// the local one, which opens a database.
-//
-// The client must outlive this, or be shared with it.
+// A worker's view of one connection. An eager open and a deferred open
+// both hold on to that connection (or its error) until the work ends.
 class RemoteCatalogue final : public Catalogue {
   public:
-    explicit RemoteCatalogue(protocol::Client& client) : client_(&client) {}
-    // Keeps the connection alive for as long as this is in use, so a caller
-    // that replaces its connection -- reconnecting after an engine restart --
-    // cannot pull it from under a query still running on a worker.
-    explicit RemoteCatalogue(std::shared_ptr<protocol::Client> client)
-        : owner_(std::move(client)), client_(owner_.get()) {}
+    using Connection = core::Result<std::shared_ptr<protocol::Client>>;
+    explicit RemoteCatalogue(Connection client) : client_(std::move(client)) {}
+    explicit RemoteCatalogue(std::function<Connection()> open) : open_(std::move(open)) {}
 
     [[nodiscard]] core::Result<std::vector<persistence::LibraryRoot>> roots() const override;
     [[nodiscard]] core::Result<void> add_root(const std::string& raw_path) override;
@@ -105,8 +90,14 @@ class RemoteCatalogue final : public Catalogue {
                                 ArtistImageFetchProgress& progress) override;
 
   private:
-    std::shared_ptr<protocol::Client> owner_;
-    protocol::Client* client_;
+    // Only the first caller opens the connection. Other callers see the
+    // same client or failure, with no lock held during requests.
+    [[nodiscard]] const Connection&
+    connection(const core::CancellationToken& cancellation = {}) const;
+
+    mutable std::once_flag opened_;
+    mutable std::function<Connection()> open_;
+    mutable Connection client_;
 };
 
 } // namespace trackknife::engine

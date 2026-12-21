@@ -2,9 +2,13 @@
 
 #include "trackknife/persistence/list_edits.hpp"
 #include "trackknife/persistence/list_repository.hpp"
+#include "trackknife/persistence/saved_encoder_preset.hpp"
+#include "trackknife/persistence/saved_profiles.hpp"
+#include "trackknife/persistence/saved_transformation.hpp"
 
 #include "current_schema.hpp"
 #include "presets.hpp"
+#include "sqlite.hpp"
 #include "test_checks.hpp"
 #include <sqlite3.h>
 
@@ -25,6 +29,34 @@
 namespace {
 
 using checks::require;
+
+void failed_transactions_release_only_their_own_writes() {
+    using trackknife::persistence::sql::Transaction;
+    sqlite3* database = nullptr;
+    require(sqlite3_open(":memory:", &database) == SQLITE_OK, "open a scratch database");
+    const auto run = [database](const char* sql) {
+        return sqlite3_exec(database, sql, nullptr, nullptr, nullptr) == SQLITE_OK;
+    };
+    require(run("PRAGMA foreign_keys=ON; CREATE TABLE parent(id INTEGER PRIMARY KEY);"
+                "CREATE TABLE child(id INTEGER PRIMARY KEY REFERENCES parent(id) "
+                "DEFERRABLE INITIALLY DEFERRED)"),
+            "check references at commit");
+    {
+        Transaction outer{database};
+        require(outer.begin().has_value() && run("INSERT INTO child VALUES(1)"),
+                "stage an orphan row");
+        {
+            Transaction inner{database};
+            require(!inner.begin(), "a nested begin fails");
+        }
+        require(!sqlite3_get_autocommit(database), "the outer transaction is still open");
+        require(!outer.commit(), "an unresolved reference must prevent commit");
+    }
+    require(sqlite3_get_autocommit(database) &&
+                run("INSERT INTO parent VALUES(1); INSERT INTO child VALUES(1)"),
+            "the failed commit left no open transaction or orphan row");
+    sqlite3_close(database);
+}
 
 void saved_searches_are_persistent_and_conflict_checked() {
     namespace persistence = trackknife::persistence;
@@ -193,14 +225,14 @@ void local_listening_occurrences_are_idempotent_and_source_qualified() {
                     (*history)->last_played_ms == 2000,
                 "independent connections see durable counts");
         auto logical = source;
-        logical.segment = persistence::ListItemSegment{0, 44100};
+        logical.segment = trackknife::formats::SampleRange{0, 44100};
         const auto logical_key = repository->local_listening_key(logical);
         require(logical_key && logical_key != key, "logical range differs from whole file");
-        logical.segment = persistence::ListItemSegment{44100, 88200};
+        logical.segment = trackknife::formats::SampleRange{44100, 88200};
         require(repository->local_listening_key(logical) != logical_key,
                 "CUE ranges stay separate");
         logical = source;
-        logical.source_selection = persistence::ListItemSourceSelection{1, 2};
+        logical.source_selection = trackknife::formats::AudioSourceSelection{1, 2};
         require(repository->local_listening_key(logical) != key,
                 "decoder selections stay separate");
         auto replacement = source;
@@ -341,6 +373,40 @@ void metadata_transformation_chains_round_trip_transactionally() {
         const auto loaded = repository.load_metadata_transformation_chains();
         require(loaded && *loaded == std::vector{expected},
                 "every action kind, its payload and their order must round trip");
+
+        sqlite3* raw = nullptr;
+        require(sqlite3_open(database_path.c_str(), &raw) == SQLITE_OK, "inspect stored actions");
+        {
+            auto kinds = persistence::sql::prepare(
+                raw, "SELECT group_concat(kind) FROM (SELECT kind FROM "
+                     "metadata_transformation_actions ORDER BY position)");
+            require(kinds && sqlite3_step(kinds->get()) == SQLITE_ROW &&
+                        persistence::sql::column_blob(kinds->get(), 0) ==
+                            "0,1,2,3,4,5,10,6,7,8,9,11,12,13,14,15,16,16,16,16,17,18,19,20",
+                    "the numbers in existing saved scripts are stable");
+        }
+        for (const auto* damage : {
+                 "integer_argument = 0 WHERE kind = 2",
+                 "dialect_version = NULL WHERE kind = 9",
+                 "compiler_schema = 4294967297 WHERE kind = 15",
+                 "integer_argument = -1 WHERE kind = 16",
+                 "integer_argument_2 = 4294967296 WHERE kind = 17",
+                 "argument = X'' WHERE kind = 18",
+                 "integer_argument = 7 WHERE kind = 20",
+             }) {
+            const auto update = std::string{"UPDATE metadata_transformation_actions SET "} + damage;
+            require(sqlite3_exec(raw, update.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK &&
+                        sqlite3_changes(raw) > 0,
+                    "damage one kind of action");
+            const auto invalid = repository.load_metadata_transformation_chains();
+            require(!invalid && invalid.error().code == core::ErrorCode::database &&
+                        !invalid.error().context.empty() &&
+                        invalid.error().context.front().value == chain_id.to_string(),
+                    "a malformed action must identify the damaged script");
+            require(repository.upsert_metadata_transformation_chain(expected).has_value(),
+                    "replace all the damaged action rows");
+        }
+        sqlite3_close(raw);
 
         auto conflicting = expected;
         conflicting.id = core::StableId::random();
@@ -586,6 +652,28 @@ void encoder_presets_round_trip_transactionally() {
                 "both encoder presets survive a restart");
         require(loaded && loaded->front() == custom_flac && loaded->back() == custom_opus,
                 "encoder presets reload exactly, ordered by name");
+        auto vbr = custom_opus;
+        vbr.preset.bit_rate.reset();
+        vbr.preset.vbr_quality = -2;
+        require(reopened->upsert_encoder_preset(vbr).has_value(), "replace a bit rate with VBR");
+        const auto edited = reopened->load_encoder_presets();
+        require(edited && edited->size() == 2U && edited->back() == vbr,
+                "negative quality and a cleared bit rate reload exactly");
+
+        sqlite3* raw = nullptr;
+        require(sqlite3_open(database_path.c_str(), &raw) == SQLITE_OK, "open the preset table");
+        for (const auto* value : {"4294967297", "1.5", "'broken'"}) {
+            const auto update = std::string{"UPDATE encoder_presets SET vbr_quality="} + value +
+                                " WHERE vbr_quality IS NOT NULL";
+            require(sqlite3_exec(raw, update.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK &&
+                        sqlite3_changes(raw) == 1,
+                    "damage just the VBR preset");
+            const auto invalid = reopened->load_encoder_presets();
+            require(!invalid && invalid.error().code == core::ErrorCode::database,
+                    "a damaged VBR quality must not become a valid integer");
+        }
+        sqlite3_close(raw);
+
         require(reopened->remove_encoder_preset(opus_id).has_value(),
                 "encoder preset removal must succeed");
         const auto missing = reopened->remove_encoder_preset(opus_id);
@@ -596,6 +684,23 @@ void encoder_presets_round_trip_transactionally() {
         require(remaining.has_value() && remaining->size() == 1U &&
                     remaining->front() == custom_flac,
                 "the remaining encoder preset is intact");
+
+        auto extra = custom_opus;
+        for (int i = 1; i < 256; ++i) {
+            extra.id = core::StableId::random();
+            extra.preset.id = extra.id.to_string();
+            extra.preset.display_name = "Preset " + std::to_string(i);
+            require(reopened->upsert_encoder_preset(extra).has_value(), "fill the preset table");
+        }
+        const auto full = reopened->upsert_encoder_preset(custom_opus);
+        require(!full && full.error().code == core::ErrorCode::limit_exceeded,
+                "reject a 257th preset");
+        extra.preset.bit_rate = 128'000;
+        require(reopened->upsert_encoder_preset(extra).has_value(),
+                "an existing preset can still be edited at capacity");
+        require(reopened->remove_encoder_preset(extra.id).has_value() &&
+                    reopened->upsert_encoder_preset(custom_opus).has_value(),
+                "removal frees one slot");
     }
     cleanup();
 }
@@ -730,19 +835,20 @@ void engine_lists_round_trip_and_refuse_stale_writes() {
         .entry_id = StableId::random(),
         .raw_path = std::string{"/music/Album/album.flac\xff", 24},
         .logical_reference = std::string{"cue:1"},
-        .segment = persistence::ListItemSegment{.start_sample = 44'100, .end_sample = 88'200},
-        .source_selection = persistence::ListItemSourceSelection{.audio_stream_index = 1,
-                                                                 .subsong_index = std::nullopt},
+        .segment = trackknife::formats::SampleRange{.start_sample = 44'100, .end_sample = 88'200},
+        .source_selection =
+            trackknife::formats::AudioSourceSelection{.stream_index = 1,
+                                                      .subsong_index = std::nullopt},
         .duration_ms = 1'000,
         .title = "One",
         .artist = "Someone",
         .album = "Album",
         .album_artist = "Various",
         .date = "1999",
-        .replay_gain = persistence::ListItemReplayGain{.track_gain_db = -7.25,
-                                                       .track_peak = 0.98,
-                                                       .album_gain_db = std::nullopt,
-                                                       .album_peak = std::nullopt}};
+        .replay_gain = trackknife::formats::ReplayGainInfo{.track_gain_db = -7.25,
+                                                           .track_peak = 0.98,
+                                                           .album_gain_db = std::nullopt,
+                                                           .album_peak = std::nullopt}};
     persistence::EngineListItem plain{.entry_id = StableId::random(),
                                       .raw_path = "/music/Album/02.flac",
                                       .logical_reference = std::nullopt,
@@ -949,6 +1055,21 @@ void engine_lists_are_edited_in_place() {
             "an append of an entry already held is refused, nothing written");
     persistence::EngineListItem tail_four;
     tail_four.raw_path = "/music/tail-4.flac";
+    const auto collision = repository.edit_engine_list(id, 5U,
+                                                       {{.kind = ListEdit::Kind::insert,
+                                                         .entries = {},
+                                                         .items = {tail_four},
+                                                         .after = tail_three.entry_id},
+                                                        {.kind = ListEdit::Kind::insert,
+                                                         .entries = {},
+                                                         .items = {tail_one},
+                                                         .after = tail_four.entry_id}},
+                                                       6, "Rejected", std::nullopt, false);
+    const auto unchanged = repository.load_engine_list(id);
+    require(!collision && collision.error().code == ErrorCode::invalid_argument && unchanged &&
+                *unchanged && (**unchanged).summary == appended->summary &&
+                (**unchanged).items == after_appends,
+            "a later append collision rolls back earlier rows, name and revision");
     auto without = repository.edit_engine_list(id, 5U,
                                                {ListEdit{.kind = ListEdit::Kind::insert,
                                                          .entries = {},
@@ -982,6 +1103,33 @@ void engine_lists_are_edited_in_place() {
                 (*repository.load_engine_list(id))->items.size() == 8U &&
                 (*repository.load_engine_lists()).front().revision == 7U,
             "an edit naming an unknown entry writes nothing, not even its first part");
+    const auto duplicate =
+        repository.edit_engine_list(id, 7U,
+                                    {{.kind = ListEdit::Kind::remove,
+                                      .entries = {tail_one.entry_id, tail_one.entry_id},
+                                      .items = {},
+                                      .after = {}}},
+                                    8, std::nullopt, std::nullopt, false);
+    require(!duplicate && duplicate.error().code == ErrorCode::invalid_argument &&
+                (*repository.load_engine_list(id))->items == after_move,
+            "a repeated removal rolls back even when no rows were requested");
+    auto consumed =
+        repository.edit_engine_list(id, 7U,
+                                    {{.kind = ListEdit::Kind::remove,
+                                      .entries = {tail_one.entry_id},
+                                      .items = {},
+                                      .after = {}}},
+                                    8, "Shorter", persistence::EngineListKind::saved, false);
+    require(consumed && consumed->items.empty() && consumed->summary.tracks == 7 &&
+                consumed->summary.revision == 8 && consumed->summary.name == "Shorter" &&
+                consumed->summary.kind == persistence::EngineListKind::saved &&
+                consumed->summary.modified_ms == 8,
+            "a removal and header change share one revision with a summary-only reply");
+    auto header = repository.edit_engine_list(id, 8U, {}, 9, "Header only", std::nullopt, false);
+    require(header && header->items.empty() && header->summary.tracks == 7 &&
+                header->summary.revision == 9 && header->summary.name == "Header only" &&
+                header->summary.kind == persistence::EngineListKind::saved,
+            "a header-only edit retains the items and kind");
     require(repository.edit_engine_list(StableId::random(), 1U, {}, 5).error().code ==
                 ErrorCode::not_found,
             "editing a list that is not there says so");
@@ -1267,6 +1415,7 @@ void a_database_from_an_older_version_is_upgraded_after_a_copy() {
 } // namespace
 
 int main() {
+    failed_transactions_release_only_their_own_writes();
     saved_searches_are_persistent_and_conflict_checked();
     local_listening_history_is_monotonic_and_persistent();
     local_listening_occurrences_are_idempotent_and_source_qualified();

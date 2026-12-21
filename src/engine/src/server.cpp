@@ -250,7 +250,7 @@ struct Server::Connection final {
                 outbox.pop_front();
                 writing = true;
             }
-            const bool sent = send_all(line);
+            const bool sent = core::send_all(descriptor, line);
             {
                 const std::lock_guard guard{outbox_mutex};
                 writing = false;
@@ -274,25 +274,6 @@ struct Server::Connection final {
             ::shutdown(descriptor, SHUT_RDWR);
         }
     }
-
-  private:
-    [[nodiscard]] bool send_all(const std::string& payload) const {
-        std::size_t written = 0;
-        while (written < payload.size()) {
-            // MSG_NOSIGNAL: a client that hangs up must not kill the engine
-            // with SIGPIPE.
-            const auto sent = ::send(descriptor, payload.data() + written, payload.size() - written,
-                                     MSG_NOSIGNAL);
-            if (sent < 0) {
-                if (errno == EINTR) {
-                    continue;
-                }
-                return false;
-            }
-            written += static_cast<std::size_t>(sent);
-        }
-        return true;
-    }
 };
 
 Server::Server(const int listener, const int wakeup_read, const int wakeup_write,
@@ -306,9 +287,8 @@ core::Result<std::unique_ptr<Server>> Server::listen(std::filesystem::path socke
     address.sun_family = AF_UNIX;
     const auto text = socket_path.string();
     if (text.size() + 1U > sizeof(address.sun_path)) {
-        return std::unexpected(core::Error{.code = core::ErrorCode::invalid_argument,
-                                           .message = "socket path is too long",
-                                           .context = {{.key = "path", .value = text}}});
+        return core::fail(core::ErrorCode::invalid_argument, "socket path is too long",
+                          {{.key = "path", .value = text}});
     }
     std::memcpy(address.sun_path, text.c_str(), text.size() + 1U);
 
@@ -321,10 +301,9 @@ core::Result<std::unique_ptr<Server>> Server::listen(std::filesystem::path socke
                 ::connect(probe, reinterpret_cast<const sockaddr*>(&address), sizeof(address));
             ::close(probe);
             if (connected == 0) {
-                return std::unexpected(
-                    core::Error{.code = core::ErrorCode::conflict,
-                                .message = "another engine is listening on this socket",
-                                .context = {{.key = "path", .value = text}}});
+                return core::fail(core::ErrorCode::conflict,
+                                  "another engine is listening on this socket",
+                                  {{.key = "path", .value = text}});
             }
         }
         std::error_code ignored;
@@ -376,9 +355,8 @@ Server::listen_tcp(const std::string& host, const std::uint16_t port,
     // anyone who could reach the port controlled the engine and could fetch
     // any file it can read.
     if (password.empty()) {
-        return std::unexpected(core::Error{.code = core::ErrorCode::invalid_argument,
-                                           .message = "a TCP listener needs a password",
-                                           .context = {{.key = "host", .value = host}}});
+        return core::fail(core::ErrorCode::invalid_argument, "a TCP listener needs a password",
+                          {{.key = "host", .value = host}});
     }
     addrinfo hints{};
     hints.ai_family = AF_UNSPEC;
@@ -389,11 +367,9 @@ Server::listen_tcp(const std::string& host, const std::uint16_t port,
     if (const auto resolved =
             ::getaddrinfo(host.empty() ? nullptr : host.c_str(), service.c_str(), &hints, &found);
         resolved != 0) {
-        return std::unexpected(
-            core::Error{.code = core::ErrorCode::invalid_argument,
-                        .message = "could not resolve the listen address",
-                        .context = {{.key = "host", .value = host},
-                                    {.key = "reason", .value = ::gai_strerror(resolved)}}});
+        return core::fail(
+            core::ErrorCode::invalid_argument, "could not resolve the listen address",
+            {{.key = "host", .value = host}, {.key = "reason", .value = ::gai_strerror(resolved)}});
     }
     int listener = -1;
     for (auto* candidate = found; candidate != nullptr; candidate = candidate->ai_next) {
