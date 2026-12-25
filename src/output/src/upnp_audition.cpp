@@ -862,9 +862,22 @@ core::Result<void> UpnpAudition::play() {
             }
             reset_kef_start(); // Refused mid-transition: reload, as before.
         }
-        // A restored track goes to the speaker now, or a stale ticket is
-        // renewed, where it was left.
-        if (deferred_ || (current_ && (kef_compatibility_ || expiring(*current_)))) {
+        bool reload = deferred_ || (current_ && (kef_compatibility_ || expiring(*current_)));
+        if (current_ && !reload) {
+            // Play acts on whatever the speaker has loaded. Another app may
+            // have replaced our stream while it was paused.
+            auto position = call("GetPositionInfo");
+            if (!current_generation(generation)) {
+                return {};
+            }
+            if (!position) {
+                failed(generation, position.error(), true);
+                return std::unexpected(position.error());
+            }
+            const auto uri = value(*position, "TrackURI");
+            reload = uri != current_->url && (!next_ || uri != next_->url);
+        }
+        if (reload) {
             auto source = deferred_ ? *deferred_ : current_->source;
             auto override = deferred_ ? deferred_replay_gain_ : current_->replay_gain_override;
             std::int64_t position = 0;

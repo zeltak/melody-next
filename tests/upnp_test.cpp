@@ -533,7 +533,17 @@ int main() {
     require(audition.pause().has_value() &&
                 audition.snapshot().state == audio::LocalAuditionState::paused,
             "pause");
-    require(audition.play().has_value(), "resume");
+    const auto paused_uri = renderer->uri;
+    require(audition.play().has_value() && renderer->uri == paused_uri,
+            "resume an unchanged stream in place");
+    require(audition.pause().has_value(), "pause before another app uses the renderer");
+    const auto paused_path = audition.snapshot().raw_path;
+    renderer->uri = "http://podcast/episode.mp3";
+    renderer->position = "0:01:00";
+    require(audition.play().has_value(), "resume after another app changes the stream");
+    require(renderer->uri != paused_uri && renderer->uri.starts_with("http://engine/") &&
+                renderer->position == "0:00:12" && audition.snapshot().raw_path == paused_path,
+            "reload the paused track at Melody's position before playing");
     audition.poll();
     renderer->fail = true;
     audition.poll();
