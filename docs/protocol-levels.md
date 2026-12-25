@@ -17,6 +17,30 @@ client keeps a path for what an older engine lacked.
   message and end the connection if nothing arrives in the next 10 seconds.
   The usual reconnect path then fetches current playback and library state.
 
+### Level 48 (2026-12-25)
+
+- The `artist.set_image` job accepts `{artist, image}` and returns
+  `{result: {}}`. Send a base64-encoded image up to 16 MiB decoded, or
+  `null` to restore automatic selection. The engine broadcasts
+  `artist_image.changed {artist}` after saving or clearing the choice.
+- `artist.image` and `catalogue.artist_artwork` prefer the chosen photo
+  for that library artist name. The former reports `source: "custom"`.
+
+### Level 47 (2026-12-23)
+
+[Playing when a speaker is offline](outputs.md#when-a-speaker-goes-offline).
+
+- `playback.play`, `playback.resume`, `list.play` and `dynamic.play` accept
+  an optional `fallback_output` ID. For an explicit start, the engine keeps
+  an online selection or switches to the named visible, online output.
+  Omit the field to leave routing alone. An empty ID asks for a choice if
+  the selected speaker is offline. Loading with `start: false` ignores it.
+- A switch adds `output_switch: {from, to}` with the speakers’ display
+  names to the reply. If neither output is available, the reply is
+  `{choose_output: true}` and the request does not start playback.
+  For an asynchronous `dynamic.play`, these fields are in the requesting
+  client’s `job.finished` outcome.
+
 ### Level 46 (2026-12-21)
 
 [One output per engine](outputs.md). All clients address the same player.
